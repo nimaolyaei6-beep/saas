@@ -1,0 +1,32 @@
+{
+  "name": "event-saas-backend",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Independent microservices monorepo for the Event Management & Ticketing SaaS platform.",
+  "type": "module",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "engines": {
+    "node": ">=22.0.0",
+    "npm": ">=10.0.0"
+  },
+  "scripts": {
+    "build:contracts": "npm --workspace=@event-saas/messaging-contracts run build",
+    "build:identity": "npm --workspace=@event-saas/identity-service run build",
+    "build": "npm run build:contracts && npm run build:identity",
+    "dev": "npm --workspace=@event-saas/identity-service run start:dev",
+    "start:identity": "npm --workspace=@event-saas/identity-service run start:prod",
+    "lint": "npm --workspace=@event-saas/messaging-contracts run typecheck && npm --workspace=@event-saas/identity-service run typecheck",
+    "test": "npm --workspace=@event-saas/identity-service run test",
+    "test:e2e": "npm --workspace=@event-saas/identity-service run test:e2e",
+    "prisma:generate": "npm --workspace=@event-saas/identity-service run prisma:generate",
+    "prisma:validate": "npm --workspace=@event-saas/identity-service run prisma:validate",
+    "prisma:migrate:dev": "npm --workspace=@event-saas/identity-service run prisma:migrate:dev",
+    "prisma:migrate:deploy": "npm --workspace=@event-saas/identity-service run prisma:migrate:deploy",
+    "db:seed": "npm --workspace=@event-saas/identity-service run db:seed",
+    "docker:up": "docker compose up -d --build",
+    "docker:down": "docker compose down"
+  }
+}

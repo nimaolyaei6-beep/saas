@@ -1,0 +1,6 @@
+{
+  "name": "Event SaaS Platform - Identity & Tenant Service",
+  "description": "Independent NestJS microservice for multi-tenant identity, organizations, memberships, plans, and subscriptions backed by PostgreSQL and Prisma 7.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

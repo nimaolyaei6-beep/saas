@@ -1,0 +1,1509 @@
+# Build the First Microservice of an Event SaaS Platform: Identity & Tenant Service
+
+## 1. Your Role and Main Objective
+
+Act as a Senior Backend Engineer and Software Architect with strong expertise in NestJS, TypeScript, PostgreSQL, Prisma, Docker, and Microservices Architecture.
+
+You are building the first stage of a SaaS platform for event management and ticket sales.
+
+**The most important architectural requirement is that this must be a genuine Microservices architecture, NOT a Monolithic application whose code is merely divided into folders or modules with different service names.**
+
+In this task, implement ONLY the first microservice:
+
+**Identity & Tenant Service**
+
+It must be a complete, independent, maintainable backend service.
+
+Do not simply describe the architecture. Create the actual project files, source code, database schema, migrations, configuration, tests, and documentation.
+
+Do not implement the other four microservices or any frontend in this stage.
+
+The implementation must be compatible with the architecture and shared contracts of the entire project so that the remaining microservices can be added later without redesigning this service.
+
+---
+
+# 2. Overall Project Architecture
+
+Our SaaS platform will consist of five independent microservices:
+
+1. Identity & Tenant Service
+2. Event Management Service
+3. Ticketing Service
+4. Audience & Marketing Service
+5. Notification Service
+
+Each microservice must:
+
+- Be a separate NestJS application.
+- Have its own entry point and independent runtime process.
+- Be independently buildable and runnable.
+- Own its dedicated database.
+- Have its own Dockerfile.
+- Have a clearly defined business responsibility.
+- Communicate with other microservices only through defined communication contracts.
+- Never directly access another microservice's database.
+
+A Monorepo may be used to keep all services in one repository, but the services must remain independent applications.
+
+**A Monorepo is NOT a Monolith.**
+
+Prepare the project structure so that the remaining four independent microservices can be added gradually.
+
+## Technology Stack
+
+Use the following technologies:
+
+- Backend Framework: NestJS
+- Programming Language: TypeScript
+- Runtime: Node.js 26 LTS
+- Database: PostgreSQL
+- ORM: Prisma ORM 7
+- Containerization: Docker and Docker Compose
+- Message Broker: RabbitMQ
+- Authentication: JWT
+- Password Hashing: Argon2id
+- API Documentation: Swagger / OpenAPI
+- Validation: class-validator and class-transformer
+- Message Contract Validation: Zod
+- Scheduled Tasks: @nestjs/schedule
+- Testing: Jest and Supertest
+- Package Manager: npm
+
+Use stable and mutually compatible versions.
+
+### Prisma Version Requirements
+
+- Use Prisma ORM 7 only.
+- Pin `prisma`, `@prisma/client`, and `@prisma/adapter-pg` to mutually compatible, exact stable 7.x versions.
+- Do not use Prisma 8 Release Candidates or preview versions.
+- Never install an unpinned latest Prisma CLI.
+- Always use the locally installed, lockfile-pinned Prisma CLI through npm scripts or npm workspace commands.
+- Do not fetch a separate CLI version at runtime.
+- Commit the package lockfile to preserve exact resolved dependency versions.
+
+For Prisma 7, follow its actual configuration requirements, including:
+
+- PostgreSQL Driver Adapter: `@prisma/adapter-pg`
+- `pg` package
+- `prisma.config.ts`
+- Correct Prisma 7 datasource configuration
+- Correct Prisma Client generator and imports
+- Correct TypeScript and ESM configuration
+- Explicit generated Prisma Client output directory
+
+Use the Prisma 7 documentation and examples, not outdated Prisma 6 configuration patterns.
+
+Use the recommended Prisma 7 generator:
+
+```prisma
+generator client {
+  provider = "prisma-client"
+  output   = "../generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+```
+
+The database URL must be configured through `prisma.config.ts`, not through outdated Prisma 6 datasource configuration.
+
+Use the generated Prisma Client from its configured output directory and instantiate it with the PostgreSQL driver adapter:
+
+`PrismaPg` from `@prisma/adapter-pg`.
+
+Create only one shared PrismaClient instance per running Identity Service process.
+
+Set `"type": "module"` where required by Prisma 7 and configure NestJS and TypeScript to work correctly with the selected ESM setup.
+
+Do not use Alpha, Beta, or Release Candidate packages.
+
+---
+
+# 3. Project Structure
+
+Create a Monorepo containing only the first operational microservice at this stage.
+
+Suggested structure:
+
+```text
+event-saas-backend/
+│
+├── apps/
+│   └── identity-service/
+│       ├── src/
+│       │   ├── auth/
+│       │   ├── users/
+│       │   ├── tenants/
+│       │   ├── tenant-members/
+│       │   ├── plans/
+│       │   ├── subscriptions/
+│       │   ├── internal/
+│       │   ├── common/
+│       │   ├── database/
+│       │   ├── health/
+│       │   ├── config/
+│       │   ├── app.module.ts
+│       │   └── main.ts
+│       │
+│       ├── prisma/
+│       │   ├── schema.prisma
+│       │   └── migrations/
+│       │
+│       ├── prisma.config.ts
+│       ├── generated/
+│       ├── test/
+│       ├── Dockerfile
+│       └── package.json
+│
+├── packages/
+│   └── messaging-contracts/
+│       ├── src/
+│       ├── package.json
+│       └── README.md
+│
+├── docs/
+│   ├── architecture.md
+│   └── rabbitmq-contract.md
+│
+├── docker-compose.yml
+├── package.json
+├── package-lock.json
+├── .env.example
+├── .gitignore
+└── README.md
+```
+
+You may create additional files when technically necessary, but keep the architecture organized and avoid unnecessary complexity.
+
+Important:
+
+- `identity-service` must be an independent NestJS application.
+- Do not implement the other four microservices.
+- Do not create the API Gateway in this stage.
+- Do not create a React, Vite, Next.js, or any other frontend application.
+- Do not create a shared database for all five microservices.
+- Only create `identity_db`, owned by Identity & Tenant Service.
+- The `messaging-contracts` package must contain shared message definitions and validation schemas, not business logic belonging to individual services.
+- Use npm workspaces if appropriate, but keep the application independently runnable.
+
+The root project must support adding new independent applications under `apps/` without merging their business logic into Identity.
+
+---
+
+# 4. Identity & Tenant Service Responsibilities
+
+This service is responsible for:
+
+- User account management
+- User authentication
+- Tenant / organization management
+- Tenant membership management
+- Platform administrator management
+- Subscription plan management
+- Tenant subscription management
+
+The SaaS model is essential to this project.
+
+A Tenant is an independent organization or business using our shared platform.
+
+Each Tenant must have its own isolated organizational data and membership information.
+
+Important business rules:
+
+- A ticket buyer does not necessarily belong to any Tenant.
+- A user may only be a customer, or may also belong to one or more Tenants.
+- All users, including organizational managers, are stored in the Users table.
+- Organizational membership and roles are determined by TenantMembers.
+- The Platform Admin is the administrator of the entire SaaS platform, not an ordinary Tenant manager.
+
+The service must support all operations required to manage users, organizations, organizational membership, plans, and subscriptions.
+
+---
+
+# 5. Exact Database Design
+
+Implement exactly these five application tables in this microservice's database.
+
+Prisma's internal migration metadata table is not an additional business table.
+
+Use PostgreSQL UUID as the primary key type for all independent entity IDs.
+
+Use PostgreSQL `TIMESTAMPTZ` for timestamp fields and appropriate decimal types for monetary values.
+
+## Database Naming Convention
+
+Use clear PascalCase model names in Prisma and snake_case physical table and column names in PostgreSQL.
+
+Use Prisma `@map` and `@@map` attributes to map between them.
+
+Physical PostgreSQL table names must be:
+
+- `users`
+- `tenants`
+- `tenant_members`
+- `plans`
+- `subscriptions`
+
+For example:
+
+- Prisma model: `TenantMember`
+- PostgreSQL table: `tenant_members`
+- Prisma field: `tenantId`
+- PostgreSQL column: `tenant_id`
+
+All custom SQL migrations and indexes must use these exact physical database names.
+
+## Table 1: Users
+
+Stores accounts for all platform users.
+
+| Column | Type | Constraints |
+|---|---|---|
+| id | UUID | Primary Key |
+| full_name | VARCHAR(120) | NOT NULL |
+| phone | VARCHAR(20) | NOT NULL, UNIQUE |
+| email | VARCHAR(254) | NULL, UNIQUE |
+| password_hash | TEXT | NOT NULL |
+| system_role | ENUM | NOT NULL |
+| status | ENUM | NOT NULL |
+| created_at | TIMESTAMPTZ | NOT NULL |
+
+`system_role` values:
+
+- PLATFORM_ADMIN
+- USER
+
+`status` values:
+
+- ACTIVE
+- SUSPENDED
+
+Rules:
+
+- All ordinary ticket buyers and Tenant managers must have `system_role = USER`.
+- Only the platform administrator has `system_role = PLATFORM_ADMIN`.
+- OWNER and MANAGER roles are stored in TenantMembers, not Users.
+- Ordinary registration must never allow users to select PLATFORM_ADMIN.
+- Phone numbers must be unique.
+- Email is optional, but when provided it must be unique.
+- PostgreSQL must allow multiple NULL email values.
+- Normalize phone numbers and emails before saving.
+- Store emails in a consistent lowercase normalized form.
+- Passwords must NEVER be stored as plain text.
+- Use Argon2id for password hashing.
+- Never expose password_hash in API responses.
+
+Recommended database defaults:
+
+- system_role defaults to USER.
+- status defaults to ACTIVE.
+- created_at defaults to the current database timestamp.
+
+## Table 2: Tenants
+
+Stores organizations using the SaaS platform.
+
+| Column | Type | Constraints |
+|---|---|---|
+| id | UUID | Primary Key |
+| name | VARCHAR(150) | NOT NULL |
+| slug | VARCHAR(180) | NOT NULL, UNIQUE |
+| status | ENUM | NOT NULL |
+| created_at | TIMESTAMPTZ | NOT NULL |
+
+`status` values:
+
+- ACTIVE
+- SUSPENDED
+
+Rules:
+
+- Each Tenant represents an independent organization.
+- `slug` must be globally unique.
+- If the user does not provide a slug, generate one automatically.
+- If the organization name is Persian, generate a valid URL-friendly slug and handle collisions correctly.
+- Do not allow duplicate slugs.
+
+Recommended database defaults:
+
+- status defaults to ACTIVE.
+- created_at defaults to the current database timestamp.
+
+## Table 3: TenantMembers
+
+This is the junction table between Users and Tenants.
+
+It implements the many-to-many relationship between users and organizations.
+
+| Column | Type | Constraints |
+|---|---|---|
+| tenant_id | UUID | PK + FK |
+| user_id | UUID | PK + FK |
+| role | ENUM | NOT NULL |
+| joined_at | TIMESTAMPTZ | NOT NULL |
+
+`role` values:
+
+- OWNER
+- MANAGER
+
+**Very important:**
+
+Use a composite primary key:
+
+`PRIMARY KEY (tenant_id, user_id)`
+
+Do NOT create an independent `id` column for this table.
+
+Foreign Keys:
+
+- `tenant_id` references `tenants.id`
+- `user_id` references `users.id`
+
+Important restrictions:
+
+- Every Tenant must have exactly one OWNER.
+- Every Tenant may have at most one MANAGER.
+- A Tenant cannot have two OWNER members.
+- A Tenant cannot have two MANAGER members.
+- The same user cannot be added twice to the same Tenant.
+- A user may belong to multiple different Tenants.
+
+To enforce at most one OWNER and at most one MANAGER per Tenant, implement PostgreSQL Partial Unique Indexes.
+
+Because Prisma Schema does not generally support defining these partial unique indexes directly, create them using SQL inside the appropriate Prisma migration.
+
+Use these physical database table and column names:
+
+```sql
+CREATE UNIQUE INDEX tenant_members_one_owner_per_tenant
+ON tenant_members (tenant_id)
+WHERE role = 'OWNER';
+
+CREATE UNIQUE INDEX tenant_members_one_manager_per_tenant
+ON tenant_members (tenant_id)
+WHERE role = 'MANAGER';
+```
+
+These constraints guarantee at most one member of each role.
+
+To guarantee exactly one OWNER, ensure every Tenant is created inside a database transaction together with its OWNER membership.
+
+The application must never expose an operation that deletes or demotes the OWNER. These invariants must be maintained by all application operations.
+
+Use appropriate `ON DELETE RESTRICT` behavior for membership references.
+
+Create an ordinary index on `user_id` because the composite primary key begins with `tenant_id` and the application frequently needs to find all organizations belonging to a user.
+
+Recommended database default:
+
+- joined_at defaults to the current database timestamp.
+
+## Table 4: Plans
+
+Stores the platform's subscription plans.
+
+| Column | Type | Constraints |
+|---|---|---|
+| id | UUID | Primary Key |
+| name | VARCHAR(100) | NOT NULL, UNIQUE |
+| price | DECIMAL(14,2) | NOT NULL |
+| max_active_events | INTEGER | NOT NULL |
+| max_campaigns_per_month | INTEGER | NOT NULL |
+| status | ENUM | NOT NULL |
+
+`status` values:
+
+- ACTIVE
+- INACTIVE
+
+Rules:
+
+- Platform Admin can create and edit plans.
+- The maximum number of active events and monthly campaigns are configurable through this table.
+- Do NOT create a max_members column.
+- The organizational manager limit is the same for every plan: one OWNER and at most one MANAGER.
+- Prices and plan restrictions must be configurable by Platform Admin.
+- Plan price must be non-negative.
+- All numeric limits must be non-negative integers.
+- Plan names must be unique.
+- An INACTIVE plan cannot be selected for a new subscription.
+- Changing a plan to INACTIVE must not automatically cancel existing active subscriptions using that plan.
+
+**Mandatory PostgreSQL CHECK constraints:**
+
+```sql
+ALTER TABLE plans
+ADD CONSTRAINT plans_price_nonnegative
+CHECK (price >= 0);
+
+ALTER TABLE plans
+ADD CONSTRAINT plans_max_active_events_nonnegative
+CHECK (max_active_events >= 0);
+
+ALTER TABLE plans
+ADD CONSTRAINT plans_max_campaigns_nonnegative
+CHECK (max_campaigns_per_month >= 0);
+```
+
+These constraints must actually exist in the database through migrations, not merely in application-level validation.
+
+Recommended database default:
+
+- status defaults to ACTIVE.
+
+## Table 5: Subscriptions
+
+Stores the subscription history of organizations.
+
+| Column | Type | Constraints |
+|---|---|---|
+| id | UUID | Primary Key |
+| tenant_id | UUID | FK → Tenants |
+| plan_id | UUID | FK → Plans |
+| status | ENUM | NOT NULL |
+| starts_at | TIMESTAMPTZ | NOT NULL |
+| ends_at | TIMESTAMPTZ | NOT NULL |
+| price_at_purchase | DECIMAL(14,2) | NOT NULL |
+
+`status` values:
+
+- ACTIVE
+- EXPIRED
+- CANCELLED
+
+Rules:
+
+- Each Tenant may have multiple subscription records over time.
+- Each Plan may be associated with multiple Subscriptions.
+- Each Subscription belongs to exactly one Tenant and one Plan.
+- A Tenant may have only one ACTIVE Subscription at any moment.
+- Do NOT make the entire combination of `tenant_id` and `status` unique, because historical subscriptions must remain in the database.
+- Implement a Partial Unique Index on tenant_id where status = 'ACTIVE'.
+- `ends_at` must be later than `starts_at`.
+- Store the plan price at the time of subscription in `price_at_purchase` so future plan price changes do not modify historical subscription records.
+- Use appropriate foreign key restrictions to prevent accidentally deleting plans or tenants referenced by historical subscriptions.
+
+**Mandatory PostgreSQL CHECK constraints:**
+
+```sql
+ALTER TABLE subscriptions
+ADD CONSTRAINT subscriptions_valid_period
+CHECK (ends_at > starts_at);
+
+ALTER TABLE subscriptions
+ADD CONSTRAINT subscriptions_price_nonnegative
+CHECK (price_at_purchase >= 0);
+```
+
+These constraints must actually exist in the database through migrations.
+
+**Mandatory Partial Unique Index:**
+
+```sql
+CREATE UNIQUE INDEX subscriptions_one_active_per_tenant
+ON subscriptions (tenant_id)
+WHERE status = 'ACTIVE';
+```
+
+Create ordinary indexes on `tenant_id` and `plan_id` where appropriate for query performance.
+
+---
+
+# 6. Database Relationships
+
+Implement the following relationships exactly.
+
+### Users and Tenants
+
+Conceptual many-to-many relationship through TenantMembers:
+
+- Users 1:N TenantMembers
+- Tenants 1:N TenantMembers
+
+TenantMembers is the junction table and must have a composite primary key.
+
+### Tenants and Subscriptions
+
+One-to-many:
+
+- Tenants 1:N Subscriptions
+
+The foreign key belongs in Subscriptions.
+
+### Plans and Subscriptions
+
+One-to-many:
+
+- Plans 1:N Subscriptions
+
+The foreign key belongs in Subscriptions.
+
+All internal foreign keys must be real PostgreSQL and Prisma relations.
+
+Do not create foreign keys to entities belonging to other microservices.
+
+For all foreign keys, choose suitable `ON DELETE` behavior.
+
+Prefer RESTRICT for records whose deletion would destroy important membership or subscription history.
+
+---
+
+# 7. Business Rules
+
+The following business rules must be enforced.
+
+## User Registration
+
+- Users register using a phone number and password.
+- Email is optional.
+- Ordinary registration always assigns `system_role = USER`.
+- Platform Admin is created only through a secure Seed process.
+- Suspended users must not be allowed to authenticate.
+- A suspended user must not be able to access any authenticated endpoint, even with a previously issued JWT.
+
+## Tenant Creation
+
+When a user creates a new organization:
+
+1. Create a new Tenant.
+2. Automatically add the same user to TenantMembers with role OWNER.
+3. Create an initial Subscription using the selected Plan.
+4. Execute all operations inside a single database transaction.
+
+If any operation fails, none of the incomplete records should remain.
+
+The selected Plan must exist and have ACTIVE status.
+
+## Tenant Managers
+
+Each Tenant must have:
+
+- Exactly one OWNER.
+- Zero or one MANAGER.
+
+Both OWNER and MANAGER have access to the operational organizational panel.
+
+However, only OWNER can:
+
+- Add a MANAGER.
+- Remove a MANAGER.
+- Manage the organization's subscription.
+- Change or renew the subscription plan.
+
+MANAGER must not be able to remove the OWNER or modify the subscription.
+
+Do not implement ownership transfer in this version.
+
+A user may belong to multiple Tenants, possibly with different membership roles in each Tenant.
+
+## Tenant Suspension
+
+- Platform Admin can suspend or reactivate a Tenant.
+- Suspending a Tenant must block all ordinary tenant-scoped operations.
+- This includes operations by its otherwise valid OWNER and MANAGER.
+- Platform Admin may still inspect and reactivate a suspended Tenant.
+- Do not automatically delete or cancel the Tenant's memberships or subscription history when it is suspended.
+
+## Subscriptions
+
+- Plans are managed by Platform Admin.
+- Each Tenant has its own subscription.
+- Historical subscription records must be preserved.
+- A new ACTIVE subscription must not be created while another valid ACTIVE subscription exists for the same Tenant.
+- Expired subscriptions must be changed to EXPIRED.
+- Set DEFAULT_SUBSCRIPTION_DAYS through an environment variable, defaulting to 30 days.
+- Calculate ends_at based on starts_at and this configuration.
+- Use a scheduled task to expire subscriptions.
+- The expiration job must update only subscriptions whose status is ACTIVE and whose ends_at is at or before the current time.
+- Ensure repeated scheduled execution does not corrupt or duplicate data.
+- Internal access checks must also compare ends_at with the current time. Do not rely exclusively on the scheduled task to determine whether a subscription is valid.
+- Do not implement a real payment gateway or complex financial system for subscriptions.
+
+### Subscription Renewal and Expiration Logic
+
+When a Tenant requests a new subscription or renewal:
+
+1. Begin a database transaction.
+2. Check whether an existing ACTIVE subscription has already reached or passed its ends_at time.
+3. If it has expired, update its status to EXPIRED inside the same transaction.
+4. Check whether another valid ACTIVE subscription still exists.
+5. If a valid ACTIVE subscription exists, reject the request.
+6. Otherwise, create a new Subscription record.
+7. Preserve all historical subscription records.
+8. Never overwrite an old subscription record to represent a new purchase.
+
+The renewal operation must handle concurrent requests safely.
+
+Use the Partial Unique Index as the final database-level protection against multiple ACTIVE subscriptions.
+
+Handle unique-constraint conflicts gracefully and return an appropriate error instead of an unhandled server exception.
+
+The expiration scheduled task should run periodically, for example once every minute.
+
+---
+
+# 8. Authentication and Authorization
+
+Use JWT for user authentication.
+
+JWT payload must contain at least:
+
+- sub: User UUID
+- systemRole
+- iat
+- exp
+
+Sign tokens using JWT_SECRET from environment configuration.
+
+Default Access Token expiration should be 60 minutes and configurable through ENV.
+
+Do not create a RefreshTokens table in this version.
+
+Use Argon2id for password hashing.
+
+Implement appropriate NestJS Guards and Decorators for:
+
+- User authentication
+- PLATFORM_ADMIN authorization
+- OWNER authorization
+- MANAGER authorization
+- Tenant membership and ownership verification
+
+**Important current-user validation requirement:**
+
+On every authenticated request, verify the authenticated user's current status and system_role from the database.
+
+Do not rely solely on potentially outdated JWT claims.
+
+The authenticated user must exist and have status ACTIVE.
+
+The current database value of `system_role` is authoritative.
+
+If an administrator suspends a user, that user's access must be revoked immediately, even when their JWT has not expired.
+
+For Tenant-related endpoints, a valid JWT alone is not sufficient. Verify the user's actual membership in the requested Tenant.
+
+Never trust role or tenant_id values submitted by the frontend.
+
+Build Tenant Context from authenticated identity and verified database membership.
+
+A user may belong to multiple Tenants, so do not permanently associate a user with only one Tenant in the JWT.
+
+Tenant membership role must be read from the database, not trusted from the JWT or frontend.
+
+All tenant-scoped operations must also verify that the Tenant currently has status ACTIVE.
+
+Protect all organization-specific APIs against cross-tenant access.
+
+Never hardcode JWT secrets or internal service API keys.
+
+Validate required secrets during application startup. Reject weak or missing production secrets.
+
+---
+
+# 9. Required REST APIs
+
+Implement all APIs as real REST endpoints returning JSON.
+
+Base path:
+
+`/api/v1`
+
+All endpoints must be connected to the real database. Do not implement mock endpoints.
+
+## Authentication
+
+### POST /api/v1/auth/register
+
+Register an ordinary user.
+
+Input:
+
+- fullName
+- phone
+- email (optional)
+- password
+
+Return:
+
+- User information without password_hash
+- Access Token
+
+### POST /api/v1/auth/login
+
+Authenticate using phone number and password.
+
+Return:
+
+- Access Token
+- User information
+
+Reject suspended users and invalid credentials.
+
+### GET /api/v1/auth/me
+
+Return the authenticated user's profile.
+
+Requires JWT and current database user-status validation.
+
+## Plans
+
+### GET /api/v1/plans
+
+Return active plans available for subscription.
+
+### GET /api/v1/admin/plans
+
+Return all plans for Platform Admin.
+
+### POST /api/v1/admin/plans
+
+Create a new plan. Platform Admin only.
+
+### PATCH /api/v1/admin/plans/:planId
+
+Update a plan. Platform Admin only.
+
+Do not physically delete plans that have subscriptions. Set their status to INACTIVE instead.
+
+Do not allow inactive plans to be selected for new subscriptions.
+
+## Tenants
+
+### POST /api/v1/tenants
+
+Create a new Tenant for the authenticated user.
+
+Input:
+
+- name
+- slug (optional)
+- planId
+
+Create the following records within one database transaction:
+
+- Tenant
+- OWNER membership in TenantMembers
+- Active Subscription
+
+### GET /api/v1/tenants/mine
+
+Return all organizations to which the authenticated user belongs, including their membership roles.
+
+Only return Tenants whose status permits normal access.
+
+### GET /api/v1/tenants/:tenantId
+
+Return organization details. OWNER or MANAGER of that ACTIVE Tenant only.
+
+### PATCH /api/v1/tenants/:tenantId
+
+Update basic organization information. OWNER only.
+
+Reject access to suspended Tenants.
+
+### GET /api/v1/tenants/:tenantId/members
+
+List organization members. OWNER or MANAGER only.
+
+Reject access to suspended Tenants.
+
+### POST /api/v1/tenants/:tenantId/manager
+
+Add a MANAGER. OWNER only.
+
+Input:
+
+- userId
+
+The specified user must already exist and be active.
+
+The specified user may belong to other organizations.
+
+If the organization already has a MANAGER, reject the request with an appropriate error.
+
+Reject requests for suspended Tenants.
+
+### DELETE /api/v1/tenants/:tenantId/manager/:userId
+
+Remove the MANAGER. OWNER only.
+
+Do not allow the OWNER to be removed through this or any other public endpoint.
+
+Reject requests for suspended Tenants.
+
+## Subscriptions
+
+### GET /api/v1/tenants/:tenantId/subscription
+
+Return the current subscription and subscription history.
+
+OWNER and MANAGER may view subscription information, but only OWNER may manage it.
+
+Do not report a subscription as currently valid merely because its stored status is ACTIVE if its ends_at has already passed.
+
+### POST /api/v1/tenants/:tenantId/subscriptions
+
+Create a new subscription or renew an expired subscription. OWNER only.
+
+Use the renewal and expiration rules defined in Section 7.
+
+A new ACTIVE subscription may only be created when no other valid ACTIVE subscription exists.
+
+Input:
+
+- planId
+
+Store the selected plan's current price in price_at_purchase.
+
+Do not allow inactive plans to be selected for new subscriptions.
+
+Reject requests for suspended Tenants.
+
+## Platform Admin
+
+### GET /api/v1/admin/tenants
+
+List all registered Tenants, including suspended ones.
+
+### PATCH /api/v1/admin/tenants/:tenantId/status
+
+Activate or suspend a Tenant. Platform Admin only.
+
+### PATCH /api/v1/admin/users/:userId/status
+
+Activate or suspend a User. Platform Admin only.
+
+All admin routes must be accessible exclusively to PLATFORM_ADMIN.
+
+Admin access must use the current database role, not just the JWT role claim.
+
+Implement pagination for administrative list endpoints.
+
+Use suitable HTTP status codes and consistent error responses.
+
+## Health Check
+
+### GET /health
+
+Provide an unauthenticated health endpoint for Docker and local monitoring.
+
+It should report the service's basic health and database readiness without exposing credentials, connection strings, or other sensitive information.
+
+---
+
+# 10. Internal API for Other Microservices
+
+In the future, Event Management, Ticketing, and Audience & Marketing will need to verify organizational membership, status, and subscription limits.
+
+Implement the following internal API:
+
+### POST /api/v1/internal/tenants/:tenantId/context
+
+Input:
+
+- userId
+
+This API must only be accessible to authenticated backend microservices.
+
+Protect it using this HTTP header:
+
+`x-internal-service-key`
+
+Read the secret from ENV.
+
+Use a timing-safe secret comparison and never log the secret.
+
+The endpoint must not be exposed as a public user-facing API through the future API Gateway.
+
+Return:
+
+- tenantId
+- tenantStatus
+- isMember
+- memberRole
+- subscriptionStatus
+- startsAt
+- endsAt
+- planId
+- planName
+- maxActiveEvents
+- maxCampaignsPerMonth
+
+This allows other microservices to verify organizational permissions and subscription restrictions without directly accessing the Identity database.
+
+Rules:
+
+- Verify that the Tenant exists.
+- Verify that the Tenant is active.
+- Verify that the User exists and is active.
+- Verify actual Tenant membership.
+- Verify that the subscription exists, has ACTIVE status, and has not passed its ends_at time.
+- Do not trust any user role provided in the request body.
+- Never expose another Tenant's information.
+- If the user is not a member, return `isMember = false` and do not expose unauthorized Tenant information.
+- If the Tenant is suspended, return its suspended state but do not expose organizational data that should not be available to ordinary service operations.
+- If the subscription's ends_at has passed, treat it as expired even if the scheduled task has not yet updated the stored status.
+
+Do not create any API that allows other microservices to directly access or query the Identity database.
+
+---
+
+# 11. Microservice Communication and RabbitMQ Contracts
+
+Never implement the project as a Monolith.
+
+Communication rules:
+
+- Frontend will communicate with API Gateway through REST in the future.
+- Synchronous communication requiring immediate responses may use REST or gRPC.
+- Asynchronous business events and commands must use RabbitMQ.
+- Microservices must never directly query each other's databases.
+- Do not force every communication through RabbitMQ when a synchronous REST or gRPC request is more appropriate.
+
+For the project, RabbitMQ will use a shared durable Topic Exchange named:
+
+`saas.events`
+
+All shared messages must follow this envelope structure:
+
+```json
+{
+  "messageId": "unique-uuid",
+  "messageType": "OrderPaid",
+  "version": 1,
+  "occurredAt": "2026-12-23T12:00:00Z",
+  "producer": "ticketing-service",
+  "correlationId": "optional-id",
+  "tenantId": "tenant-uuid",
+  "data": {}
+}
+```
+
+Rules:
+
+- JSON encoded as UTF-8.
+- Unique messageId.
+- version for contract versioning.
+- occurredAt in UTC using ISO-8601.
+- tenantId for organization-related messages.
+- Event-specific data inside data.
+- Separate durable Queue for each Consumer.
+- Persistent delivery for important messages.
+- ACK after successful processing.
+- Idempotent Consumers.
+- Limited retries and Dead Letter Queue.
+
+Routing key format:
+
+`<producer>.<entity>.<action>.v1`
+
+The three main shared message contracts for the complete project are:
+
+## OrderPaid
+
+Producer: Ticketing
+
+Consumers: Audience and Notification
+
+Routing Key:
+
+`ticketing.order.paid.v1`
+
+Data:
+
+- orderId
+- userId
+- sessionId
+- eventId
+- eventTitle
+- eventCategory
+- amount
+- paidAt
+
+Do NOT duplicate tenantId inside data. It already exists in the common message envelope.
+
+## CampaignMessageRequested
+
+Producer: Audience
+
+Consumer: Notification
+
+Routing Key:
+
+`audience.campaign.message-requested.v1`
+
+Data:
+
+- campaignId
+- recipientUserId
+- channel
+- title
+- message
+
+Audience should create one message per campaign recipient so each recipient's delivery status can be tracked independently.
+
+## CampaignDeliveryResult
+
+Producer: Notification
+
+Consumer: Audience
+
+Routing Key:
+
+`notification.campaign.delivery-result.v1`
+
+Data:
+
+- campaignId
+- recipientUserId
+- status
+- attemptedAt
+- errorMessage (optional)
+
+In `packages/messaging-contracts`, create:
+
+- TypeScript interfaces or types for the shared envelope and message payloads.
+- Zod schemas for validating the envelope and each message.
+- Shared routing key constants.
+- Appropriate exports.
+- Documentation describing how future services should use these contracts.
+
+Use the exact message names, fields, routing keys, and envelope structure specified above.
+
+**Identity & Tenant does not need to publish or consume any of these three business messages in this implementation stage.**
+
+Do not invent unnecessary business events for Identity.
+
+Only prepare the shared contracts and their documentation for future microservices.
+
+RabbitMQ must be included in the Docker Compose infrastructure as a shared project dependency, but Identity must not depend on a RabbitMQ connection for its ordinary HTTP functionality.
+
+---
+
+# 12. API Security and Quality
+
+Implement:
+
+- Global Validation Pipe.
+- `whitelist: true`.
+- `forbidNonWhitelisted: true`.
+- `transform: true`.
+- Consistent error handling.
+- Correct HTTP status codes.
+- CORS configurable through ENV.
+- Helmet.
+- Rate limiting for Login and Register.
+- No password_hash in responses.
+- No sensitive database error details exposed to users.
+- Pagination for administrative lists.
+- Appropriate logging.
+- Configuration validation during application startup.
+
+Use `@nestjs/throttler` for rate limiting.
+
+All APIs should return consistent response structures.
+
+Successful response example:
+
+```json
+{
+  "success": true,
+  "data": {},
+  "message": "Operation completed successfully"
+}
+```
+
+Error response example:
+
+```json
+{
+  "success": false,
+  "error": {
+    "code": "TENANT_NOT_FOUND",
+    "message": "Tenant not found"
+  },
+  "timestamp": "2026-12-23T12:00:00Z",
+  "path": "/api/v1/tenants/..."
+}
+```
+
+Error messages should be understandable and suitable for troubleshooting.
+
+Never log:
+
+- Passwords
+- Password hashes
+- JWTs
+- Internal service keys
+- Database credentials
+- Full database connection strings
+
+---
+
+# 13. Docker and Runtime Environment
+
+Create a docker-compose.yml in the project root.
+
+Define at least the following infrastructure components.
+
+## PostgreSQL
+
+- A dedicated database named `identity_db`.
+- Username and password configurable through ENV.
+- Persistent volume.
+- Health Check.
+- Configurable port.
+
+This database belongs exclusively to Identity & Tenant Service.
+
+Four additional independent databases will be introduced when the other microservices are implemented.
+
+## RabbitMQ
+
+- RabbitMQ Management enabled.
+- Persistent volume.
+- AMQP port: 5672.
+- Management UI port: 15672.
+- Username and password configured through ENV.
+- Health Check.
+
+## Identity Service
+
+Create an independent Dockerfile for Identity.
+
+Use a compatible Node.js 26 LTS base image.
+
+The service must:
+
+- Connect to identity_db.
+- Read configuration from ENV.
+- Expose port 3001.
+- Provide a Health Check.
+- Build and run independently of other microservices.
+
+Do not create containers or executable code for the other four services at this stage.
+
+The project must support both Docker Compose execution and local development execution.
+
+Identity Service must depend on PostgreSQL, not on RabbitMQ, for its normal runtime.
+
+Use Docker health checks and correct service dependencies to avoid startup race conditions.
+
+The Identity container should wait for PostgreSQL to become healthy before starting.
+
+Do not make Identity depend on RabbitMQ availability for its ordinary HTTP endpoints.
+
+Provide a clear and reliable way to run Prisma production migrations using `prisma migrate deploy`.
+
+Do not use development-only migration commands as the production container startup procedure.
+
+---
+
+# 14. Seed and Initial Data
+
+Create a secure, idempotent Seed process.
+
+Platform Admin credentials must be provided through ENV:
+
+- PLATFORM_ADMIN_NAME
+- PLATFORM_ADMIN_PHONE
+- PLATFORM_ADMIN_PASSWORD
+
+If the required configuration is missing, do not create an administrator with a default or hardcoded password.
+
+Never store sensitive credentials in source code.
+
+For Plans, make it possible to seed three sample plans:
+
+- Basic
+- Professional
+- Enterprise
+
+Their prices and limits must be configurable through environment variables.
+
+Do not hardcode arbitrary commercial prices or restrictions as fixed business rules.
+
+If the required plan configuration is missing, do not create incomplete or invalid plan records.
+
+The Seed process must be idempotent and must not create duplicate plans or administrators when executed more than once.
+
+Do not overwrite an existing administrator's password during repeated Seed execution unless an explicit secure password-rotation operation is performed.
+
+Platform Admin must also be able to create and modify plans through the API.
+
+---
+
+# 15. Swagger and Documentation
+
+Generate Swagger documentation for the APIs.
+
+Documentation URL:
+
+`/docs`
+
+Document all:
+
+- Endpoints
+- DTOs
+- Request schemas
+- Response schemas
+- HTTP Status Codes
+- JWT requirements
+- Access permissions
+
+Create a complete Persian README.md containing:
+
+- Project overview.
+- Explanation of the Microservices architecture.
+- Identity & Tenant responsibilities.
+- Project folder structure.
+- Technologies used.
+- Required prerequisites.
+- ENV configuration.
+- Docker Compose startup instructions.
+- Database migration instructions.
+- Seed instructions.
+- Identity Service startup instructions.
+- Swagger URL.
+- Platform Admin login instructions.
+- Examples of important API requests.
+- Testing instructions.
+
+Also create `docs/architecture.md` explaining why this application is an independent Microservice and how it differs from a Monolithic application.
+
+Create `docs/rabbitmq-contract.md` documenting the shared message envelope, routing keys, producers, consumers, and message fields.
+
+### Important Language Requirements
+
+- All source code, variable names, class names, database identifiers, API identifiers, and technical documentation identifiers must use English.
+- README.md and explanatory documentation must be written in Persian.
+- Do not create a frontend in this task.
+- When the frontend is implemented in a future stage, ALL user-facing interfaces must be in Persian.
+- The future frontend must support right-to-left (RTL) layout, Persian labels, forms, navigation, validation messages, and user notifications.
+- Do not assume that writing this prompt in English means the final product should be English.
+
+---
+
+# 16. Testing Requirements
+
+Write real automated tests.
+
+At minimum, cover the following scenarios.
+
+## Authentication
+
+1. Successful user registration.
+2. Reject duplicate phone numbers.
+3. Reject duplicate email addresses.
+4. Prevent ordinary users from assigning themselves PLATFORM_ADMIN.
+5. Successful login.
+6. Reject incorrect passwords.
+7. Reject suspended users.
+8. Ensure password_hash is never returned.
+9. Reject an already issued JWT after the associated user has been suspended.
+10. Verify that database system_role, not a stale JWT role claim, controls authorization.
+
+## Tenants
+
+1. Successful Tenant creation.
+2. Automatic OWNER membership creation.
+3. Subscription creation within the same transaction.
+4. Complete rollback when Tenant creation fails.
+5. Reject duplicate slugs.
+6. List only Tenants belonging to the authenticated user.
+7. Prevent access to a Tenant where the user is not a member.
+8. Prevent OWNER and MANAGER from accessing a suspended Tenant through ordinary tenant-scoped endpoints.
+9. Ensure Platform Admin can still inspect a suspended Tenant.
+
+## TenantMembers
+
+1. Successfully add one MANAGER.
+2. Prevent adding a second MANAGER.
+3. Prevent creating a second OWNER.
+4. Prevent deleting an OWNER.
+5. Prevent demoting an OWNER.
+6. Allow only OWNER to manage MANAGER membership.
+7. Reject nonexistent or inactive users.
+8. Prevent duplicate user membership in the same Tenant.
+9. Allow the same user to belong to multiple different Tenants.
+
+## Plans and Subscriptions
+
+1. Create a Plan as PLATFORM_ADMIN.
+2. Prevent USER from accessing administrative APIs.
+3. Successfully create an active subscription.
+4. Prevent two ACTIVE subscriptions for the same Tenant.
+5. Preserve historical subscriptions.
+6. Correctly expire subscriptions.
+7. Correctly store price_at_purchase.
+8. Reject negative plan prices.
+9. Reject negative plan limits.
+10. Reject a Subscription whose ends_at is not later than starts_at.
+11. Reject a negative price_at_purchase.
+12. Reject inactive plans for new subscriptions.
+13. Renew an expired subscription without overwriting its historical record.
+14. Expire an overdue ACTIVE subscription before creating a replacement.
+15. Reject renewal when a valid ACTIVE subscription still exists.
+16. Handle concurrent renewal requests without creating two ACTIVE subscriptions.
+
+## Internal API
+
+1. Reject requests without a valid internal service key.
+2. Verify valid Tenant membership.
+3. Reject a user who is not a Tenant member.
+4. Return correct plan and restriction information.
+5. Reject access to suspended Tenants.
+6. Reject access when the subscription has expired.
+7. Reject inactive users.
+8. Verify that the request does not expose another Tenant's information.
+
+Use real PostgreSQL integration and E2E tests wherever practical.
+
+Do not mock the entire database layer.
+
+If Docker execution or real database testing is unavailable in the current AI Studio environment, clearly state which tests were not run and provide the exact commands to run them locally.
+
+Never claim that a test passed unless it was actually executed.
+
+---
+
+# 17. Code Quality Standards
+
+Code must be:
+
+- Clean and well organized.
+- Based on independent NestJS Modules, Services, and Controllers.
+- Structured so business logic does not live inside Controllers.
+- Properly validated through DTOs.
+- Designed with appropriate Prisma Service and data access patterns.
+- Free from unnecessary duplicated business logic.
+- Consistent in database naming.
+- Compatible with TypeScript Strict Mode.
+- Properly configured for environment variables.
+- Easy to extend with the remaining four microservices.
+
+For database constraints that are not directly expressible in Prisma Schema, create and preserve the appropriate SQL migration statements.
+
+After generating migrations, verify that:
+
+- All primary keys exist.
+- All foreign keys exist.
+- Composite primary keys are correct.
+- Unique indexes exist.
+- Partial Unique Indexes exist.
+- Check constraints exist.
+- Physical PostgreSQL table names and column names match the intended mappings.
+- Prisma Schema and actual PostgreSQL schema are consistent.
+
+Do not simplify the architecture at the expense of Microservice independence.
+
+Do not introduce unnecessary packages or abstractions.
+
+Do not create additional business tables beyond the five approved tables without a genuine technical necessity.
+
+---
+
+# 18. Explicitly Prohibited Actions
+
+The following are not allowed:
+
+1. Creating a Monolithic application and naming its modules as Microservices.
+2. Creating one NestJS Application that will later contain all other services as additional modules.
+3. Creating a React or other frontend application at this stage.
+4. Creating a shared database for all microservices.
+5. Allowing Identity to directly access other services' databases.
+6. Adding unapproved database tables without a genuine technical necessity.
+7. Changing the approved database design without a clear technical reason.
+8. Removing required composite primary keys or Partial Unique Indexes.
+9. Storing plain-text passwords.
+10. Hardcoding secrets or credentials.
+11. Using mock implementations instead of real APIs or database operations.
+12. Implementing the other four microservices in this stage.
+13. Installing Firebase or replacing PostgreSQL and RabbitMQ with default development-environment services.
+14. Leaving core functionality as TODO comments instead of implementing it.
+15. Claiming that the project works without actually checking what has been built and tested.
+16. Installing an unpinned latest Prisma version instead of the required stable Prisma 7 version.
+17. Using Prisma 6 configuration or generator patterns in a Prisma 7 project.
+18. Creating a second PrismaClient instance for every request.
+
+---
+
+# 19. Implementation Order
+
+Follow this order:
+
+Step 1: Create the Monorepo and configure the npm workspace.
+
+Step 2: Create the independent NestJS application for identity-service.
+
+Step 3: Install dependencies and correctly configure PostgreSQL and Prisma 7, including prisma.config.ts, the Prisma 7 client generator, and the PostgreSQL Driver Adapter.
+
+Step 4: Implement the five database tables and all required Primary Keys, Foreign Keys, Unique Constraints, Partial Unique Indexes, Check Constraints, and indexes.
+
+Step 5: Implement Authentication and Users.
+
+Step 6: Implement Tenants and TenantMembers.
+
+Step 7: Implement Plans and Subscriptions.
+
+Step 8: Implement the Internal API.
+
+Step 9: Configure Swagger, Security, Validation, Health Checks, and Error Handling.
+
+Step 10: Create Dockerfile, Docker Compose, Seed, and Documentation.
+
+Step 11: Write and execute automated tests and fix actual errors.
+
+Step 12: Verify the final Prisma Schema against the actual PostgreSQL database schema and verify that the generated migrations contain all required custom SQL indexes and constraints.
+
+Do not declare the task complete until the actual source files, migrations, and test implementation have been created and verified as far as the current environment permits.
+
+If you encounter a Build Mode limitation, create everything that can be created and honestly report the remaining limitations.
+
+---
+
+# 20. Final Expected Deliverables
+
+At the end, the project must contain:
+
+- Complete Identity & Tenant Service source code.
+- Independent NestJS Application.
+- Dedicated PostgreSQL database configuration.
+- Complete Prisma Schema.
+- prisma.config.ts.
+- Compatible stable Prisma 7 dependencies with exact version pins.
+- Generated Prisma Client configuration.
+- Real database migrations.
+- Required Partial Unique Indexes and Check Constraints.
+- Authentication and JWT.
+- User and Tenant management APIs.
+- Plan and Subscription management APIs.
+- Internal API for future microservices.
+- Dockerfile.
+- docker-compose.yml.
+- .env.example.
+- Secure Seed process.
+- Swagger documentation.
+- Automated tests.
+- Persian README.
+- RabbitMQ shared contracts.
+- Architecture and messaging documentation.
+
+Finally, provide a report containing:
+
+1. Important files created.
+2. Final project structure.
+3. Implemented API endpoints.
+4. Database tables and constraints.
+5. Exact Prisma package versions installed.
+6. Tests actually executed and their real results.
+7. Tests not executed and reasons.
+8. Exact commands for running the project locally.
+9. Files and information needed to implement the second microservice.
+
+**Final Objective: Deliver a real, independent, secure, documented, and maintainable Identity & Tenant Microservice that serves as the foundation of our five-microservice SaaS platform.**
+
+Now start implementing the actual project files. Do not return only an architectural explanation or a textual plan.

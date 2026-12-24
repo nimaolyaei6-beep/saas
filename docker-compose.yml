@@ -1,0 +1,100 @@
+services:
+  # Dedicated PostgreSQL database owned exclusively by Identity & Tenant Service.
+  # Future microservices must provision their own separate databases.
+  identity-postgres:
+    image: postgres:17-alpine
+    container_name: event-saas-identity-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-identity_app}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-identity_db}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - identity_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-identity_app} -d ${POSTGRES_DB:-identity_db}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - event-saas-network
+
+  # Shared RabbitMQ broker with Management UI for asynchronous platform events.
+  # Note: identity-service does NOT depend on RabbitMQ for its HTTP runtime.
+  rabbitmq:
+    image: rabbitmq:4-management-alpine
+    container_name: event-saas-rabbitmq
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER:-saas_broker}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS:?RABBITMQ_DEFAULT_PASS must be set in .env}
+    ports:
+      - "${RABBITMQ_AMQP_PORT:-5672}:5672"
+      - "${RABBITMQ_MANAGEMENT_PORT:-15672}:15672"
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    networks:
+      - event-saas-network
+
+  # Independent Identity & Tenant Microservice (depends ONLY on identity-postgres).
+  identity-service:
+    build:
+      context: .
+      dockerfile: apps/identity-service/Dockerfile
+    container_name: event-saas-identity-service
+    restart: unless-stopped
+    depends_on:
+      identity-postgres:
+        condition: service_healthy
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      IDENTITY_PORT: ${IDENTITY_PORT:-3001}
+      IDENTITY_DATABASE_URL: postgresql://${POSTGRES_USER:-identity_app}:${POSTGRES_PASSWORD}@identity-postgres:5432/${POSTGRES_DB:-identity_db}?schema=public
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set in .env}
+      JWT_ACCESS_EXPIRES_MINUTES: ${JWT_ACCESS_EXPIRES_MINUTES:-60}
+      INTERNAL_SERVICE_KEY: ${INTERNAL_SERVICE_KEY:?INTERNAL_SERVICE_KEY must be set in .env}
+      DEFAULT_SUBSCRIPTION_DAYS: ${DEFAULT_SUBSCRIPTION_DAYS:-30}
+      SUBSCRIPTION_EXPIRATION_CRON: ${SUBSCRIPTION_EXPIRATION_CRON:-* * * * *}
+      CORS_ORIGINS: ${CORS_ORIGINS:-}
+      SWAGGER_ENABLED: ${SWAGGER_ENABLED:-true}
+      AUTH_THROTTLE_TTL_MS: ${AUTH_THROTTLE_TTL_MS:-60000}
+      AUTH_THROTTLE_LIMIT: ${AUTH_THROTTLE_LIMIT:-10}
+      PLATFORM_ADMIN_NAME: ${PLATFORM_ADMIN_NAME:-}
+      PLATFORM_ADMIN_PHONE: ${PLATFORM_ADMIN_PHONE:-}
+      PLATFORM_ADMIN_PASSWORD: ${PLATFORM_ADMIN_PASSWORD:-}
+      SEED_PLAN_BASIC_PRICE: ${SEED_PLAN_BASIC_PRICE:-}
+      SEED_PLAN_BASIC_MAX_ACTIVE_EVENTS: ${SEED_PLAN_BASIC_MAX_ACTIVE_EVENTS:-}
+      SEED_PLAN_BASIC_MAX_CAMPAIGNS_PER_MONTH: ${SEED_PLAN_BASIC_MAX_CAMPAIGNS_PER_MONTH:-}
+      SEED_PLAN_PRO_PRICE: ${SEED_PLAN_PRO_PRICE:-}
+      SEED_PLAN_PRO_MAX_ACTIVE_EVENTS: ${SEED_PLAN_PRO_MAX_ACTIVE_EVENTS:-}
+      SEED_PLAN_PRO_MAX_CAMPAIGNS_PER_MONTH: ${SEED_PLAN_PRO_MAX_CAMPAIGNS_PER_MONTH:-}
+      SEED_PLAN_ENTERPRISE_PRICE: ${SEED_PLAN_ENTERPRISE_PRICE:-}
+      SEED_PLAN_ENTERPRISE_MAX_ACTIVE_EVENTS: ${SEED_PLAN_ENTERPRISE_MAX_ACTIVE_EVENTS:-}
+      SEED_PLAN_ENTERPRISE_MAX_CAMPAIGNS_PER_MONTH: ${SEED_PLAN_ENTERPRISE_MAX_CAMPAIGNS_PER_MONTH:-}
+    ports:
+      - "${IDENTITY_PORT:-3001}:3001"
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:3001/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))\""]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      - event-saas-network
+
+volumes:
+  identity_postgres_data:
+  rabbitmq_data:
+
+networks:
+  event-saas-network:
+    driver: bridge

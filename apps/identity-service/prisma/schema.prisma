@@ -1,0 +1,111 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum SystemRole {
+  PLATFORM_ADMIN
+  USER
+}
+
+enum UserStatus {
+  ACTIVE
+  SUSPENDED
+}
+
+enum TenantStatus {
+  ACTIVE
+  SUSPENDED
+}
+
+enum TenantMemberRole {
+  OWNER
+  MANAGER
+}
+
+enum PlanStatus {
+  ACTIVE
+  INACTIVE
+}
+
+enum SubscriptionStatus {
+  ACTIVE
+  EXPIRED
+  CANCELLED
+}
+
+model User {
+  id           String     @id @default(uuid()) @db.Uuid
+  fullName     String     @map("full_name") @db.VarChar(120)
+  phone        String     @unique @db.VarChar(20)
+  email        String?    @unique @db.VarChar(254)
+  passwordHash String     @map("password_hash") @db.Text
+  systemRole   SystemRole @default(USER) @map("system_role")
+  status       UserStatus @default(ACTIVE)
+  createdAt    DateTime   @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  memberships TenantMember[]
+
+  @@map("users")
+}
+
+model Tenant {
+  id        String       @id @default(uuid()) @db.Uuid
+  name      String       @db.VarChar(150)
+  slug      String       @unique @db.VarChar(180)
+  status    TenantStatus @default(ACTIVE)
+  createdAt DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  members       TenantMember[]
+  subscriptions Subscription[]
+
+  @@map("tenants")
+}
+
+model TenantMember {
+  tenantId String           @map("tenant_id") @db.Uuid
+  userId   String           @map("user_id") @db.Uuid
+  role     TenantMemberRole
+  joinedAt DateTime         @default(now()) @map("joined_at") @db.Timestamptz(6)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  user   User   @relation(fields: [userId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+
+  @@id([tenantId, userId])
+  @@index([userId], map: "tenant_members_user_id_idx")
+  @@map("tenant_members")
+}
+
+model Plan {
+  id                   String     @id @default(uuid()) @db.Uuid
+  name                 String     @unique @db.VarChar(100)
+  price                Decimal    @db.Decimal(14, 2)
+  maxActiveEvents      Int        @map("max_active_events")
+  maxCampaignsPerMonth Int        @map("max_campaigns_per_month")
+  status               PlanStatus @default(ACTIVE)
+
+  subscriptions Subscription[]
+
+  @@map("plans")
+}
+
+model Subscription {
+  id              String             @id @default(uuid()) @db.Uuid
+  tenantId        String             @map("tenant_id") @db.Uuid
+  planId          String             @map("plan_id") @db.Uuid
+  status          SubscriptionStatus
+  startsAt        DateTime           @map("starts_at") @db.Timestamptz(6)
+  endsAt          DateTime           @map("ends_at") @db.Timestamptz(6)
+  priceAtPurchase Decimal            @map("price_at_purchase") @db.Decimal(14, 2)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  plan   Plan   @relation(fields: [planId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+
+  @@index([tenantId], map: "subscriptions_tenant_id_idx")
+  @@index([planId], map: "subscriptions_plan_id_idx")
+  @@map("subscriptions")
+}
