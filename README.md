@@ -220,8 +220,15 @@ npm run build
 # تست‌های واحد (بدون نیاز به دیتابیس)
 npm test
 
-# تست‌های یکپارچه‌سازی و E2E روی PostgreSQL واقعی
-IDENTITY_DATABASE_URL="postgresql://identity_app:PASSWORD@localhost:5432/identity_db?schema=public" \
+# تست‌های یکپارچه‌سازی و E2E روی PostgreSQL واقعی (فقط روی دیتابیس اختصاصی تست با پسوند _test)
+# هشدار: تست‌های E2E تمام جداول سرویس Identity را با TRUNCATE پاک می‌کنند.
+# هرگز این دستور را روی identity_db یا دیتابیس دارای داده واقعی اجرا نکنید.
+# ابتدا دیتابیس خالی identity_db_test را بسازید و مایگریشن‌ها را روی آن اعمال کنید:
+IDENTITY_DATABASE_URL="postgresql://identity_app:PASSWORD@localhost:5432/identity_db_test?schema=public" \
+JWT_SECRET="your-test-jwt-secret-min-32-characters-long" \
+INTERNAL_SERVICE_KEY="your-test-internal-service-key-min-32-chars" \
+npm run prisma:migrate:deploy && \
+IDENTITY_DATABASE_URL="postgresql://identity_app:PASSWORD@localhost:5432/identity_db_test?schema=public" \
 JWT_SECRET="your-test-jwt-secret-min-32-characters-long" \
 INTERNAL_SERVICE_KEY="your-test-internal-service-key-min-32-chars" \
 npm run test:e2e

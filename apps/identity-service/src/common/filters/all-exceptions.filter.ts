@@ -71,7 +71,7 @@ export class AllExceptionsFilter implements ExceptionFilter {
       if (code === ERROR_CODES.INTERNAL_SERVER_ERROR) {
         if (status === HttpStatus.BAD_REQUEST) code = ERROR_CODES.VALIDATION_ERROR;
         else if (status === HttpStatus.UNAUTHORIZED) code = ERROR_CODES.UNAUTHORIZED;
-        else if (status === HttpStatus.FORBIDDEN) code = ERROR_CODES.TENANT_ACCESS_DENIED;
+        else if (status === HttpStatus.FORBIDDEN) code = ERROR_CODES.FORBIDDEN;
         else if (status === HttpStatus.NOT_FOUND) code = ERROR_CODES.NOT_FOUND;
         else if (status === HttpStatus.CONFLICT) code = ERROR_CODES.CONFLICT;
       }

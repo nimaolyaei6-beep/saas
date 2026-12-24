@@ -12,10 +12,10 @@ export class ApiSuccessEnvelopeDto<T = unknown> {
 }
 
 export class ApiErrorDetailDto {
-  @ApiProperty({ example: 'TENANT_NOT_FOUND' })
+  @ApiProperty({ example: 'ERROR_CODE' })
   code!: string;
 
-  @ApiProperty({ example: 'Tenant not found' })
+  @ApiProperty({ example: 'A human-readable error message' })
   message!: string;
 }
 
@@ -29,6 +29,6 @@ export class ApiErrorEnvelopeDto {
   @ApiProperty({ example: '2026-12-23T12:00:00.000Z' })
   timestamp!: string;
 
-  @ApiProperty({ example: '/api/v1/tenants/...' })
+  @ApiProperty({ example: '/api/v1/...' })
   path!: string;
 }
