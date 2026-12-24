@@ -10,6 +10,7 @@ import type { Request, Response } from 'express';
 import { ERROR_CODES, type ErrorCode } from '../constants/error-codes.js';
 import { AppException } from '../exceptions/app.exception.js';
 import { redactSensitiveText } from '../logger/sanitized-logger.js';
+import { extractPrismaErrorInfo } from '../utils/prisma-error.util.js';
 
 interface ErrorResponseBody {
   success: false;
@@ -71,6 +72,31 @@ export class AllExceptionsFilter implements ExceptionFilter {
         else if (status === HttpStatus.SERVICE_UNAVAILABLE) code = ERROR_CODES.SERVICE_UNAVAILABLE;
       }
     } else {
+      const prismaInfo = extractPrismaErrorInfo(exception);
+      if (prismaInfo) {
+        if (prismaInfo.code === '23P01') {
+          status = HttpStatus.CONFLICT;
+          code = ERROR_CODES.TIME_SLOT_OVERLAP;
+          message = 'The requested time slot overlaps an existing active time slot.';
+        } else if (prismaInfo.code === 'P2002' || prismaInfo.code === '23505') {
+          status = HttpStatus.CONFLICT;
+          code = ERROR_CODES.CONFLICT;
+          message = 'A record with the same unique value already exists.';
+        } else if (prismaInfo.code === '23514' || prismaInfo.code === 'P2004') {
+          status = HttpStatus.BAD_REQUEST;
+          code = ERROR_CODES.DATABASE_CONSTRAINT_VIOLATION;
+          message = 'The request violates a database integrity constraint.';
+        } else if (prismaInfo.code === 'P2003' || prismaInfo.code === '23503') {
+          status = HttpStatus.CONFLICT;
+          code = ERROR_CODES.DATABASE_CONSTRAINT_VIOLATION;
+          message = 'Operation violates a relational reference constraint.';
+        } else if (prismaInfo.code === 'P2025') {
+          status = HttpStatus.NOT_FOUND;
+          code = ERROR_CODES.NOT_FOUND;
+          message = 'Requested resource was not found.';
+        }
+      }
+
       const rawError = exception instanceof Error ? exception.message : String(exception);
       this.logger.error(
         `Unhandled exception on ${request?.method ?? 'UNKNOWN'} ${path}: ${redactSensitiveText(rawError)}`,

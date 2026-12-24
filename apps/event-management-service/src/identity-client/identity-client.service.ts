@@ -1,0 +1,197 @@
+import { HttpStatus, Injectable, Logger } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { isUUID } from 'class-validator';
+import {
+  SUBSCRIPTION_STATUSES,
+  TENANT_MEMBER_ROLES,
+  TENANT_STATUSES,
+  type SubscriptionStatus,
+  type TenantMemberRole,
+  type TenantStatus,
+  type VerifiedTenantContext,
+} from '../auth/jwt.types.js';
+import { ERROR_CODES } from '../common/constants/error-codes.js';
+import { AppException } from '../common/exceptions/app.exception.js';
+import type { AppEnvConfig } from '../config/env.validation.js';
+
+export const INTERNAL_SERVICE_KEY_HEADER = 'x-internal-service-key';
+
+function isNullableString(value: unknown): value is string | null {
+  return value === null || typeof value === 'string';
+}
+
+function isNullableNumber(value: unknown): value is number | null {
+  return value === null || (typeof value === 'number' && Number.isFinite(value));
+}
+
+function validateTenantContextPayload(
+  rawData: unknown,
+  expectedTenantId: string,
+): VerifiedTenantContext | null {
+  if (typeof rawData !== 'object' || rawData === null) {
+    return null;
+  }
+  const d = rawData as Record<string, unknown>;
+
+  if (typeof d.tenantId !== 'string' || !isUUID(d.tenantId) || d.tenantId !== expectedTenantId) {
+    return null;
+  }
+  if (
+    typeof d.tenantStatus !== 'string' ||
+    !(TENANT_STATUSES as readonly string[]).includes(d.tenantStatus)
+  ) {
+    return null;
+  }
+  if (typeof d.isMember !== 'boolean') {
+    return null;
+  }
+  if (
+    d.memberRole !== null &&
+    (typeof d.memberRole !== 'string' ||
+      !(TENANT_MEMBER_ROLES as readonly string[]).includes(d.memberRole))
+  ) {
+    return null;
+  }
+  if (
+    d.subscriptionStatus !== null &&
+    (typeof d.subscriptionStatus !== 'string' ||
+      !(SUBSCRIPTION_STATUSES as readonly string[]).includes(d.subscriptionStatus))
+  ) {
+    return null;
+  }
+  if (
+    !isNullableString(d.startsAt) ||
+    !isNullableString(d.endsAt) ||
+    !isNullableString(d.planId) ||
+    !isNullableString(d.planName) ||
+    !isNullableNumber(d.maxActiveEvents) ||
+    !isNullableNumber(d.maxCampaignsPerMonth)
+  ) {
+    return null;
+  }
+
+  return {
+    tenantId: d.tenantId,
+    tenantStatus: d.tenantStatus as TenantStatus,
+    isMember: d.isMember,
+    memberRole: d.memberRole as TenantMemberRole | null,
+    subscriptionStatus: d.subscriptionStatus as SubscriptionStatus | null,
+    startsAt: d.startsAt,
+    endsAt: d.endsAt,
+    planId: d.planId,
+    planName: d.planName,
+    maxActiveEvents: d.maxActiveEvents,
+    maxCampaignsPerMonth: d.maxCampaignsPerMonth,
+  };
+}
+
+@Injectable()
+export class IdentityClientService {
+  private readonly logger = new Logger(IdentityClientService.name);
+
+  constructor(private readonly configService: ConfigService<AppEnvConfig, true>) {}
+
+  /**
+   * Calls Identity Service internal tenant-context endpoint with backend-only
+   * internal service key and bounded timeout. Fails closed with 503 on any
+   * transport, timeout, status (except 404), or response-validation failure.
+   */
+  async getTenantContext(
+    tenantId: string,
+    userId: string,
+  ): Promise<VerifiedTenantContext> {
+    const baseUrl = this.configService.get('IDENTITY_SERVICE_URL', { infer: true });
+    const internalServiceKey = this.configService.get('INTERNAL_SERVICE_KEY', {
+      infer: true,
+    });
+    const timeoutMs = this.configService.get('SERVICE_HTTP_TIMEOUT_MS', {
+      infer: true,
+    });
+
+    const url = `${baseUrl}/api/v1/internal/tenants/${encodeURIComponent(tenantId)}/context`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          [INTERNAL_SERVICE_KEY_HEADER]: internalServiceKey,
+        },
+        body: JSON.stringify({ userId }),
+        signal: controller.signal,
+      });
+    } catch (error) {
+      const reason = error instanceof Error && error.name === 'AbortError' ? 'timeout' : 'network error';
+      this.logger.error(`Identity tenant-context request failed (${reason}).`);
+      throw new AppException(
+        ERROR_CODES.IDENTITY_SERVICE_UNAVAILABLE,
+        'Unable to verify tenant context with Identity Service at this time',
+        HttpStatus.SERVICE_UNAVAILABLE,
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (response.status === HttpStatus.NOT_FOUND) {
+      throw new AppException(
+        ERROR_CODES.TENANT_NOT_FOUND,
+        'Tenant not found',
+        HttpStatus.NOT_FOUND,
+      );
+    }
+
+    if (!response.ok) {
+      this.logger.error(
+        `Identity tenant-context endpoint returned unexpected HTTP status ${response.status}.`,
+      );
+      throw new AppException(
+        ERROR_CODES.IDENTITY_SERVICE_UNAVAILABLE,
+        'Unable to verify tenant context with Identity Service at this time',
+        HttpStatus.SERVICE_UNAVAILABLE,
+      );
+    }
+
+    let payload: unknown;
+    try {
+      payload = await response.json();
+    } catch {
+      this.logger.error('Identity tenant-context response was not valid JSON.');
+      throw new AppException(
+        ERROR_CODES.IDENTITY_SERVICE_UNAVAILABLE,
+        'Received invalid response from Identity Service',
+        HttpStatus.SERVICE_UNAVAILABLE,
+      );
+    }
+
+    if (
+      typeof payload !== 'object' ||
+      payload === null ||
+      (payload as Record<string, unknown>).success !== true
+    ) {
+      this.logger.error('Identity tenant-context response envelope was malformed.');
+      throw new AppException(
+        ERROR_CODES.IDENTITY_SERVICE_UNAVAILABLE,
+        'Received malformed response envelope from Identity Service',
+        HttpStatus.SERVICE_UNAVAILABLE,
+      );
+    }
+
+    const validated = validateTenantContextPayload(
+      (payload as Record<string, unknown>).data,
+      tenantId,
+    );
+    if (!validated) {
+      this.logger.error('Identity tenant-context payload failed schema validation.');
+      throw new AppException(
+        ERROR_CODES.IDENTITY_SERVICE_UNAVAILABLE,
+        'Received invalid tenant context payload from Identity Service',
+        HttpStatus.SERVICE_UNAVAILABLE,
+      );
+    }
+
+    return validated;
+  }
+}

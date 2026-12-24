@@ -1,0 +1,922 @@
+# Event Management Service — Phase 2: Business Models, Database, APIs and Business Logic
+
+You are working inside an existing NestJS microservices monorepo for an Event SaaS platform.
+
+Your task is to implement **Phase 2 of the Event Management Service** on top of the existing Phase 1 infrastructure.
+
+This is an implementation task, not a planning task. Inspect the existing project first, understand its actual conventions, then implement the required changes. Do not merely produce a plan or recommendations.
+
+The Phase 1 infrastructure has already been built, Docker Compose has been validated, and the Event Management container and its dedicated PostgreSQL database have successfully started and passed the `/health` endpoint.
+
+The existing codebase is the source of truth. Do not replace working infrastructure or redesign unrelated services.
+
+---
+
+## 1. CRITICAL SCOPE AND PROTECTION RULES
+
+The existing monorepo contains:
+
+- `apps/identity-service/`
+- `apps/event-management-service/`
+- `packages/messaging-contracts/`
+- Root Docker Compose and workspace configuration.
+
+The Event Management service already has:
+
+- NestJS application structure
+- Prisma 7 configuration
+- PostgreSQL driver adapter
+- Independent PostgreSQL database (`event_db`)
+- Health endpoint
+- Environment validation
+- Shared response interceptor and exception filter
+- Dockerfile and Docker Compose configuration
+- Root npm scripts for Event Management
+
+**Preserve all of the above.**
+
+Strict rules:
+
+1. Do not modify Identity Service source code, Prisma schema, database migrations, or its existing behavior.
+2. Do not modify `packages/messaging-contracts/`.
+3. Do not change the root `npm run dev` script. It must remain exactly:
+
+   `npm --workspace=@event-saas/identity-service run start:dev`
+
+4. Do not change the existing Identity database or its connection settings.
+5. Do not change JWT secrets, internal service keys, PostgreSQL passwords, or other real environment values.
+6. Never read, print, copy, expose, or overwrite the user's real `.env` values.
+7. Do not introduce a mandatory Ticketing Service dependency.
+8. Do not create fake Ticketing APIs, fake Ticketing database tables, or placeholder implementations that pretend Ticketing already exists.
+9. Do not introduce RabbitMQ events or modify shared RabbitMQ contracts in this phase.
+10. Do not create additional business tables beyond the five specified below.
+11. Do not add a frontend or API Gateway in this phase.
+12. Do not use destructive database commands such as `migrate reset`, `db push --force-reset`, `DROP DATABASE`, or `TRUNCATE`.
+13. Do not rewrite existing Phase 1 files unless an actual implementation requirement makes it necessary. Explain any necessary infrastructure change in the final report.
+
+Before editing, inspect the existing Event Management files, root package scripts, Dockerfile, Docker Compose configuration, Prisma configuration, shared response conventions, and Identity Service internal API implementation.
+
+Use the existing project versions and TypeScript strict ESM conventions.
+
+---
+
+## 2. SERVICE RESPONSIBILITY
+
+Event Management owns:
+
+- Venues
+- Physical Seats
+- Events
+- Predefined TimeSlots
+- Sessions
+
+It does NOT own:
+
+- Reservations
+- Orders
+- Payments
+- Tickets
+- Session seat availability
+- Temporary seat holds
+- Sold or blocked ticket inventory
+
+These belong to the future Ticketing Service.
+
+Event Management and Identity must remain separate microservices with independent databases.
+
+The Event Management database is `event_db`.
+
+Do not create cross-service foreign keys or access the Identity database directly.
+
+The `tenant_id` values in Event Management are external UUID identifiers issued by Identity Service.
+
+---
+
+## 3. DATABASE DESIGN — EXACTLY FIVE BUSINESS TABLES
+
+Implement exactly these five Prisma models:
+
+1. `Venue`
+2. `Seat`
+3. `Event`
+4. `TimeSlot`
+5. `Session`
+
+Use PostgreSQL, UUID primary keys, snake_case database naming, explicit native data types, and appropriate indexes and constraints.
+
+Use `created_at` and `updated_at` timestamps where specified.
+
+### 3.1 Venue
+
+A Venue represents a physical location where events can take place.
+
+Required fields:
+
+| Field | Database type | Nullable | Description |
+|---|---|---|---|
+| id | UUID | No | Primary key |
+| tenant_id | UUID | Yes | Tenant owner; NULL for system catalog venues |
+| is_catalog | BOOLEAN | No | Identifies a system-managed catalog venue |
+| name | VARCHAR(150) | No | Venue name |
+| city | VARCHAR(100) | No | City |
+| address | TEXT | No | Full address |
+| description | TEXT | Yes | Optional description |
+| is_active | BOOLEAN | No | Whether the venue can be selected for new sessions |
+| created_at | TIMESTAMPTZ | No | Creation time |
+| updated_at | TIMESTAMPTZ | No | Last update time |
+
+Use appropriate defaults for UUIDs, booleans, and timestamps.
+
+#### Venue ownership and catalog rules
+
+There are exactly two venue types:
+
+**A. System catalog venues**
+
+- `is_catalog = true`
+- `tenant_id = NULL`
+- Managed exclusively by a `PLATFORM_ADMIN`.
+- Ordinary organizers can browse and select them.
+- Ordinary organizers cannot edit, delete, deactivate, or modify their seats.
+- A session can reference a catalog venue directly through `venue_id`.
+- Do not copy catalog venues into tenant-owned records.
+- Do not introduce a separate venue-catalog business table or tenant-to-catalog mapping table.
+
+**B. Tenant-owned custom venues**
+
+- `is_catalog = false`
+- `tenant_id` contains the owning tenant UUID.
+- Created and managed by authorized members of that tenant.
+- Only that tenant's authorized members may view and manage them.
+
+Add a PostgreSQL CHECK constraint to guarantee:
+
+- Catalog venue → `tenant_id IS NULL`
+- Tenant-owned venue → `tenant_id IS NOT NULL`
+
+Do not allow clients to set `tenant_id` or `is_catalog` arbitrarily. Assign these values from the authenticated context and the relevant endpoint.
+
+Add indexes appropriate for:
+- Tenant-owned venue lookups
+- Active catalog venue lookups
+- City-based catalog filtering
+
+A Venue's capacity must be calculated from its Seats. Do not add a redundant `capacity` column.
+
+### 3.2 Seat
+
+A Seat represents a physical seat belonging to a Venue.
+
+Required fields:
+
+| Field | Database type | Nullable | Description |
+|---|---|---|---|
+| id | UUID | No | Primary key |
+| venue_id | UUID | No | FK to Venue |
+| row_label | VARCHAR(20) | No | Row label |
+| seat_number | INTEGER | No | Seat number |
+| created_at | TIMESTAMPTZ | No | Creation time |
+| updated_at | TIMESTAMPTZ | No | Last update time |
+
+Rules:
+
+- `venue_id` is an internal FK to `Venue.id`.
+- Use `ON DELETE RESTRICT` or another safe behavior consistent with preserving referenced venue data.
+- `seat_number > 0`.
+- `row_label` must not be empty or whitespace.
+- Normalize row labels before saving, at minimum by trimming whitespace and applying a consistent casing convention.
+- Enforce uniqueness of `(venue_id, row_label, seat_number)`.
+- Add an index on `venue_id`.
+
+**Do not add `is_blocked`, `is_reserved`, `is_sold`, or ticket availability fields to this table.**
+
+A physical seat can be unavailable for one specific session but available for another. That state belongs to Ticketing's future `SessionSeats` table.
+
+### 3.3 Event
+
+An Event represents an organizer's event.
+
+Required fields:
+
+| Field | Database type | Nullable | Description |
+|---|---|---|---|
+| id | UUID | No | Primary key |
+| tenant_id | UUID | No | External Identity tenant UUID |
+| title | VARCHAR(200) | No | Event title |
+| description | TEXT | Yes | Optional description |
+| category | VARCHAR(50) | No | Event category |
+| status | ENUM | No | Event lifecycle status |
+| created_at | TIMESTAMPTZ | No | Creation time |
+| updated_at | TIMESTAMPTZ | No | Last update time |
+
+The category must be a VARCHAR rather than a PostgreSQL ENUM so new categories can be introduced later without a database enum migration.
+
+For the initial implementation, validate these values in application code:
+
+- `CONCERT`
+- `THEATER`
+- `COMEDY`
+- `FESTIVAL`
+- `CONFERENCE`
+- `OTHER`
+
+Keep category validation centralized so future categories can be added easily.
+
+Event statuses:
+
+- `DRAFT`
+- `PUBLISHED`
+- `CANCELLED`
+- `COMPLETED`
+
+Use a Prisma enum mapped to an appropriate PostgreSQL enum.
+
+Lifecycle rules:
+
+- New Events start as `DRAFT`.
+- `DRAFT` can be edited.
+- Publishing requires valid event data and at least one valid scheduled session.
+- Publishing also requires an active Identity subscription and sufficient plan quota.
+- A `PUBLISHED` event can be cancelled.
+- An event can become `COMPLETED` only when all its sessions are in terminal states and at least one session has been completed.
+- When all sessions are cancelled, the event should become `CANCELLED`.
+- `CANCELLED` and `COMPLETED` are final states and cannot return to `DRAFT` or `PUBLISHED`.
+- Do not physically delete published, cancelled, or completed event history.
+- A Draft event may be physically deleted only when it has no associated sessions.
+
+Do not store event start or end dates in Event. These are derived from Sessions.
+
+### 3.4 TimeSlot
+
+TimeSlots are system-managed predefined daily time ranges.
+
+Required fields:
+
+| Field | Database type | Nullable | Description |
+|---|---|---|---|
+| id | UUID | No | Primary key |
+| starts_at | TIME | No | Start time |
+| ends_at | TIME | No | End time |
+| is_active | BOOLEAN | No | Whether organizers can select this slot |
+| created_at | TIMESTAMPTZ | No | Creation time |
+| updated_at | TIMESTAMPTZ | No | Last update time |
+
+Use PostgreSQL TIME with appropriate precision.
+
+Initial TimeSlot records must be:
+
+| starts_at | ends_at |
+|---|---|
+| 14:00 | 16:00 |
+| 16:00 | 18:00 |
+| 18:00 | 20:00 |
+| 20:00 | 22:00 |
+
+These are daily local-time ranges, not timestamps with dates.
+
+Rules:
+
+- `starts_at < ends_at`.
+- Active time ranges must not overlap.
+- Back-to-back ranges are valid; for example, 14:00–16:00 and 16:00–18:00 do not overlap.
+- Organizers can only select active TimeSlots.
+- Only `PLATFORM_ADMIN` can create, edit, or deactivate TimeSlots.
+- Do not let ordinary organizers create custom TimeSlots.
+
+Preserve historical session data:
+
+- If a TimeSlot has ever been referenced by a Session, do not change its start or end time.
+- It may be deactivated so it cannot be selected for new sessions.
+- It must not be physically deleted while referenced.
+
+Implement database-level protection for active TimeSlot overlap, preferably using a PostgreSQL exclusion constraint over half-open time ranges `[start, end)` and a partial condition applying to active slots only.
+
+Also enforce `starts_at < ends_at` at the database level.
+
+The overlap rule must be protected against concurrent requests, not only checked in application code.
+
+Seed the four initial TimeSlots idempotently as part of the initial migration or through a reliable startup seed mechanism. Prefer an initial migration that inserts these four records safely without creating duplicates.
+
+Do not invent catalog venue records. The platform administrator can populate the catalog later using the admin API.
+
+### 3.5 Session
+
+A Session represents one scheduled occurrence of an Event at a Venue during a TimeSlot on a specific date.
+
+Required fields:
+
+| Field | Database type | Nullable | Description |
+|---|---|---|---|
+| id | UUID | No | Primary key |
+| event_id | UUID | No | FK to Event |
+| venue_id | UUID | No | FK to Venue |
+| time_slot_id | UUID | No | FK to TimeSlot |
+| session_date | DATE | No | Event date |
+| ticket_price | BIGINT | No | Base ticket price |
+| status | ENUM | No | Session lifecycle status |
+| created_at | TIMESTAMPTZ | No | Creation time |
+| updated_at | TIMESTAMPTZ | No | Last update time |
+
+Session statuses:
+
+- `SCHEDULED`
+- `CANCELLED`
+- `COMPLETED`
+
+Rules:
+
+1. `ticket_price >= 0`.
+2. Unique `(event_id, session_date, time_slot_id)`.
+3. Unique `(venue_id, session_date, time_slot_id)`.
+4. A venue cannot host two sessions in the same time slot and date, even if different tenants are scheduling events there.
+5. A session must reference an existing Event, Venue, and TimeSlot.
+6. The Event must belong to the authenticated tenant.
+7. The Venue must either be an active system catalog venue or an active venue owned by the authenticated tenant.
+8. The selected TimeSlot must be active.
+9. The Venue must contain at least one physical Seat before it can be used for a session.
+10. A session's price must be stored as an integer using BIGINT, never floating point.
+
+Use restrictive FK behavior to preserve history.
+
+Because JavaScript JSON cannot directly serialize BigInt, convert `ticket_price` safely when constructing API responses. Prefer a decimal string to avoid precision loss.
+
+Do not add Ticketing inventory or reservation fields to Session.
+
+---
+
+## 4. VENUE AND SEAT EDITING RULES
+
+Implement the following rules carefully.
+
+### System catalog venues
+
+- Only Platform Admin can create, update, archive, or manage their seat layouts.
+- Organizers can only browse and select catalog venues.
+- Organizers must never modify catalog venue details or catalog seats.
+- A catalog venue can be edited by Platform Admin only when it has no `SCHEDULED` sessions across all tenants.
+- A catalog venue can be archived only when doing so does not invalidate scheduled sessions.
+- Do not hard-delete a catalog venue if it has historical Sessions.
+
+### Tenant-owned custom venues
+
+- Only `OWNER` or `MANAGER` of the owning tenant can manage them.
+- The venue and its seat layout can be edited only when it has no `SCHEDULED` sessions.
+- `SCHEDULED` includes both future and currently running sessions.
+- If all sessions are `COMPLETED`, `CANCELLED`, or no sessions exist, editing the venue and its seat layout is allowed.
+- The organizer may add, edit, or remove seats while editing an eligible custom venue.
+- An organizer must not edit another tenant's venue.
+- A custom venue can be physically deleted only if no Session has ever referenced it.
+- If it has historical Sessions, archive it by setting `is_active = false` instead of deleting it.
+
+Perform seat-layout replacement or bulk editing inside a database transaction.
+
+Protect against race conditions: creating a Session and editing a Venue's seat layout must not bypass the scheduled-session restriction when requests arrive concurrently. Use appropriate transactional locking or another robust PostgreSQL-safe approach.
+
+Historical ticket data must not be changed by later venue edits. The future Ticketing Service must snapshot row labels and seat numbers into its own SessionSeats records. Document this requirement.
+
+---
+
+## 5. SESSION SEAT BLOCKING — FUTURE TICKETING RESPONSIBILITY
+
+A seat may physically exist in a venue but be unavailable for sale during a specific Session.
+
+This is an important product requirement.
+
+However, blocking is not a property of the physical Seat. It belongs to the combination of a Session and a physical Seat.
+
+The future Ticketing Service must manage SessionSeats with statuses such as:
+
+- `AVAILABLE`
+- `HELD`
+- `SOLD`
+- `BLOCKED`
+
+`BLOCKED` means the organizer has made that particular seat unavailable for that specific Session.
+
+A blocked seat must never be reservable or purchasable.
+
+The same physical seat may be `BLOCKED` for one Session and `AVAILABLE` for another.
+
+The future Ticketing Service also owns the 10-minute temporary reservation hold.
+
+For this Phase 2:
+
+- Do not create `SessionSeats`.
+- Do not add blocking fields to `Seats`.
+- Do not create fake Ticketing endpoints.
+- Do not implement fake reservation logic.
+- Document this ownership boundary in the Event Management README or service documentation.
+
+---
+
+## 6. IDENTITY SERVICE INTEGRATION
+
+Implement secure JWT authentication and tenant-context authorization using the existing Identity Service.
+
+First inspect the actual Identity implementation. The current Identity JWT payload contains:
+
+- `sub`: user UUID
+- `systemRole`: `PLATFORM_ADMIN` or `USER`
+
+Use the same JWT secret already configured for both services. Do not modify the secret.
+
+Add `@nestjs/jwt` as a direct dependency of Event Management, using the version already used by Identity Service (`12.0.6`). Update the workspace lockfile using npm; do not manually fabricate lockfile contents.
+
+### JWT authentication
+
+Implement an Event Management authentication guard that:
+
+- Extracts a Bearer token.
+- Verifies its signature using the existing `JWT_SECRET`.
+- Verifies expiration.
+- Accepts only the expected JWT algorithm used by Identity.
+- Validates `sub` as a UUID.
+- Validates `systemRole` against the known Identity system roles.
+- Rejects missing, invalid, expired, or malformed tokens with 401.
+- Never trusts a user ID, role, or tenant ID supplied in the request body as proof of identity.
+
+The existing `/health` endpoint must remain publicly accessible and must not require JWT authentication.
+
+Swagger documentation should remain accessible according to the existing configuration.
+
+### Platform Admin authorization
+
+Platform-wide catalog and TimeSlot management endpoints must require:
+
+`systemRole === PLATFORM_ADMIN`
+
+Use the signed JWT claim. Do not accept a client-supplied role.
+
+### Tenant authorization
+
+Every tenant-scoped operation must verify the tenant context using the existing Identity internal API.
+
+The existing endpoint is:
+
+`POST /api/v1/internal/tenants/:tenantId/context`
+
+Required header:
+
+`x-internal-service-key: <INTERNAL_SERVICE_KEY>`
+
+Required JSON body:
+
+```json
+{
+  "userId": "<authenticated JWT sub>"
+}
+```
+
+The Identity Service returns a response wrapped by its existing success envelope:
+
+```json
+{
+  "success": true,
+  "data": {
+    "tenantId": "...",
+    "tenantStatus": "ACTIVE",
+    "isMember": true,
+    "memberRole": "OWNER",
+    "subscriptionStatus": "ACTIVE",
+    "startsAt": "...",
+    "endsAt": "...",
+    "planId": "...",
+    "planName": "...",
+    "maxActiveEvents": 10,
+    "maxCampaignsPerMonth": 1000
+  },
+  "message": "..."
+}
+```
+
+Inspect the actual implementation to confirm exact response behavior.
+
+Do not directly query Identity's PostgreSQL database.
+
+Use the existing `IDENTITY_SERVICE_URL`, `INTERNAL_SERVICE_KEY`, and `SERVICE_HTTP_TIMEOUT_MS` environment configuration.
+
+Use the existing configured URL, with no hardcoded localhost or Docker hostname.
+
+Implement a reusable Identity client/service that:
+
+- Sends the authenticated JWT `sub` as `userId`.
+- Sends `x-internal-service-key` only from the backend.
+- Uses the configured timeout.
+- Validates HTTP status and response envelope.
+- Validates the returned tenant context.
+- Does not log tokens or secrets.
+
+A tenant operation is allowed only when:
+
+- Tenant status is `ACTIVE`.
+- `isMember === true`.
+- Member role is `OWNER` or `MANAGER`.
+- `subscriptionStatus === ACTIVE`.
+
+Do not rely only on `maxActiveEvents` or other plan values. Explicitly check subscription status.
+
+If Identity returns an error, times out, is unavailable, returns malformed data, or fails validation, fail closed. Return an appropriate `503 SERVICE_UNAVAILABLE` for service-to-service failures. Never grant access when Identity cannot be reached.
+
+A tenant membership failure or insufficient role should return 403. A genuinely unknown tenant may return 404.
+
+Do not make Identity availability a hard dependency for Event Management container startup. It is checked when a tenant-scoped request needs it.
+
+---
+
+## 7. ACTIVE EVENT PLAN LIMIT
+
+Identity returns `maxActiveEvents` dynamically based on the tenant's active subscription.
+
+Use that value. Do not hardcode Basic, Professional, or Enterprise limits in Event Management.
+
+For this implementation:
+
+- `PUBLISHED` events count as active.
+- `DRAFT`, `CANCELLED`, and `COMPLETED` events do not count as active.
+- Creating a Draft event does not consume active-event quota.
+- Publishing an event must verify that the tenant is below its current active-event limit.
+- If the subscription is not ACTIVE, publishing must be rejected.
+- A missing or invalid plan limit must never be interpreted as unlimited access.
+
+The quota check must be safe under concurrent requests.
+
+Two simultaneous publish requests for the same tenant must not exceed the plan limit.
+
+Use an appropriate PostgreSQL transaction and tenant-scoped advisory lock or an equivalently safe serialization strategy. Count existing `PUBLISHED` events and update the Event status inside the protected transaction.
+
+Do not implement the quota as a simple read-count-then-update outside a transaction.
+
+---
+
+## 8. API MODULES AND ENDPOINTS
+
+Implement a clean NestJS module structure consistent with the existing service.
+
+Suggested modules:
+
+- AuthModule
+- IdentityClientModule or equivalent
+- VenuesModule
+- SeatsModule if needed
+- EventsModule
+- TimeSlotsModule
+- SessionsModule
+
+Keep responsibilities separated and avoid an oversized controller or service.
+
+All business endpoints should use the existing global API prefix:
+
+`/api/v1`
+
+The following API surface is required. You may adjust exact route organization only when necessary to stay consistent with existing conventions, but do not omit the capabilities.
+
+### Venue catalog — read-only for organizers
+
+- `GET /api/v1/venues/catalog`
+  - Return active system catalog venues.
+  - Support optional city filtering.
+  - Do not expose inactive catalog venues to ordinary organizers.
+
+### Tenant-owned venues
+
+- `GET /api/v1/tenants/:tenantId/venues`
+- `POST /api/v1/tenants/:tenantId/venues`
+- `GET /api/v1/tenants/:tenantId/venues/:venueId`
+- `PATCH /api/v1/tenants/:tenantId/venues/:venueId`
+- `DELETE /api/v1/tenants/:tenantId/venues/:venueId`
+- An appropriate transactional endpoint for replacing or managing a custom venue's seat layout, such as:
+  - `PUT /api/v1/tenants/:tenantId/venues/:venueId/seats`
+
+All these tenant operations require Identity tenant-context validation.
+
+The organizer cannot set `tenant_id` or `is_catalog` through request DTOs.
+
+### Platform Admin catalog management
+
+- `GET /api/v1/admin/venue-catalog`
+- `POST /api/v1/admin/venue-catalog`
+- `PATCH /api/v1/admin/venue-catalog/:venueId`
+- An appropriate endpoint to create or replace the catalog venue's seat layout.
+- An archive/deactivation operation.
+
+All management operations require `PLATFORM_ADMIN`.
+
+Do not allow a tenant user to edit or deactivate a catalog venue.
+
+### TimeSlots
+
+- `GET /api/v1/tenants/:tenantId/time-slots`
+  - Return active selectable TimeSlots after tenant-context validation.
+- `GET /api/v1/admin/time-slots`
+- `POST /api/v1/admin/time-slots`
+- `PATCH /api/v1/admin/time-slots/:timeSlotId`
+- An appropriate deactivation operation.
+
+Only Platform Admin may create or modify TimeSlots.
+
+### Events
+
+- `GET /api/v1/tenants/:tenantId/events`
+- `POST /api/v1/tenants/:tenantId/events`
+- `GET /api/v1/tenants/:tenantId/events/:eventId`
+- `PATCH /api/v1/tenants/:tenantId/events/:eventId`
+- `DELETE /api/v1/tenants/:tenantId/events/:eventId` — only permitted for eligible Draft events with no Sessions.
+- `POST /api/v1/tenants/:tenantId/events/:eventId/publish`
+- `POST /api/v1/tenants/:tenantId/events/:eventId/cancel`
+- `POST /api/v1/tenants/:tenantId/events/:eventId/complete`
+
+Event queries must always be scoped to the authenticated tenant.
+
+### Sessions
+
+- `GET /api/v1/tenants/:tenantId/events/:eventId/sessions`
+- `POST /api/v1/tenants/:tenantId/events/:eventId/sessions`
+- `GET /api/v1/tenants/:tenantId/sessions/:sessionId`
+- `PATCH /api/v1/tenants/:tenantId/sessions/:sessionId`
+- `DELETE /api/v1/tenants/:tenantId/sessions/:sessionId` — only when the parent Event is Draft and deletion is safe.
+- `POST /api/v1/tenants/:tenantId/sessions/:sessionId/cancel`
+- `POST /api/v1/tenants/:tenantId/sessions/:sessionId/complete`
+
+Validate every referenced Event, Venue, and TimeSlot within the same request and transaction where appropriate.
+
+Prevent cross-tenant access even if a caller knows another tenant's UUID or a resource UUID.
+
+Do not allow organizers to manage TimeSlots or global catalog venue data.
+
+For published events, do not permit unsafe changes to session venue, date, time slot, or price that could invalidate future ticket sales. Until Ticketing exists, use conservative rules: allow planning and full session editing while the parent Event is Draft; after publication, require cancellation rather than silently changing the published Session's schedule or price.
+
+---
+
+## 9. SESSION AND EVENT LIFECYCLE RULES
+
+Implement explicit, tested state transitions.
+
+### Session
+
+- New session: `SCHEDULED`.
+- `SCHEDULED` may become `CANCELLED` or `COMPLETED`.
+- `CANCELLED` and `COMPLETED` are terminal.
+- Do not allow a terminal Session to become `SCHEDULED` again.
+- Do not silently delete published session history.
+
+When Session changes cause all sessions of a parent Event to become terminal:
+
+- If at least one Session is `COMPLETED`, the Event may become `COMPLETED`.
+- If every Session is `CANCELLED`, the Event becomes `CANCELLED`.
+- If any Session remains `SCHEDULED`, the Event stays `PUBLISHED`.
+
+When cancelling a published Event, update its remaining `SCHEDULED` Sessions to `CANCELLED` inside the same Event Management database transaction.
+
+This is only the local scheduling state in this phase. Do not claim that Ticketing reservations, orders, payments, or refunds have been cancelled. That integration will be implemented when Ticketing exists.
+
+### Venue editing restriction
+
+Use the Session status in Event Management to decide whether a venue is locked:
+
+- Any `SCHEDULED` Session referencing the Venue → editing/deleting its seat layout is prohibited.
+- No scheduled Sessions, or only `CANCELLED`/`COMPLETED` historical Sessions → editing a tenant-owned Venue and its seat layout is permitted.
+- A Venue with historical Sessions cannot be physically deleted; it can be archived.
+
+Apply equivalent protection to catalog venue changes, checking scheduled Sessions across all tenants.
+
+---
+
+## 10. DATABASE MIGRATION AND INITIAL DATA
+
+Update the Event Management Prisma schema and generate the initial migration.
+
+The existing Phase 1 schema has no business models and the migrations directory is empty except for its placeholder.
+
+Requirements:
+
+1. Create a proper initial PostgreSQL migration for all five business tables.
+2. Include all primary keys, internal foreign keys, unique constraints, indexes, enum types, and CHECK constraints.
+3. Include the active TimeSlot overlap protection at database level.
+4. Insert the four predefined TimeSlots idempotently.
+5. Do not insert fictional catalog venues or seats.
+6. Include the appropriate Prisma migration lock file if needed.
+7. Validate the final schema using the installed Prisma 7 CLI.
+8. Generate the Prisma Client.
+9. Ensure the initial migration is compatible with the existing Event Management Dockerfile, which already executes `prisma migrate deploy` before starting the service.
+
+Do not change the existing database URL or point Event Management at the Identity database.
+
+Do not reset or drop any database.
+
+Do not report a migration as applied unless it was actually applied successfully.
+
+If a live database is unavailable in your environment, generate and inspect the migration using the installed Prisma 7 CLI's supported offline migration-diff workflow. Clearly report that deployment to the local database remains to be verified.
+
+---
+
+## 11. API VALIDATION, SECURITY, AND RESPONSE FORMAT
+
+Follow existing Event Management conventions.
+
+- Use DTO classes with `class-validator`.
+- Use Swagger decorators for controllers and DTOs.
+- Keep the existing global `ValidationPipe` behavior.
+- Reject unexpected DTO properties.
+- Validate UUIDs, numbers, dates, time strings, enum values, and text lengths.
+- Reject negative ticket prices and invalid seat numbers.
+- Do not accept `tenant_id`, `is_catalog`, `systemRole`, or `userId` as trusted client-controlled authorization inputs.
+- Keep all tenant lookups properly scoped.
+- Never reveal internal secrets, stack traces, SQL details, or raw database errors to clients.
+
+Follow the existing success envelope:
+
+```json
+{
+  "success": true,
+  "data": {},
+  "message": "..."
+}
+```
+
+Follow the existing error envelope and `AppException` conventions.
+
+Add meaningful error codes for expected conditions, such as:
+
+- Resource not found
+- Tenant access denied
+- Subscription inactive
+- Active event limit reached
+- Venue currently in use
+- Catalog venue is read-only
+- TimeSlot unavailable
+- Session schedule conflict
+- Duplicate seat
+- Invalid state transition
+- Identity service unavailable
+
+Use appropriate HTTP statuses.
+
+Update Swagger descriptions so the new API is accurately documented. The previous description that the service is only a Phase 1 skeleton must be updated.
+
+---
+
+## 12. TICKETING BOUNDARY
+
+Ticketing does not exist yet.
+
+Do not add any Ticketing code that pretends to work.
+
+Do not add a Ticketing startup dependency.
+
+Do not make `TICKETING_SERVICE_URL` required.
+
+Do not create Ticketing models in Event Management.
+
+Document the future integration contract:
+
+When a Session is created and later made available for sale, Ticketing will create its own SessionSeats based on the physical Seats belonging to the Venue.
+
+Ticketing's SessionSeats must retain:
+
+- The Event Management Session UUID as an external identifier.
+- The physical Seat UUID as an external identifier.
+- A snapshot of `row_label`.
+- A snapshot of `seat_number`.
+- A session-specific status.
+
+The Ticketing service will own `AVAILABLE`, `HELD`, `SOLD`, and `BLOCKED`.
+
+An organizer's future request to block a seat must be handled through Ticketing, not by changing the physical Seat record.
+
+Initially, session creation in Event Management must not make any HTTP request to a non-existent Ticketing service. Keep the future integration boundary clearly separated.
+
+---
+
+## 13. TESTS
+
+Add meaningful unit tests for the new features.
+
+At minimum, test:
+
+### Authentication and authorization
+
+- Missing token → 401
+- Invalid or expired token → 401
+- Non-admin user attempting a Platform Admin operation → 403
+- Valid Platform Admin token can access catalog management.
+- Tenant user can only act within their own tenant.
+- Only OWNER and MANAGER can manage the tenant's resources.
+- Suspended tenant, inactive subscription, or non-membership is rejected.
+- Identity timeout, network failure, malformed envelope, or internal service failure → 503.
+- No operation is granted when Identity is unavailable.
+
+### Venue and Seat
+
+- Tenant-owned venue creation.
+- Catalog venue listing.
+- Tenant cannot edit or delete catalog venue data.
+- A tenant cannot access another tenant's private Venue.
+- Duplicate seat `(venue_id, row_label, seat_number)` is rejected.
+- Zero or negative seat number is rejected.
+- Editing a Venue with a `SCHEDULED` Session is rejected.
+- Editing a Venue with only `COMPLETED` or `CANCELLED` Sessions is allowed.
+- A Venue with historical Sessions cannot be physically deleted.
+- Catalog seats are protected from tenant modifications.
+
+### Events and plan quota
+
+- Event creation defaults to `DRAFT`.
+- Invalid category is rejected.
+- Draft creation does not consume quota.
+- Publishing requires at least one valid scheduled Session.
+- Publishing requires an active subscription.
+- Publishing at the active event limit is rejected.
+- Publishing below the limit succeeds.
+- The quota logic is safe against concurrent publish requests.
+- Invalid Event status transitions are rejected.
+- Cross-tenant Event access is rejected.
+
+### TimeSlots
+
+- The four initial slots are correct.
+- Inactive TimeSlots cannot be selected.
+- Invalid start/end ranges are rejected.
+- Overlapping active TimeSlots are rejected.
+- Adjacent non-overlapping TimeSlots are accepted.
+- Ordinary tenant users cannot create or edit TimeSlots.
+- Referenced TimeSlots cannot have their times modified or be physically deleted.
+
+### Sessions
+
+- Valid Session creation.
+- Session price cannot be negative.
+- Duplicate Event/date/TimeSlot is rejected.
+- Duplicate Venue/date/TimeSlot is rejected.
+- A Venue must be active and accessible to the Tenant.
+- A Venue must contain at least one Seat.
+- A Session cannot reference an Event from another Tenant.
+- A Session cannot use an inactive TimeSlot.
+- Invalid Session status transitions are rejected.
+- Cancelling or completing the last relevant Session updates the parent Event appropriately.
+
+Mock Identity HTTP calls and database dependencies for unit tests where appropriate. Do not write tests that accidentally point at the user's production or development database.
+
+---
+
+## 14. BUILD AND REGRESSION VERIFICATION
+
+Run the following checks using the existing workspace scripts:
+
+- Event Management Prisma validation.
+- Prisma Client generation.
+- Event Management TypeScript typecheck.
+- Event Management unit tests.
+- Event Management build.
+- Root existing lint/typecheck.
+- Root existing test suite.
+
+Relevant existing scripts include:
+
+```bash
+npm run prisma:validate:event
+npm run prisma:generate:event
+npm run lint:event
+npm run test:event
+npm run build:event
+npm run lint
+npm test
+```
+
+Do not change the meaning of existing root scripts.
+
+If Docker is available in your environment, also validate:
+
+```bash
+docker compose config --quiet
+docker compose build event-management-service
+```
+
+Do not claim Docker runtime, migrations, or HTTP endpoints were tested unless they were actually executed successfully.
+
+The local Dockerfile already applies `prisma migrate deploy` during Event Management container startup. Preserve this behavior unless a demonstrated technical issue requires a minimal, well-explained correction.
+
+---
+
+## 15. FINAL REPORT
+
+After implementing the code, provide a structured final report that includes:
+
+1. Exactly which files were created or modified.
+2. The final five-table schema and key constraints.
+3. The APIs implemented.
+4. Identity integration and access-control behavior.
+5. Venue catalog behavior.
+6. How venue editing and seat-layout restrictions work.
+7. How Event and Session status transitions work.
+8. The four seeded TimeSlots.
+9. How the plan's active-event limit is enforced safely.
+10. Which Ticketing responsibilities were deliberately left for the future.
+11. The migration filename and whether it was generated and/or applied.
+12. Exact results of Prisma validation, build, typecheck, unit tests, and root regression tests.
+13. Any check that could not be executed and why.
+
+Do not claim success for any command that did not actually succeed.
+
+Do not modify unrelated services or infrastructure.
+
+The goal is a complete, secure, testable Phase 2 implementation of Event Management while preserving the already validated Phase 1 infrastructure and Identity Service.

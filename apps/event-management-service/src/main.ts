@@ -44,7 +44,7 @@ async function bootstrap(): Promise<void> {
     const swaggerConfig = new DocumentBuilder()
       .setTitle('Event Management Service API')
       .setDescription(
-        'Independent microservice responsible for venues, seats, events, predefined time slots, and session scheduling (Phase 1 infrastructure skeleton).',
+        'Independent microservice responsible for system catalog and tenant-owned venues, physical seats, events, predefined non-overlapping time slots, and session scheduling. Uses Identity Service for JWT authentication, tenant context, and dynamic active-event plan quotas. Ticketing owns SessionSeats, availability, blocking, holds, orders, and payments.',
       )
       .setVersion('1.0.0')
       .addBearerAuth()

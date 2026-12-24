@@ -6,6 +6,7 @@ import {
   ApiTags,
 } from '@nestjs/swagger';
 import type { Response } from 'express';
+import { Public } from '../auth/decorators/public.decorator.js';
 import { PrismaService } from '../database/prisma.service.js';
 
 @ApiTags('Health')
@@ -13,6 +14,7 @@ import { PrismaService } from '../database/prisma.service.js';
 export class HealthController {
   constructor(private readonly prisma: PrismaService) {}
 
+  @Public()
   @Get()
   @ApiOperation({ summary: 'Service and event_db database readiness health check' })
   @ApiOkResponse({

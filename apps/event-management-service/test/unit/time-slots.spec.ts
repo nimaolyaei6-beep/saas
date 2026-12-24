@@ -1,0 +1,129 @@
+import { jest } from '@jest/globals';
+import { HttpStatus } from '@nestjs/common';
+import fs from 'node:fs';
+import path from 'node:path';
+import { ERROR_CODES } from '../../src/common/constants/error-codes.js';
+import { doTimeRangesOverlap, timeStringToPrismaDate } from '../../src/common/utils/time-format.util.js';
+import type { PrismaService } from '../../src/database/prisma.service.js';
+import { TimeSlotsService } from '../../src/time-slots/time-slots.service.js';
+
+const SLOT_ID = '11111111-1111-4111-8111-111111111111';
+
+function makeSlot(startsAt: string, endsAt: string, isActive = true) {
+  return {
+    id: SLOT_ID,
+    startsAt: timeStringToPrismaDate(startsAt),
+    endsAt: timeStringToPrismaDate(endsAt),
+    isActive,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  };
+}
+
+function makeMockPrisma(tx: Record<string, unknown> = {}, top: Record<string, unknown> = {}) {
+  return {
+    $transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) => cb(tx)),
+    timeSlot: {
+      findMany: jest.fn(async () => []),
+      findUnique: jest.fn(async () => null),
+      ...top,
+    },
+  } as unknown as PrismaService;
+}
+
+describe('TimeSlotsService & initial migration seed', () => {
+  it('seeds the four approved back-to-back TimeSlots in the initial migration SQL', () => {
+    const sql = fs.readFileSync(
+      path.resolve(
+        process.cwd(),
+        'prisma/migrations/20261224000000_init_event_schema/migration.sql',
+      ),
+      'utf8',
+    );
+    expect(sql).toContain("TIME '14:00:00', TIME '16:00:00'");
+    expect(sql).toContain("TIME '16:00:00', TIME '18:00:00'");
+    expect(sql).toContain("TIME '18:00:00', TIME '20:00:00'");
+    expect(sql).toContain("TIME '20:00:00', TIME '22:00:00'");
+    expect(sql).toContain('time_slots_no_active_overlap_excl');
+    expect(sql).toContain('ON CONFLICT ("starts_at", "ends_at") DO NOTHING');
+  });
+
+  it('rejects invalid start >= end time ranges', async () => {
+    const service = new TimeSlotsService(makeMockPrisma());
+    await expect(
+      service.createTimeSlot({ startsAt: '18:00', endsAt: '16:00' }),
+    ).rejects.toMatchObject({
+      status: HttpStatus.BAD_REQUEST,
+      code: ERROR_CODES.TIME_SLOT_INVALID_RANGE,
+    });
+  });
+
+  it('rejects overlapping active TimeSlots and accepts adjacent non-overlapping ranges', async () => {
+    expect(doTimeRangesOverlap(14 * 3600, 16 * 3600, 16 * 3600, 18 * 3600)).toBe(false);
+    expect(doTimeRangesOverlap(14 * 3600, 16 * 3600, 15 * 3600, 17 * 3600)).toBe(true);
+
+    const txOverlap = {
+      timeSlot: {
+        findMany: jest.fn(async () => [makeSlot('14:00', '16:00')]),
+        create: jest.fn(),
+      },
+    };
+    await expect(
+      new TimeSlotsService(makeMockPrisma(txOverlap)).createTimeSlot({
+        startsAt: '15:00',
+        endsAt: '17:00',
+      }),
+    ).rejects.toMatchObject({
+      status: HttpStatus.CONFLICT,
+      code: ERROR_CODES.TIME_SLOT_OVERLAP,
+    });
+
+    const txAdjacent = {
+      timeSlot: {
+        findMany: jest.fn(async () => [makeSlot('14:00', '16:00')]),
+        create: jest.fn(async () => makeSlot('16:00', '18:00')),
+      },
+    };
+    const created = await new TimeSlotsService(makeMockPrisma(txAdjacent)).createTimeSlot({
+      startsAt: '16:00',
+      endsAt: '18:00',
+    });
+    expect(created.startsAt).toBe('16:00');
+    expect(created.endsAt).toBe('18:00');
+  });
+
+  it('forbids changing times or deleting a TimeSlot referenced by sessions', async () => {
+    const tx = {
+      timeSlot: {
+        findUnique: jest.fn(async () => makeSlot('14:00', '16:00')),
+        update: jest.fn(),
+        delete: jest.fn(),
+      },
+      session: { count: jest.fn(async () => 1) },
+    };
+    const service = new TimeSlotsService(makeMockPrisma(tx));
+
+    await expect(
+      service.updateTimeSlot(SLOT_ID, { startsAt: '14:30', endsAt: '16:30' }),
+    ).rejects.toMatchObject({
+      status: HttpStatus.CONFLICT,
+      code: ERROR_CODES.TIME_SLOT_IN_USE,
+    });
+
+    await expect(service.deleteTimeSlot(SLOT_ID)).rejects.toMatchObject({
+      status: HttpStatus.CONFLICT,
+      code: ERROR_CODES.TIME_SLOT_IN_USE,
+    });
+  });
+
+  it('filters inactive slots when listing selectable tenant slots', async () => {
+    const findMany = jest.fn(async () => [makeSlot('14:00', '16:00', true)]);
+    const service = new TimeSlotsService(makeMockPrisma({}, { findMany }));
+
+    const result = await service.listActiveTimeSlots();
+    expect(result).toHaveLength(1);
+    expect(findMany).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { isActive: true } }),
+    );
+  });
+});
