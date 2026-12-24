@@ -27,6 +27,16 @@
     "prisma:migrate:deploy": "npm --workspace=@event-saas/identity-service run prisma:migrate:deploy",
     "db:seed": "npm --workspace=@event-saas/identity-service run db:seed",
     "docker:up": "docker compose up -d --build",
-    "docker:down": "docker compose down"
+    "docker:down": "docker compose down",
+    "build:event": "npm --workspace=@event-saas/event-management-service run build",
+    "start:event": "npm --workspace=@event-saas/event-management-service run start:prod",
+    "dev:event": "npm --workspace=@event-saas/event-management-service run start:dev",
+    "lint:event": "npm --workspace=@event-saas/event-management-service run typecheck",
+    "typecheck:event": "npm --workspace=@event-saas/event-management-service run typecheck",
+    "test:event": "npm --workspace=@event-saas/event-management-service run test",
+    "prisma:generate:event": "npm --workspace=@event-saas/event-management-service run prisma:generate",
+    "prisma:validate:event": "npm --workspace=@event-saas/event-management-service run prisma:validate",
+    "prisma:migrate:dev:event": "npm --workspace=@event-saas/event-management-service run prisma:migrate:dev",
+    "prisma:migrate:deploy:event": "npm --workspace=@event-saas/event-management-service run prisma:migrate:deploy"
   }
 }

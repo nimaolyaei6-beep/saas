@@ -1,0 +1,12 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// Phase 1: Infrastructure preparation only.
+// The five business models (venues, seats, events, time_slots, sessions)
+// and initial migration will be added in Phase 2.

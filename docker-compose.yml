@@ -91,8 +91,68 @@ services:
     networks:
       - event-saas-network
 
+  # Dedicated PostgreSQL database owned exclusively by Event Management Service.
+  event-postgres:
+    image: postgres:17-alpine
+    container_name: event-saas-event-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${EVENT_POSTGRES_USER:-event_app}
+      POSTGRES_PASSWORD: ${EVENT_POSTGRES_PASSWORD:?EVENT_POSTGRES_PASSWORD must be set in .env}
+      POSTGRES_DB: ${EVENT_POSTGRES_DB:-event_db}
+    ports:
+      - "${EVENT_POSTGRES_PORT:-5433}:5432"
+    volumes:
+      - event_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${EVENT_POSTGRES_USER:-event_app} -d ${EVENT_POSTGRES_DB:-event_db}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - event-saas-network
+
+  # Independent Event Management Microservice (depends ONLY on event-postgres).
+  event-management-service:
+    build:
+      context: .
+      dockerfile: apps/event-management-service/Dockerfile
+    container_name: event-saas-event-management-service
+    restart: unless-stopped
+    depends_on:
+      event-postgres:
+        condition: service_healthy
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      EVENT_MANAGEMENT_PORT: ${EVENT_MANAGEMENT_PORT:-3002}
+      EVENT_DATABASE_URL: ${EVENT_DOCKER_DATABASE_URL:-}
+      EVENT_POSTGRES_HOST: event-postgres
+      EVENT_POSTGRES_PORT: 5432
+      EVENT_POSTGRES_USER: ${EVENT_POSTGRES_USER:-event_app}
+      EVENT_POSTGRES_PASSWORD: ${EVENT_POSTGRES_PASSWORD:?EVENT_POSTGRES_PASSWORD must be set in .env}
+      EVENT_POSTGRES_DB: ${EVENT_POSTGRES_DB:-event_db}
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set in .env}
+      INTERNAL_SERVICE_KEY: ${INTERNAL_SERVICE_KEY:?INTERNAL_SERVICE_KEY must be set in .env}
+      IDENTITY_SERVICE_URL: http://identity-service:${IDENTITY_PORT:-3001}
+      TICKETING_SERVICE_URL: ${TICKETING_SERVICE_URL:-}
+      SERVICE_HTTP_TIMEOUT_MS: ${SERVICE_HTTP_TIMEOUT_MS:-5000}
+      CORS_ORIGINS: ${CORS_ORIGINS:-}
+      SWAGGER_ENABLED: ${SWAGGER_ENABLED:-true}
+    ports:
+      - "${EVENT_MANAGEMENT_PORT:-3002}:${EVENT_MANAGEMENT_PORT:-3002}"
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:' + (process.env.EVENT_MANAGEMENT_PORT || 3002) + '/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))\""]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      - event-saas-network
+
 volumes:
   identity_postgres_data:
+  event_postgres_data:
   rabbitmq_data:
 
 networks:

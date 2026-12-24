@@ -1,0 +1,44 @@
+import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { PrismaPg } from '@prisma/adapter-pg';
+import { PrismaClient } from '../../generated/prisma/client.js';
+import type { AppEnvConfig } from '../config/env.validation.js';
+
+/**
+ * Shared singleton PrismaClient instance for the Event Management Service process.
+ * Connects exclusively to event_db using the Prisma 7 PostgreSQL driver adapter.
+ */
+@Injectable()
+export class PrismaService
+  extends PrismaClient
+  implements OnModuleInit, OnModuleDestroy
+{
+  private readonly logger = new Logger(PrismaService.name);
+
+  constructor(configService: ConfigService<AppEnvConfig, true>) {
+    const connectionString = configService.get('EVENT_DATABASE_URL', {
+      infer: true,
+    });
+    const adapter = new PrismaPg({ connectionString });
+    super({ adapter });
+  }
+
+  async onModuleInit(): Promise<void> {
+    await this.$connect();
+    this.logger.log('Connected to event_db via Prisma 7 PostgreSQL adapter.');
+  }
+
+  async onModuleDestroy(): Promise<void> {
+    await this.$disconnect();
+    this.logger.log('Disconnected from event_db cleanly.');
+  }
+
+  async checkReadiness(): Promise<boolean> {
+    try {
+      await this.$queryRaw`SELECT 1`;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}

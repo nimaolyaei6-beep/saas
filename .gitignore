@@ -11,3 +11,4 @@ npm-debug.log*
 .vscode/
 *.tsbuildinfo
 apps/identity-service/generated/
+apps/event-management-service/generated/
