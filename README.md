@@ -1,241 +1,149 @@
-# پلتفرم SaaS مدیریت رویداد و فروش بلیت — میکروسرویس Identity & Tenant Service
+# پلتفرم SaaS مدیریت رویداد و فروش بلیت (Microservices Monorepo)
 
-این مخزن پیاده‌سازی مرحله اول یک پلتفرم SaaS مدیریت رویداد و فروش بلیت بر پایه **معماری واقعی میکروسرویس (Microservices)** است. در این مرحله فقط میکروسرویس اول یعنی **Identity & Tenant Service** پیاده‌سازی شده است.
+این مخزن پیاده‌سازی Backend یک پلتفرم SaaS مدیریت رویداد و فروش بلیت بر پایه **معماری واقعی میکروسرویس (Microservices)** و **Database per Service** است. تا این مرحله دو میکروسرویس اول پیاده‌سازی شده‌اند:
 
-## ۱. معرفی پروژه و معماری میکروسرویس
-
-این پروژه در قالب یک **Monorepo** مبتنی بر npm workspaces سازماندهی شده تا در آینده چهار میکروسرویس دیگر نیز به‌عنوان اپلیکیشن‌های کاملاً مستقل به پوشه `apps/` اضافه شوند:
-
-1. **Identity & Tenant Service** *(پیاده‌سازی‌شده)*
-2. Event Management Service *(آینده)*
-3. Ticketing Service *(آینده)*
+1. **Identity & Tenant Service** *(پیاده‌سازی‌شده — پورت `3001`، دیتابیس `identity_db`)*
+2. **Event Management Service** *(پیاده‌سازی‌شده — Phase 2 — پورت `3002`، دیتابیس `event_db`)*
+3. Ticketing Service *(آینده — هنوز پیاده‌سازی نشده است)*
 4. Audience & Marketing Service *(آینده)*
 5. Notification Service *(آینده)*
 
-**Monorepo به معنای Monolith نیست:**
-- `identity-service` یک اپلیکیشن NestJS کاملاً مستقل با Process، `Dockerfile` و `package.json` جداگانه است.
-- پایگاه داده `identity_db` منحصراً متعلق به این سرویس است.
-- هیچ فرانت‌اند، API Gateway یا سرویس دیگری در این مرحله ساخته نشده است.
-- رابط‌های کاربری آینده پلتفرم به‌صورت **فارسی و راست‌به‌چپ (RTL)** طراحی خواهند شد.
+> **Monorepo به معنای Monolith نیست:** هر میکروسرویس یک اپلیکیشن مستقل NestJS با Process، `Dockerfile`، `package.json`، Prisma schema و دیتابیس اختصاصی خودش است. هیچ فرانت‌اند یا API Gateway هنوز ایجاد نشده است و رابط‌های کاربری آینده پلتفرم **فارسی و راست‌به‌چپ (RTL)** خواهند بود.
 
-## ۲. مسئولیت‌های Identity & Tenant Service
+---
 
-- مدیریت حساب کاربری و احراز هویت با JWT و Argon2id
-- مدیریت سازمان‌ها (Tenants) و اسلاگ یکتا (با پشتیبانی از نام‌های فارسی)
-- مدیریت عضویت و نقش‌های سازمانی (`OWNER` یکتا و حداکثر یک `MANAGER`)
-- مدیریت نقش مدیر کل پلتفرم (`PLATFORM_ADMIN`)
-- مدیریت پلن‌های اشتراک (`plans`)
-- مدیریت اشتراک‌ها و تاریخچه اشتراک سازمان‌ها (`subscriptions`) همراه با Job زمان‌بندی‌شده انقضا
-- ارائه API داخلی (`x-internal-service-key`) برای سرویس‌های آینده
-
-## ۳. ساختار پروژه
+## ۱. ساختار پروژه
 
 ```text
 event-saas-backend/
 ├── apps/
-│   └── identity-service/
-│       ├── src/
-│       │   ├── auth/
-│       │   ├── users/
-│       │   ├── tenants/
-│       │   ├── tenant-members/
-│       │   ├── plans/
-│       │   ├── subscriptions/
-│       │   ├── internal/
-│       │   ├── common/
-│       │   ├── database/
-│       │   ├── health/
-│       │   ├── config/
-│       │   ├── app.module.ts
-│       │   └── main.ts
-│       ├── prisma/
-│       │   ├── schema.prisma
-│       │   ├── seed.ts
-│       │   └── migrations/
-│       ├── prisma.config.ts
-│       ├── generated/prisma/
-│       ├── test/
-│       ├── Dockerfile
-│       └── package.json
+│   ├── identity-service/           # پورت 3001 — مالک انحصاری identity_db
+│   └── event-management-service/   # پورت 3002 — مالک انحصاری event_db
 ├── packages/
-│   └── messaging-contracts/
+│   └── messaging-contracts/        # قرارداد مشترک RabbitMQ (exchange: saas.events, فیلد data)
 ├── docs/
 │   ├── architecture.md
 │   └── rabbitmq-contract.md
 ├── docker-compose.yml
-├── package.json
-├── package-lock.json
+├── .dockerignore
 ├── .env.example
-└── README.md
+├── package.json
+└── package-lock.json
 ```
 
-## ۴. تکنولوژی‌های استفاده‌شده
+---
 
-- **NestJS 12** و **TypeScript 5.9 (Strict Mode, ESM)**
-- **Node.js 26 LTS** (در Dockerfile)
-- **PostgreSQL 17** (دیتابیس اختصاصی `identity_db`)
-- **Prisma ORM 7.10.1** با Driver Adapter رسمی `@prisma/adapter-pg` و `pg` و `prisma.config.ts`
-- **RabbitMQ 4 (Management)** به‌عنوان broker مشترک آینده (Identity در زمان اجرا به آن وابسته نیست)
-- **JWT** (`@nestjs/jwt`) و **Argon2id** (`argon2`)
-- **Swagger / OpenAPI** (`@nestjs/swagger`)
-- **class-validator / class-transformer** و **Zod 4**
-- **Helmet**، **CORS** قابل تنظیم و **@nestjs/throttler** برای Rate Limiting
-- **@nestjs/schedule** برای انقضای دوره‌ای اشتراک‌ها
-- **Jest 30** و **Supertest**
+## ۲. مسئولیت سرویس‌های پیاده‌سازی‌شده
 
-## ۵. پیش‌نیازها
+### Identity & Tenant Service (`identity_db`، پورت `3001`)
+- احراز هویت با JWT (`HS256`) و Argon2id، و ارائه `GET /api/v1/auth/me` (اعتبارسنجی زنده از دیتابیس)
+- مدیریت کاربران، نقش سیستمی `PLATFORM_ADMIN`، سازمان‌ها (Tenants)، عضویت‌های `OWNER`/`MANAGER`، پلن‌ها و اشتراک‌ها
+- API داخلی `POST /api/v1/internal/tenants/:tenantId/context` با هدر `x-internal-service-key`
 
-- Node.js >= 22 (پیشنهادی: Node.js 26 LTS)
-- npm >= 10
-- Docker و Docker Compose (برای اجرای کانتینری PostgreSQL، RabbitMQ و سرویس Identity)
+### Event Management Service (`event_db`، پورت `3002`)
+- **دقیقاً ۵ جدول اصلی:** `venues`، `seats`، `events`، `time_slots` و `sessions` (بدون هیچ Foreign Key بین‌سرویسی)
+- **سالن‌ها و صندلی‌ها (`venues` / `seats`):**
+  - تفکیک سالن‌های کاتالوگ سیستمی (`is_catalog = true, tenant_id = NULL` — فقط مدیریت‌شده توسط `PLATFORM_ADMIN`) و سالن‌های اختصاصی Tenant (`is_catalog = false, tenant_id NOT NULL`).
+  - ظرفیت سالن از تعداد صندلی‌ها مشتق می‌شود (فیلد ذخیره شده ندارد). ویرایش/آرشیو/جایگزینی صندلی در صورت وجود سانس `SCHEDULED` مسدود می‌شود.
+- **سانس‌ها (`time_slots`):**
+  - اسلات‌های پیش‌فرض غیرهمپوشان سیستمی با Seed ایدمپوتنت: `14:00–16:00`، `16:00–18:00`، `18:00–20:00` و `20:00–22:00`.
+  - محافظت در سطح PostgreSQL با قید `EXCLUDE USING gist` (`time_slots_no_active_overlap_excl`).
+- **رویدادها و جلسات (`events` / `sessions`):**
+  - هر Session رکورد مستقل با وضعیت مستقل خودش است (`SCHEDULED` / `CANCELLED` / `COMPLETED`).
+  - وضعیت تجمعی Event (`DRAFT` / `PUBLISHED` / `CANCELLED` / `COMPLETED`) از روی وضعیت همه Sessionهای آن محاسبه می‌شود:
+    - در صورت باقی ماندن حداقل یک `SCHEDULED` → `PUBLISHED`
+    - اگر هیچ `SCHEDULED` نمانده و همه `CANCELLED` باشند → `CANCELLED`
+    - اگر هیچ `SCHEDULED` نمانده و حداقل یک `COMPLETED` وجود داشته باشد → `COMPLETED`
+  - برای دریافت وضعیت مستقل هر Session از `GET /api/v1/tenants/:tenantId/events/:eventId/sessions` استفاده کنید.
+  - `ticketPrice` به‌صورت `BIGINT` ذخیره و در JSON به‌شکل رشته عددی (decimal string) برگردانده می‌شود.
+  - سیاست فعلی ایجاد Session جدید روی Event در وضعیت `PUBLISHED` حفظ شده است؛ اما ویرایش یا حذف Sessionهای غیر-`DRAFT` مسدود است.
+- **امنیت و احراز هویت زنده:**
+  - دسترسی عملیات‌های Tenant از طریق `POST /api/v1/internal/tenants/:tenantId/context` بررسی می‌شود (Fail-Closed با `503`).
+  - عملیات‌های `PLATFORM_ADMIN` روی کاتالوگ سالن و اسلات‌های زمانی در هر درخواست به‌صورت زنده از طریق `GET /api/v1/auth/me` سرویس Identity بررسی می‌شوند.
+- **محدوده Ticketing (پیاده‌سازی‌نشده):**
+  - جدول و APIهای `SessionSeats`، وضعیت‌های `AVAILABLE`/`HELD`/`SOLD`/`BLOCKED`، نگهداری موقت ۱۰ دقیقه‌ای، سفارش، پرداخت و استرداد وجه متعلق به **Ticketing Service** آینده است و در این سرویس پیاده‌سازی نشده‌اند.
+  - لغو Event در Event Management به‌معنای لغو رزرو یا بازپرداخت وجه در Ticketing نیست.
 
-## ۶. تنظیم متغیرهای محیطی (`.env`)
+---
 
-فایل `.env.example` را کپی کرده و مقادیر امن وارد کنید:
+## ۳. تنظیمات محیطی (`.env`)
 
 ```bash
 cp .env.example .env
 ```
 
-برای تولید کلیدهای امن حداقل ۳۲ کاراکتری:
+هرگز فایل واقعی `.env` را در کنترل نسخه قرار ندهید و کلیدهای امن حداقل ۳۲ کاراکتری تولید کنید:
 
 ```bash
 openssl rand -hex 32
 ```
 
-مهم‌ترین متغیرها:
-- `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, `POSTGRES_PORT`
-- `IDENTITY_DATABASE_URL`
-- `RABBITMQ_DEFAULT_USER`, `RABBITMQ_DEFAULT_PASS`
-- `JWT_SECRET`, `JWT_ACCESS_EXPIRES_MINUTES` (پیش‌فرض ۶۰ دقیقه)
-- `INTERNAL_SERVICE_KEY`
-- `DEFAULT_SUBSCRIPTION_DAYS` (پیش‌فرض ۳۰ روز)
-- `PLATFORM_ADMIN_NAME`, `PLATFORM_ADMIN_PHONE`, `PLATFORM_ADMIN_PASSWORD`
-- متغیرهای پلن‌های نمونه Seed (`SEED_PLAN_BASIC_*`, `SEED_PLAN_PRO_*`, `SEED_PLAN_ENTERPRISE_*`)
+پورت‌ها و متغیرهای کلیدی:
+- **Identity:** `IDENTITY_PORT=3001`, `POSTGRES_PORT=5432`, `POSTGRES_DB=identity_db`, `IDENTITY_DATABASE_URL`, `JWT_SECRET`, `INTERNAL_SERVICE_KEY`
+- **Event Management:** `EVENT_MANAGEMENT_PORT=3002`, `EVENT_POSTGRES_PORT=5433` (هاست) / `5432` (کانتینر), `EVENT_POSTGRES_DB=event_db`, `EVENT_DATABASE_URL`, `IDENTITY_SERVICE_URL=http://localhost:3001` (داخل Docker: `http://identity-service:3001`), `SERVICE_HTTP_TIMEOUT_MS=5000`, `TICKETING_SERVICE_URL=` (اختیاری و خالی)
 
-> هیچ رمز یا کلیدی به‌صورت پیش‌فرض یا hardcoded در کد وجود ندارد. اگر متغیرهای Seed تنظیم نشده باشند، رکورد ادمین یا پلن با مقادیر فرضی ایجاد نمی‌شود.
+---
 
-## ۷. اجرا با Docker Compose
+## ۴. اجرا با Docker Compose و لوکال
 
 ```bash
+# اجرای کل پشته با Docker Compose
 docker compose up -d --build
-```
 
-سرویس `identity-service` منتظر healthy شدن `identity-postgres` می‌ماند (و به RabbitMQ وابسته نیست)، سپس مایگریشن‌های پروداکشن را با `prisma migrate deploy` اجرا کرده و روی پورت `3001` بالا می‌آید.
-
-- Health Check: `http://localhost:3001/health`
-- Swagger UI: `http://localhost:3001/docs`
-- RabbitMQ Management UI: `http://localhost:15672`
-
-برای اجرای Seed داخل کانتینر:
-
-```bash
-docker compose exec identity-service npm run db:seed:prod
-```
-
-## ۸. اجرای لوکال (توسعه)
-
-```bash
-# نصب وابستگی‌ها دقیقاً مطابق lockfile
+# یا اجرای لوکال (توسعه)
 npm ci
+docker compose up -d identity-postgres event-postgres rabbitmq
 
-# بالا آوردن فقط زیرساخت دیتابیس و RabbitMQ
-docker compose up -d identity-postgres rabbitmq
-
-# تولید Prisma Client و اجرای مایگریشن‌ها
+# Identity Service (پورت 3001 — npm run dev عمداً Identity را اجرا می‌کند)
 npm run prisma:generate
 npm run prisma:migrate:deploy
-
-# اجرای Seed ایمن و idempotent
 npm run db:seed
-
-# اجرای سرویس Identity در حالت توسعه
 npm run dev
+
+# Event Management Service (پورت 3002)
+npm run prisma:generate:event
+npm run prisma:migrate:deploy:event
+npm run dev:event
 ```
 
-## ۹. مستندات Swagger
+- Identity Health / Swagger: `http://localhost:3001/health` | `http://localhost:3001/docs`
+- Event Management Health / Swagger: `http://localhost:3002/health` | `http://localhost:3002/docs`
+- RabbitMQ Management UI: `http://localhost:15672`
 
-پس از راه‌اندازی سرویس (در صورت `SWAGGER_ENABLED=true`):
+---
 
-```text
-http://localhost:3001/docs
-```
-
-## ۱۰. ورود مدیر کل پلتفرم (`PLATFORM_ADMIN`)
-
-پس از تنظیم `PLATFORM_ADMIN_NAME`، `PLATFORM_ADMIN_PHONE` و `PLATFORM_ADMIN_PASSWORD` (حداقل ۱۲ کاراکتر) و اجرای Seed، می‌توانید با همان شماره تلفن و رمز عبور وارد شوید:
+## ۵. تست‌ها و بررسی‌های پروژه
 
 ```bash
-curl -X POST http://localhost:3001/api/v1/auth/login \
-  -H "Content-Type: application/json" \
-  -d '{
-    "phone": "+989120000000",
-    "password": "YOUR_STRONG_ADMIN_PASSWORD"
-  }'
-```
-
-> اجرای مجدد Seed رمز عبور مدیر موجود را بازنویسی نمی‌کند.
-
-## ۱۱. نمونه درخواست‌های مهم API
-
-### ثبت‌نام کاربر عادی
-```bash
-curl -X POST http://localhost:3001/api/v1/auth/register \
-  -H "Content-Type: application/json" \
-  -d '{
-    "fullName": "علی رضایی",
-    "phone": "+989123456789",
-    "email": "ali@example.com",
-    "password": "StrongPassword!123"
-  }'
-```
-
-### ایجاد سازمان (Tenant) با عضویت OWNER و اشتراک اولیه در یک تراکنش
-```bash
-curl -X POST http://localhost:3001/api/v1/tenants \
-  -H "Authorization: Bearer <ACCESS_TOKEN>" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "name": "موسسه رویداد تهران",
-    "planId": "<ACTIVE_PLAN_UUID>"
-  }'
-```
-
-### فراخوانی API داخلی توسط سرویس‌های آینده
-```bash
-curl -X POST http://localhost:3001/api/v1/internal/tenants/<TENANT_UUID>/context \
-  -H "x-internal-service-key: <INTERNAL_SERVICE_KEY>" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "userId": "<USER_UUID>"
-  }'
-```
-
-## ۱۲. اجرای تست‌ها
-
-```bash
-# بیلد پکیج قراردادها و سرویس Identity
+# بیلد و Typecheck
+npm run build:contracts
 npm run build
+npm run build:event
+npm run lint
+npm run lint:event
 
 # تست‌های واحد (بدون نیاز به دیتابیس)
 npm test
+npm run test:event
 
-# تست‌های یکپارچه‌سازی و E2E روی PostgreSQL واقعی (فقط روی دیتابیس اختصاصی تست با پسوند _test)
-# هشدار: تست‌های E2E تمام جداول سرویس Identity را با TRUNCATE پاک می‌کنند.
-# هرگز این دستور را روی identity_db یا دیتابیس دارای داده واقعی اجرا نکنید.
-# ابتدا دیتابیس خالی identity_db_test را بسازید و مایگریشن‌ها را روی آن اعمال کنید:
+# تست‌های E2E سرویس Identity (فقط روی دیتابیس اختصاصی _test)
 IDENTITY_DATABASE_URL="postgresql://identity_app:PASSWORD@localhost:5432/identity_db_test?schema=public" \
 JWT_SECRET="your-test-jwt-secret-min-32-characters-long" \
 INTERNAL_SERVICE_KEY="your-test-internal-service-key-min-32-chars" \
-npm run prisma:migrate:deploy && \
-IDENTITY_DATABASE_URL="postgresql://identity_app:PASSWORD@localhost:5432/identity_db_test?schema=public" \
-JWT_SECRET="your-test-jwt-secret-min-32-characters-long" \
-INTERNAL_SERVICE_KEY="your-test-internal-service-key-min-32-chars" \
-npm run test:e2e
+npm run prisma:migrate:deploy && npm run test:e2e
+
+# تست‌های یکپارچه‌سازی هم‌زمانی PostgreSQL سرویس Event Management (فقط روی دیتابیس _test)
+EVENT_DATABASE_URL="postgresql://event_app:PASSWORD@localhost:5433/event_db_test?schema=public" \
+npm run prisma:migrate:deploy:event && \
+EVENT_DATABASE_URL="postgresql://event_app:PASSWORD@localhost:5433/event_db_test?schema=public" \
+npm --workspace=@event-saas/event-management-service run test:integration
 ```
 
-## ۱۳. اسناد تکمیلی
+---
 
-- [معماری میکروسرویس و مقایسه با مونولیت](./docs/architecture.md)
+## ۶. اسناد تکمیلی
+
+- [معماری میکروسرویس و الگوی قفل‌گذاری](./docs/architecture.md)
 - [قرارداد پیام‌رسانی RabbitMQ](./docs/rabbitmq-contract.md)
+- [مستندات سرویس Event Management](./apps/event-management-service/README.md)
 - [مستندات پکیج قراردادها](./packages/messaging-contracts/README.md)

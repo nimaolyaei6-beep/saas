@@ -27,6 +27,13 @@ export interface TimeSlotResponse {
   updatedAt: Date;
 }
 
+interface LockedTimeSlotRow {
+  id: string;
+  starts_at: Date | string;
+  ends_at: Date | string;
+  is_active: boolean;
+}
+
 function mapTimeSlot(slot: {
   id: string;
   startsAt: Date;
@@ -116,20 +123,17 @@ export class TimeSlotsService {
     }
   }
 
+  /**
+   * Updates a TimeSlot under a row-level FOR UPDATE lock so edits serialize
+   * with concurrent Session creation referencing this TimeSlot.
+   */
   async updateTimeSlot(
     timeSlotId: string,
     dto: UpdateTimeSlotDto,
   ): Promise<TimeSlotResponse> {
     try {
       return await this.prisma.$transaction(async (tx) => {
-        const existing = await tx.timeSlot.findUnique({ where: { id: timeSlotId } });
-        if (!existing) {
-          throw new AppException(
-            ERROR_CODES.TIME_SLOT_NOT_FOUND,
-            'TimeSlot not found',
-            HttpStatus.NOT_FOUND,
-          );
-        }
+        const existing = await this.lockTimeSlotOrThrow(tx, timeSlotId);
 
         const nextStartSec =
           dto.startsAt !== undefined
@@ -209,34 +213,26 @@ export class TimeSlotsService {
     }
   }
 
+  /**
+   * Deactivates a TimeSlot inside a transaction holding SELECT ... FOR UPDATE
+   * so concurrent Session creation sees a consistent active/inactive state.
+   */
   async deactivateTimeSlot(timeSlotId: string): Promise<TimeSlotResponse> {
-    const existing = await this.prisma.timeSlot.findUnique({ where: { id: timeSlotId } });
-    if (!existing) {
-      throw new AppException(
-        ERROR_CODES.TIME_SLOT_NOT_FOUND,
-        'TimeSlot not found',
-        HttpStatus.NOT_FOUND,
-      );
-    }
+    return this.prisma.$transaction(async (tx) => {
+      await this.lockTimeSlotOrThrow(tx, timeSlotId);
 
-    const updated = await this.prisma.timeSlot.update({
-      where: { id: timeSlotId },
-      data: { isActive: false },
+      const updated = await tx.timeSlot.update({
+        where: { id: timeSlotId },
+        data: { isActive: false },
+      });
+      return mapTimeSlot(updated);
     });
-    return mapTimeSlot(updated);
   }
 
   async deleteTimeSlot(timeSlotId: string): Promise<void> {
     try {
       await this.prisma.$transaction(async (tx) => {
-        const existing = await tx.timeSlot.findUnique({ where: { id: timeSlotId } });
-        if (!existing) {
-          throw new AppException(
-            ERROR_CODES.TIME_SLOT_NOT_FOUND,
-            'TimeSlot not found',
-            HttpStatus.NOT_FOUND,
-          );
-        }
+        await this.lockTimeSlotOrThrow(tx, timeSlotId);
 
         const refCount = await tx.session.count({ where: { timeSlotId } });
         if (refCount > 0) {
@@ -259,6 +255,29 @@ export class TimeSlotsService {
       }
       throw error;
     }
+  }
+
+  private async lockTimeSlotOrThrow(
+    tx: Prisma.TransactionClient,
+    timeSlotId: string,
+  ): Promise<{ id: string; startsAt: Date | string; endsAt: Date | string; isActive: boolean }> {
+    const locked = await tx.$queryRaw<LockedTimeSlotRow[]>`
+      SELECT id, starts_at, ends_at, is_active FROM time_slots WHERE id = ${timeSlotId}::uuid FOR UPDATE
+    `;
+    const row = locked[0];
+    if (!row) {
+      throw new AppException(
+        ERROR_CODES.TIME_SLOT_NOT_FOUND,
+        'TimeSlot not found',
+        HttpStatus.NOT_FOUND,
+      );
+    }
+    return {
+      id: row.id,
+      startsAt: row.starts_at,
+      endsAt: row.ends_at,
+      isActive: row.is_active,
+    };
   }
 
   private async assertNoActiveOverlap(

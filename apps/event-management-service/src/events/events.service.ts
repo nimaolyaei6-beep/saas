@@ -4,6 +4,7 @@ import type { VerifiedTenantContext } from '../auth/jwt.types.js';
 import { ERROR_CODES } from '../common/constants/error-codes.js';
 import { isValidEventCategory } from '../common/constants/event-categories.js';
 import { AppException } from '../common/exceptions/app.exception.js';
+import { computeEventAggregateStatus } from '../common/utils/event-lifecycle.util.js';
 import { formatDateOnly } from '../common/utils/time-format.util.js';
 import { PrismaService } from '../database/prisma.service.js';
 import type { CreateEventDto, UpdateEventDto } from './dto/event.dto.js';
@@ -127,52 +128,35 @@ export class EventsService {
     eventId: string,
     dto: UpdateEventDto,
   ): Promise<EventResponse> {
-    const existing = await this.prisma.event.findFirst({
-      where: { id: eventId, tenantId },
-    });
-    if (!existing) {
-      throw new AppException(
-        ERROR_CODES.EVENT_NOT_FOUND,
-        'Event not found',
-        HttpStatus.NOT_FOUND,
-      );
-    }
-    if (existing.status !== 'DRAFT') {
-      throw new AppException(
-        ERROR_CODES.EVENT_NOT_EDITABLE,
-        'Only DRAFT events can be edited',
-        HttpStatus.CONFLICT,
-      );
-    }
+    return this.prisma.$transaction(async (tx) => {
+      const existing = await this.lockEventOrThrow(tx, tenantId, eventId);
+      if (existing.status !== 'DRAFT') {
+        throw new AppException(
+          ERROR_CODES.EVENT_NOT_EDITABLE,
+          'Only DRAFT events can be edited',
+          HttpStatus.CONFLICT,
+        );
+      }
 
-    const data: Prisma.EventUpdateInput = {};
-    if (dto.title !== undefined) data.title = validateTitle(dto.title);
-    if (dto.category !== undefined) data.category = validateCategory(dto.category);
-    if (dto.description !== undefined) {
-      data.description = dto.description === null ? null : dto.description.trim();
-    }
+      const data: Prisma.EventUpdateInput = {};
+      if (dto.title !== undefined) data.title = validateTitle(dto.title);
+      if (dto.category !== undefined) data.category = validateCategory(dto.category);
+      if (dto.description !== undefined) {
+        data.description = dto.description === null ? null : dto.description.trim();
+      }
 
-    const updated = await this.prisma.event.update({
-      where: { id: eventId },
-      data,
-      include: { sessions: { select: { sessionDate: true } } },
+      const updated = await tx.event.update({
+        where: { id: eventId },
+        data,
+        include: { sessions: { select: { sessionDate: true } } },
+      });
+      return mapEvent(updated);
     });
-    return mapEvent(updated);
   }
 
   async deleteEvent(tenantId: string, eventId: string): Promise<void> {
     await this.prisma.$transaction(async (tx) => {
-      const existing = await tx.event.findFirst({
-        where: { id: eventId, tenantId },
-        include: { _count: { select: { sessions: true } } },
-      });
-      if (!existing) {
-        throw new AppException(
-          ERROR_CODES.EVENT_NOT_FOUND,
-          'Event not found',
-          HttpStatus.NOT_FOUND,
-        );
-      }
+      const existing = await this.lockEventOrThrow(tx, tenantId, eventId);
       if (existing.status !== 'DRAFT') {
         throw new AppException(
           ERROR_CODES.INVALID_EVENT_STATE_TRANSITION,
@@ -180,7 +164,9 @@ export class EventsService {
           HttpStatus.CONFLICT,
         );
       }
-      if (existing._count.sessions > 0) {
+
+      const sessionCount = await tx.session.count({ where: { eventId } });
+      if (sessionCount > 0) {
         throw new AppException(
           ERROR_CODES.EVENT_HAS_SESSIONS,
           'Cannot delete a DRAFT event that has associated sessions',
@@ -193,8 +179,9 @@ export class EventsService {
   }
 
   /**
-   * Publishes a DRAFT event under a tenant-scoped PostgreSQL transaction advisory lock
-   * so concurrent publish requests cannot exceed the Identity subscription's maxActiveEvents.
+   * Publishes a DRAFT event using strict lock ordering:
+   * 1. Tenant-scoped PostgreSQL advisory lock (serializes quota checks across different events)
+   * 2. Event row lock (SELECT ... FOR UPDATE)
    */
   async publishEvent(
     tenantId: string,
@@ -223,20 +210,12 @@ export class EventsService {
     }
 
     return this.prisma.$transaction(async (tx) => {
-      // Serialize concurrent publish operations for the same tenant
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${tenantId}, 1))`;
+      // Lock order #1: tenant-scoped advisory lock via $queryRaw with void::text cast
+      // for reliable handling in @prisma/adapter-pg.
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${tenantId}, 1))::text AS locked`;
 
-      const event = await tx.event.findFirst({
-        where: { id: eventId, tenantId },
-        include: { sessions: { select: { id: true, status: true, sessionDate: true } } },
-      });
-      if (!event) {
-        throw new AppException(
-          ERROR_CODES.EVENT_NOT_FOUND,
-          'Event not found',
-          HttpStatus.NOT_FOUND,
-        );
-      }
+      // Lock order #2: parent Event row lock
+      const event = await this.lockEventOrThrow(tx, tenantId, eventId);
       if (event.status !== 'DRAFT') {
         throw new AppException(
           ERROR_CODES.INVALID_EVENT_STATE_TRANSITION,
@@ -245,8 +224,10 @@ export class EventsService {
         );
       }
 
-      const scheduledSessions = event.sessions.filter((s) => s.status === 'SCHEDULED');
-      if (scheduledSessions.length === 0) {
+      const scheduledCount = await tx.session.count({
+        where: { eventId, status: 'SCHEDULED' },
+      });
+      if (scheduledCount === 0) {
         throw new AppException(
           ERROR_CODES.EVENT_NO_SCHEDULED_SESSIONS,
           'Event must have at least one valid SCHEDULED session before publishing',
@@ -275,18 +256,15 @@ export class EventsService {
     });
   }
 
+  /**
+   * Cancels remaining SCHEDULED sessions while preserving COMPLETED and CANCELLED
+   * session statuses, then derives the aggregate Event status using the single
+   * shared reconciliation rule (so a PUBLISHED event with any COMPLETED session
+   * becomes COMPLETED rather than CANCELLED).
+   */
   async cancelEvent(tenantId: string, eventId: string): Promise<EventResponse> {
     return this.prisma.$transaction(async (tx) => {
-      const event = await tx.event.findFirst({
-        where: { id: eventId, tenantId },
-      });
-      if (!event) {
-        throw new AppException(
-          ERROR_CODES.EVENT_NOT_FOUND,
-          'Event not found',
-          HttpStatus.NOT_FOUND,
-        );
-      }
+      const event = await this.lockEventOrThrow(tx, tenantId, eventId);
       if (event.status === 'CANCELLED' || event.status === 'COMPLETED') {
         throw new AppException(
           ERROR_CODES.INVALID_EVENT_STATE_TRANSITION,
@@ -295,15 +273,26 @@ export class EventsService {
         );
       }
 
-      // Cancel all remaining local SCHEDULED sessions in the same transaction
+      // Cancel only remaining SCHEDULED sessions; preserve COMPLETED/CANCELLED history
       await tx.session.updateMany({
         where: { eventId, status: 'SCHEDULED' },
         data: { status: 'CANCELLED' },
       });
 
+      let nextEventStatus: EventStatus = 'CANCELLED';
+      if (event.status === 'PUBLISHED') {
+        const persistedSessions = await tx.session.findMany({
+          where: { eventId },
+          select: { status: true },
+        });
+        nextEventStatus = computeEventAggregateStatus(
+          persistedSessions.map((s) => s.status),
+        );
+      }
+
       const updated = await tx.event.update({
         where: { id: eventId },
-        data: { status: 'CANCELLED' },
+        data: { status: nextEventStatus },
         include: { sessions: { select: { sessionDate: true } } },
       });
 
@@ -313,17 +302,7 @@ export class EventsService {
 
   async completeEvent(tenantId: string, eventId: string): Promise<EventResponse> {
     return this.prisma.$transaction(async (tx) => {
-      const event = await tx.event.findFirst({
-        where: { id: eventId, tenantId },
-        include: { sessions: { select: { status: true } } },
-      });
-      if (!event) {
-        throw new AppException(
-          ERROR_CODES.EVENT_NOT_FOUND,
-          'Event not found',
-          HttpStatus.NOT_FOUND,
-        );
-      }
+      const event = await this.lockEventOrThrow(tx, tenantId, eventId);
       if (event.status !== 'PUBLISHED') {
         throw new AppException(
           ERROR_CODES.INVALID_EVENT_STATE_TRANSITION,
@@ -332,9 +311,12 @@ export class EventsService {
         );
       }
 
-      const hasScheduled = event.sessions.some((s) => s.status === 'SCHEDULED');
-      const hasCompleted = event.sessions.some((s) => s.status === 'COMPLETED');
-      if (hasScheduled || !hasCompleted) {
+      const sessions = await tx.session.findMany({
+        where: { eventId },
+        select: { status: true },
+      });
+      const derivedStatus = computeEventAggregateStatus(sessions.map((s) => s.status));
+      if (derivedStatus !== 'COMPLETED') {
         throw new AppException(
           ERROR_CODES.INVALID_EVENT_STATE_TRANSITION,
           'Event can become COMPLETED only when all sessions are terminal and at least one session is COMPLETED',
@@ -350,5 +332,30 @@ export class EventsService {
 
       return mapEvent(updated);
     });
+  }
+
+  private async lockEventOrThrow(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    eventId: string,
+  ): Promise<{ id: string; tenantId: string; status: EventStatus }> {
+    const locked = await tx.$queryRaw<
+      Array<{ id: string; tenant_id: string; status: EventStatus }>
+    >`SELECT id, tenant_id, status FROM events WHERE id = ${eventId}::uuid AND tenant_id = ${tenantId}::uuid FOR UPDATE`;
+
+    const row = locked[0];
+    if (!row) {
+      throw new AppException(
+        ERROR_CODES.EVENT_NOT_FOUND,
+        'Event not found',
+        HttpStatus.NOT_FOUND,
+      );
+    }
+
+    return {
+      id: row.id,
+      tenantId: row.tenant_id,
+      status: row.status,
+    };
   }
 }

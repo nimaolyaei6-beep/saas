@@ -1,0 +1,33 @@
+# Secrets and local environment files (retain safe .env.example template)
+.env
+.env.*
+!.env.example
+
+# Dependencies and build artifacts
+node_modules/
+**/node_modules/
+dist/
+**/dist/
+generated/
+**/generated/
+coverage/
+**/coverage/
+*.tsbuildinfo
+
+# Version control and editor metadata
+.git/
+.gitignore
+.aistudio/
+.idea/
+.vscode/
+.DS_Store
+
+# Logs, temporary files, and archives
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+*.tmp
+*.zip
+*.tar.gz
+public/

@@ -3,11 +3,16 @@ import { ConfigService } from '@nestjs/config';
 import { isUUID } from 'class-validator';
 import {
   SUBSCRIPTION_STATUSES,
+  SYSTEM_ROLES,
   TENANT_MEMBER_ROLES,
   TENANT_STATUSES,
+  USER_STATUSES,
   type SubscriptionStatus,
+  type SystemRole,
   type TenantMemberRole,
   type TenantStatus,
+  type UserStatus,
+  type VerifiedIdentityUser,
   type VerifiedTenantContext,
 } from '../auth/jwt.types.js';
 import { ERROR_CODES } from '../common/constants/error-codes.js';
@@ -82,6 +87,35 @@ function validateTenantContextPayload(
     planName: d.planName,
     maxActiveEvents: d.maxActiveEvents,
     maxCampaignsPerMonth: d.maxCampaignsPerMonth,
+  };
+}
+
+function validateCurrentUserPayload(rawData: unknown): VerifiedIdentityUser | null {
+  if (typeof rawData !== 'object' || rawData === null) {
+    return null;
+  }
+  const d = rawData as Record<string, unknown>;
+
+  if (typeof d.id !== 'string' || !isUUID(d.id)) {
+    return null;
+  }
+  if (
+    typeof d.systemRole !== 'string' ||
+    !(SYSTEM_ROLES as readonly string[]).includes(d.systemRole)
+  ) {
+    return null;
+  }
+  if (
+    typeof d.status !== 'string' ||
+    !(USER_STATUSES as readonly string[]).includes(d.status)
+  ) {
+    return null;
+  }
+
+  return {
+    id: d.id,
+    systemRole: d.systemRole as SystemRole,
+    status: d.status as UserStatus,
   };
 }
 
@@ -188,6 +222,110 @@ export class IdentityClientService {
       throw new AppException(
         ERROR_CODES.IDENTITY_SERVICE_UNAVAILABLE,
         'Received invalid tenant context payload from Identity Service',
+        HttpStatus.SERVICE_UNAVAILABLE,
+      );
+    }
+
+    return validated;
+  }
+
+  /**
+   * Calls Identity Service GET /api/v1/auth/me with the caller's Bearer token
+   * to verify the user's current database status and systemRole live (no caching).
+   * Never logs tokens or secrets. Fails closed on transport, timeout, status, or
+   * response-validation failures.
+   */
+  async getCurrentUser(accessToken: string): Promise<VerifiedIdentityUser> {
+    const baseUrl = this.configService.get('IDENTITY_SERVICE_URL', { infer: true });
+    const timeoutMs = this.configService.get('SERVICE_HTTP_TIMEOUT_MS', {
+      infer: true,
+    });
+
+    const url = `${baseUrl}/api/v1/auth/me`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+        },
+        signal: controller.signal,
+      });
+    } catch (error) {
+      const reason = error instanceof Error && error.name === 'AbortError' ? 'timeout' : 'network error';
+      this.logger.error(`Identity current-user request failed (${reason}).`);
+      throw new AppException(
+        ERROR_CODES.IDENTITY_SERVICE_UNAVAILABLE,
+        'Unable to verify administrator status with Identity Service at this time',
+        HttpStatus.SERVICE_UNAVAILABLE,
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (response.status === HttpStatus.UNAUTHORIZED) {
+      throw new AppException(
+        ERROR_CODES.UNAUTHORIZED,
+        'Authentication token is invalid, expired, or user no longer exists',
+        HttpStatus.UNAUTHORIZED,
+      );
+    }
+
+    if (response.status === HttpStatus.FORBIDDEN) {
+      throw new AppException(
+        ERROR_CODES.FORBIDDEN,
+        'User account is suspended or inactive',
+        HttpStatus.FORBIDDEN,
+      );
+    }
+
+    if (!response.ok) {
+      this.logger.error(
+        `Identity current-user endpoint returned unexpected HTTP status ${response.status}.`,
+      );
+      throw new AppException(
+        ERROR_CODES.IDENTITY_SERVICE_UNAVAILABLE,
+        'Unable to verify administrator status with Identity Service at this time',
+        HttpStatus.SERVICE_UNAVAILABLE,
+      );
+    }
+
+    let payload: unknown;
+    try {
+      payload = await response.json();
+    } catch {
+      this.logger.error('Identity current-user response was not valid JSON.');
+      throw new AppException(
+        ERROR_CODES.IDENTITY_SERVICE_UNAVAILABLE,
+        'Received invalid response from Identity Service',
+        HttpStatus.SERVICE_UNAVAILABLE,
+      );
+    }
+
+    if (
+      typeof payload !== 'object' ||
+      payload === null ||
+      (payload as Record<string, unknown>).success !== true
+    ) {
+      this.logger.error('Identity current-user response envelope was malformed.');
+      throw new AppException(
+        ERROR_CODES.IDENTITY_SERVICE_UNAVAILABLE,
+        'Received malformed response envelope from Identity Service',
+        HttpStatus.SERVICE_UNAVAILABLE,
+      );
+    }
+
+    const validated = validateCurrentUserPayload(
+      (payload as Record<string, unknown>).data,
+    );
+    if (!validated) {
+      this.logger.error('Identity current-user payload failed schema validation.');
+      throw new AppException(
+        ERROR_CODES.IDENTITY_SERVICE_UNAVAILABLE,
+        'Received invalid user profile payload from Identity Service',
         HttpStatus.SERVICE_UNAVAILABLE,
       );
     }

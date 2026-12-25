@@ -12,6 +12,7 @@ import {
   Min,
   ValidateNested,
 } from 'class-validator';
+import { IsOptionalNotNull } from '../../common/decorators/is-optional-not-null.decorator.js';
 
 export class CreateVenueDto {
   @ApiProperty({ maxLength: 150, example: 'Grand Hall' })
@@ -33,7 +34,7 @@ export class CreateVenueDto {
   address!: string;
 
   @ApiPropertyOptional({ maxLength: 2000 })
-  @IsOptional()
+  @IsOptionalNotNull()
   @IsString()
   @MaxLength(2000)
   description?: string;
@@ -41,21 +42,21 @@ export class CreateVenueDto {
 
 export class UpdateVenueDto {
   @ApiPropertyOptional({ maxLength: 150 })
-  @IsOptional()
+  @IsOptionalNotNull()
   @IsString()
   @IsNotEmpty()
   @MaxLength(150)
   name?: string;
 
   @ApiPropertyOptional({ maxLength: 100 })
-  @IsOptional()
+  @IsOptionalNotNull()
   @IsString()
   @IsNotEmpty()
   @MaxLength(100)
   city?: string;
 
   @ApiPropertyOptional({ maxLength: 500 })
-  @IsOptional()
+  @IsOptionalNotNull()
   @IsString()
   @IsNotEmpty()
   @MaxLength(500)
@@ -68,7 +69,7 @@ export class UpdateVenueDto {
   description?: string | null;
 
   @ApiPropertyOptional({ description: 'Set false to archive the venue' })
-  @IsOptional()
+  @IsOptionalNotNull()
   @IsBoolean()
   isActive?: boolean;
 }
@@ -101,7 +102,7 @@ export class ReplaceSeatsDto {
 
 export class CatalogVenueQueryDto {
   @ApiPropertyOptional({ maxLength: 100, description: 'Filter active catalog venues by city' })
-  @IsOptional()
+  @IsOptionalNotNull()
   @IsString()
   @MaxLength(100)
   city?: string;

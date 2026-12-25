@@ -1,5 +1,6 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsOptional, IsString, IsUUID, Matches } from 'class-validator';
+import { IsString, IsUUID, Matches } from 'class-validator';
+import { IsOptionalNotNull } from '../../common/decorators/is-optional-not-null.decorator.js';
 
 const DATE_YYYY_MM_DD_REGEX = /^\d{4}-\d{2}-\d{2}$/;
 const NON_NEGATIVE_BIGINT_STRING_REGEX = /^\d+$/;
@@ -31,17 +32,17 @@ export class CreateSessionDto {
 
 export class UpdateSessionDto {
   @ApiPropertyOptional({ format: 'uuid' })
-  @IsOptional()
+  @IsOptionalNotNull()
   @IsUUID('4')
   venueId?: string;
 
   @ApiPropertyOptional({ format: 'uuid' })
-  @IsOptional()
+  @IsOptionalNotNull()
   @IsUUID('4')
   timeSlotId?: string;
 
   @ApiPropertyOptional({ example: '2026-12-30' })
-  @IsOptional()
+  @IsOptionalNotNull()
   @IsString()
   @Matches(DATE_YYYY_MM_DD_REGEX, { message: 'sessionDate must be in YYYY-MM-DD format' })
   sessionDate?: string;
@@ -50,7 +51,7 @@ export class UpdateSessionDto {
     example: '300000',
     description: 'Non-negative integer base ticket price encoded as a decimal string (BIGINT)',
   })
-  @IsOptional()
+  @IsOptionalNotNull()
   @IsString()
   @Matches(NON_NEGATIVE_BIGINT_STRING_REGEX, {
     message: 'ticketPrice must be a non-negative integer decimal string',

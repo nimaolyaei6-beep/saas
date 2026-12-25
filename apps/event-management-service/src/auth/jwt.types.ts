@@ -1,6 +1,9 @@
 export const SYSTEM_ROLES = ['PLATFORM_ADMIN', 'USER'] as const;
 export type SystemRole = (typeof SYSTEM_ROLES)[number];
 
+export const USER_STATUSES = ['ACTIVE', 'SUSPENDED'] as const;
+export type UserStatus = (typeof USER_STATUSES)[number];
+
 export const TENANT_MEMBER_ROLES = ['OWNER', 'MANAGER'] as const;
 export type TenantMemberRole = (typeof TENANT_MEMBER_ROLES)[number];
 
@@ -9,6 +12,12 @@ export type TenantStatus = (typeof TENANT_STATUSES)[number];
 
 export const SUBSCRIPTION_STATUSES = ['ACTIVE', 'EXPIRED', 'CANCELLED'] as const;
 export type SubscriptionStatus = (typeof SUBSCRIPTION_STATUSES)[number];
+
+export interface VerifiedIdentityUser {
+  id: string;
+  systemRole: SystemRole;
+  status: UserStatus;
+}
 
 export interface IdentityJwtPayload {
   sub: string;

@@ -2,57 +2,77 @@
 
 ## چرا این پروژه یک میکروسرویس واقعی است و نه یک مونولیت؟
 
-در این پروژه از ساختار **Monorepo** استفاده شده تا مدیریت قراردادهای مشترک، Docker Compose و توسعه هماهنگ پنج سرویس ساده‌تر باشد؛ اما **Monorepo به معنای Monolith نیست**.
-
-تفاوت‌های کلیدی با معماری مونولیت:
+در این پروژه از ساختار **Monorepo** مبتنی بر npm workspaces استفاده شده، اما **Monorepo به معنای Monolith نیست**:
 
 | ویژگی | مونولیت (Monolith) | معماری این پروژه (Microservices) |
 |---|---|---|
-| اپلیکیشن و پردازش (Runtime) | یک اپلیکیشن NestJS و یک Process واحد | پنج اپلیکیشن مستقل NestJS، هرکدام با `main.ts` و Process مجزا |
-| بیلد و استقرار (Deploy) | همه‌چیز با هم بیلد و دیپلوی می‌شود | هر سرویس `Dockerfile`، `package.json` و چرخه دیپلوی مستقل دارد |
-| پایگاه داده | یک دیتابیس مشترک با Foreign Key بین ماژول‌ها | **Database per Service**: `identity_db` منحصراً متعلق به Identity Service است |
-| ارتباط بین سرویس‌ها | فراخوانی مستقیم سرویس‌ها/کلاس‌ها در حافظه | فقط از طریق قراردادهای مشخص: REST داخلی (`x-internal-service-key`) یا پیام‌های RabbitMQ |
-| تحمل خطا (Fault Isolation) | خطای یک ماژول کل سیستم را متوقف می‌کند | قطع بودن RabbitMQ یا سرویس‌های دیگر روی HTTP API سرویس Identity اثر ندارد |
+| اپلیکیشن و پردازش (Runtime) | یک اپلیکیشن NestJS واحد | اپلیکیشن‌های مستقل NestJS با `main.ts` و Process مجزا |
+| بیلد و استقرار (Deploy) | دیپلوی واحد | هر سرویس `Dockerfile`، `package.json` و چرخه دیپلوی مستقل دارد |
+| پایگاه داده | یک دیتابیس مشترک با Foreign Key بین ماژول‌ها | **Database per Service**: `identity_db` برای Identity و `event_db` برای Event Management |
+| ارتباط بین سرویس‌ها | فراخوانی مستقیم در حافظه | REST داخلی (`x-internal-service-key` / `Authorization: Bearer`) یا پیام‌های RabbitMQ (`saas.events` با فیلد `data`) |
+| تحمل خطا (Fault Isolation) | خطای یک ماژول کل سیستم را متوقف می‌کند | قطع بودن سرویس Identity باعث Fail-Closed شدن درخواست‌های وابسته (`503`) بدون نشت داده می‌شود |
 
-## پنج میکروسرویس برنامه‌ریزی‌شده
+## وضعیت پنج میکروسرویس پلتفرم
 
-1. **Identity & Tenant Service** *(پیاده‌سازی‌شده در این مرحله)* — مالک `identity_db`، پورت `3001`
-2. Event Management Service *(آینده)* — مالک `event_db`
-3. Ticketing Service *(آینده)* — مالک `ticketing_db`
+1. **Identity & Tenant Service** *(پیاده‌سازی‌شده)* — مالک `identity_db`، پورت `3001` (هاست DB: `5432`)
+2. **Event Management Service** *(پیاده‌سازی‌شده — Phase 2)* — مالک `event_db`، پورت `3002` (هاست DB: `5433`)
+3. Ticketing Service *(آینده — هنوز پیاده‌سازی نشده)* — مالک `ticketing_db`
 4. Audience & Marketing Service *(آینده)* — مالک `audience_db`
 5. Notification Service *(آینده)* — مالک `notification_db`
 
-## مرز مالکیت داده در Identity & Tenant Service
+---
 
-دیتابیس `identity_db` دقیقاً شامل پنج جدول کاربردی است:
+## مرز مالکیت داده
 
-- `users`
-- `tenants`
-- `tenant_members` (کلید اصلی ترکیبی `(tenant_id, user_id)` و Partial Unique Indexes برای یک `OWNER` و حداکثر یک `MANAGER`)
-- `plans` (همراه با `CHECK` constraintهای غیرمنفی در سطح PostgreSQL)
-- `subscriptions` (همراه با `CHECK` constraintها و Partial Unique Index برای یک اشتراک `ACTIVE` در هر Tenant)
+### ۱. Identity & Tenant Service (`identity_db`)
+شامل ۵ جدول: `users`، `tenants`، `tenant_members`، `plans` و `subscriptions`.
+- `POST /api/v1/internal/tenants/:tenantId/context` (محافظت‌شده با `x-internal-service-key`) وضعیت سازمان، عضویت، نقش (`OWNER`/`MANAGER`)، وضعیت اشتراک و سقف `maxActiveEvents` را برمی‌گرداند.
+- `GET /api/v1/auth/me` (محافظت‌شده با JWT) وضعیت زنده کاربر (`ACTIVE`/`SUSPENDED`) و نقش سیستمی فعلی (`USER`/`PLATFORM_ADMIN`) را مستقیم از PostgreSQL می‌خواند.
 
-هیچ میکروسرویس دیگری اجازه اتصال مستقیم به `identity_db` را ندارد. سرویس‌های آینده برای بررسی وضعیت سازمان، عضویت کاربر، نقش سازمانی و سقف‌های اشتراک، فقط از Endpoint داخلی زیر استفاده می‌کنند:
+### ۲. Event Management Service (`event_db`)
+شامل دقیقاً ۵ جدول بدون هیچ Foreign Key بین‌سرویسی:
+- `venues`: سالن‌های کاتالوگ سیستمی (`is_catalog=true, tenant_id=NULL`) و سالن‌های اختصاصی Tenant (`is_catalog=false, tenant_id NOT NULL`). ظرفیت سالن مشتق از `seats` است.
+- `seats`: صندلی‌های فیزیکی سالن با قید یکتایی `(venue_id, row_label, seat_number)`. بدون وضعیت موجودی/بلاک.
+- `events`: اطلاعات پایه رویداد و وضعیت تجمعی (`DRAFT`, `PUBLISHED`, `CANCELLED`, `COMPLETED`).
+- `time_slots`: اسلات‌های پیش‌فرض سیستمی با قید `EXCLUDE USING gist` (`time_slots_no_active_overlap_excl`) روی رنج‌های فعال `[starts_at, ends_at)`. ۴ اسلات اولیه: `14:00–16:00`, `16:00–18:00`, `18:00–20:00`, `20:00–22:00`.
+- `sessions`: رکوردهای مستقل هر سانس با `ticket_price` از نوع `BIGINT` (سریال‌شده به‌شکل رشته عددی)، وضعیت مستقل (`SCHEDULED`, `CANCELLED`, `COMPLETED`)، و قیدهای یکتایی `(event_id, session_date, time_slot_id)` و `(venue_id, session_date, time_slot_id)`.
 
-```http
-POST /api/v1/internal/tenants/:tenantId/context
-x-internal-service-key: <INTERNAL_SERVICE_KEY>
-Content-Type: application/json
+**مسئولیت‌های موکول‌شده به Ticketing Service (هنوز پیاده‌سازی نشده):** `SessionSeats`، وضعیت‌های `AVAILABLE`/`HELD`/`SOLD`/`BLOCKED`، نگهداری موقت ۱۰ دقیقه‌ای صندلی، snapshot ردیف/صندلی، سفارش، پرداخت و استرداد وجه.
 
-{
-  "userId": "<user-uuid>"
-}
-```
+---
 
-## امنیت و چندمستأجری (Multi-Tenancy)
+## چرخه عمر مستقل Session و وضعیت تجمعی Event
 
-- احراز هویت با **JWT** و هش رمز عبور با **Argon2id**.
-- در هر درخواست احراز هویت‌شده، وضعیت فعلی کاربر (`status`) و نقش سیستمی (`system_role`) مستقیماً از PostgreSQL استعلام می‌شود تا تعلیق کاربر فوراً اعمال شود و به claim قدیمی JWT اعتماد نشود.
-- نقش سازمانی (`OWNER` / `MANAGER`) و وضعیت سازمان (`ACTIVE` / `SUSPENDED`) روی تمام Endpointهای tenant-scoped از دیتابیس خوانده می‌شوند.
-- هیچ کاربری در ثبت‌نام عادی نمی‌تواند `PLATFORM_ADMIN` انتخاب کند.
-- کلید سرویس داخلی با مقایسه timing-safe (`crypto.timingSafeEqual` روی SHA-256 digest) بررسی می‌شود و هرگز لاگ نمی‌شود.
+- هر تغییر عملیاتی Session (`SCHEDULED → CANCELLED` یا `SCHEDULED → COMPLETED`) فقط وضعیت همان Session را عوض می‌کند و روی دیگر Sessionها اثری ندارد.
+- عملیات‌های عملیاتی Session روی Event در وضعیت `DRAFT` مجاز نیستند.
+- محاسبه وضعیت تجمعی Event از طریق یک قانون واحد (`computeEventAggregateStatus`) انجام می‌شود:
+  1. حداقل یک `SCHEDULED` باقی مانده باشد → `PUBLISHED`
+  2. هیچ `SCHEDULED` باقی نمانده و همه `CANCELLED` باشند → `CANCELLED`
+  3. هیچ `SCHEDULED` باقی نمانده و حداقل یک `COMPLETED` وجود داشته باشد → `COMPLETED`
+- `cancelEvent` فقط Sessionهای `SCHEDULED` را به `CANCELLED` تبدیل می‌کند، Sessionهای `COMPLETED`/`CANCELLED` قبلی را حفظ می‌کند و وضعیت نهایی Event را با همین قانون واحد محاسبه می‌کند.
+- سیاست ایجاد Session جدید روی Event در وضعیت `PUBLISHED` در Phase 2 حفظ شده است؛ ویرایش/حذف Sessionهای غیر-`DRAFT` مسدود است.
 
-## پیش‌نیازهای آینده (Frontend و API Gateway)
+---
 
-- API Gateway و Frontend در این مرحله ایجاد نشده‌اند.
-- هنگام پیاده‌سازی Frontend در مراحل بعدی، تمام رابط کاربری، فرم‌ها، برچسب‌ها، ناوبری، خطاها و اعلان‌ها باید **فارسی و راست‌به‌چپ (RTL)** باشند.
+## ترتیب قفل‌گذاری (Lock Ordering) در Event Management
+
+برای جلوگیری از race condition و deadlock، تمام تراکنش‌های چندمنبعی یک ترتیب قفل ثابت را رعایت می‌کنند:
+
+1. **Tenant Advisory Lock** (`SELECT pg_advisory_xact_lock(hashtextextended(tenantId, 1))::text AS locked` از طریق `$queryRaw`) — منحصراً در `publishEvent` برای اعمال اتمیک سقف `maxActiveEvents`.
+2. **Event Row** (`SELECT ... FROM events WHERE id = ... AND tenant_id = ... FOR UPDATE`) — در تمام عملیات‌های تغییر Event و تمام عملیات‌های ایجاد/ویرایش/حذف/انتقال Session.
+3. **Venue Row(s)** (`FOR UPDATE` به‌ترتیب صعودی UUID در عملیات چندسالنه) — برای هم‌گام‌سازی ویرایش سالن/صندلی و ایجاد/ویرایش Session.
+4. **TimeSlot Row(s)** (`FOR UPDATE` به‌ترتیب صعودی UUID در عملیات چنداسلتی) — برای هم‌گام‌سازی ویرایش/غیرفعال‌سازی/حذف TimeSlot و ایجاد/ویرایش Session.
+5. **Session Row** (`FOR UPDATE`) — پیش از ویرایش، حذف یا تغییر وضعیت Session.
+
+عملیات‌های مستقل روی Venue فقط Venue را قفل می‌کنند (و هرگز Event/TimeSlot را قفل نمی‌کنند)، و عملیات‌های مستقل روی TimeSlot فقط TimeSlot را قفل می‌کنند (و هرگز Event/Venue را قفل نمی‌کنند).
+
+---
+
+## امنیت و چندمستأجری
+
+- احراز هویت با **JWT (`HS256`)** و هش رمز عبور در Identity با **Argon2id**.
+- در Event Management:
+  - مسیرهای Tenant-scoped با `TenantAccessGuard` وضعیت `ACTIVE` بودن Tenant، عضویت کاربر، نقش `OWNER`/`MANAGER` و وضعیت `ACTIVE` بودن اشتراک را از `POST /api/v1/internal/tenants/:tenantId/context` بررسی می‌کنند (Fail-Closed با `503`).
+  - مسیرهای مدیریتی `PLATFORM_ADMIN` با `SystemRolesGuard` به‌صورت زنده وضعیت و نقش فعلی کاربر را از `GET /api/v1/auth/me` سرویس Identity بررسی می‌کنند (بدون کش، Fail-Closed با `503`، عدم لاگ کردن توکن‌ها).
+- کلید سرویس داخلی در Identity با مقایسه timing-safe بررسی می‌شود و در هیچ لاگ یا پاسخی افشا نمی‌گردد.
+- API Gateway و Frontend هنوز پیاده‌سازی نشده‌اند.

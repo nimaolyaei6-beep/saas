@@ -1,0 +1,981 @@
+# Phase 2 — Final Corrective Engineering Pass for Event Management Service
+
+You are working on an existing NestJS microservices SaaS project for event management and ticketing.
+
+Your task is to perform a carefully controlled corrective engineering pass on the existing Phase 2 implementation.
+
+This is NOT a request to rebuild the application, redesign its architecture, add new features, or make unrelated improvements.
+
+The existing project has already gone through implementation, static checks, and code review. Several specific issues have been identified. Your responsibility is to inspect the actual repository, verify each issue against the source code, implement only justified corrections, add appropriate tests, and preserve all existing working behavior and architectural decisions.
+
+**Correctness, backward compatibility, data integrity, security, and preservation of existing configuration take priority over speed or the number of changes.**
+
+---
+
+# 1. Mandatory procedure — inspect before modifying
+
+Before changing any file:
+
+1. Inspect the complete repository structure.
+2. Read the actual source code of Identity Service, Event Management Service, shared packages, Prisma schemas, SQL migrations, DTOs, guards, controllers, services, tests, Docker configuration, environment validation, and npm scripts wherever relevant.
+3. Do not rely on previous AI-generated reports or assumptions. Verify every finding against the actual code.
+4. Trace each affected operation from Controller → Guard/Decorator → Service → Prisma transaction → Database constraints.
+5. Check existing business rules and API contracts before implementing a correction.
+6. Identify dependencies between corrections so that one fix does not invalidate another.
+7. Make a short internal implementation checklist before editing.
+
+Do not start modifying files immediately after reading only one affected service.
+
+If a previously reported issue cannot be reproduced or is based on an incorrect assumption, do not introduce an unnecessary change. Explain that finding in the final report.
+
+Do not make speculative architectural changes.
+
+---
+
+# 2. Strictly protected project components
+
+The following components must remain unchanged unless a concrete, unavoidable dependency requires a change. If a change is genuinely necessary, explain the exact reason and obtain explicit confirmation before modifying them.
+
+## Identity Service
+
+Do not modify:
+
+- Identity controllers
+- Identity services
+- Identity Prisma schema
+- Identity migrations
+- Identity authentication behavior
+- Identity business rules
+- Identity database configuration
+- Existing Identity endpoints
+
+The Identity Service has already been implemented and manually tested.
+
+Its existing internal tenant-context endpoint is:
+
+`POST /api/v1/internal/tenants/:tenantId/context`
+
+It is used by Event Management to verify tenant status, membership, member role, subscription status, and plan limits.
+
+The existing endpoint:
+
+`GET /api/v1/auth/me`
+
+also exists and returns current user information from Identity.
+
+You may inspect its implementation and reuse it for live administrator verification, but do not modify Identity to achieve this.
+
+## Shared messaging contracts
+
+Do not modify:
+
+`packages/messaging-contracts/`
+
+Do not invent new event types, message fields, routing keys, or message formats.
+
+The existing shared message envelope uses `data`, not `payload`.
+
+The durable topic exchange is:
+
+`saas.events`
+
+Routing keys follow:
+
+`<producer>.<entity>.<action>.v1`
+
+RabbitMQ contracts must remain compatible.
+
+## Root npm scripts
+
+The root script below must remain EXACTLY unchanged:
+
+`"dev": "npm --workspace=@event-saas/identity-service run start:dev"`
+
+Do not change it to start Event Management.
+
+Do not add preview-specific workarounds.
+
+Do not create a mock server, fake API, alternative development server, or temporary port-3000 workaround to make the AI Studio Preview start.
+
+The previous message "The dev server didn't start, please fix it" was a Preview-environment issue. The root dev script intentionally starts Identity Service. It must not be changed to address that issue.
+
+## Other protected configuration
+
+Preserve:
+
+- Existing Docker Compose service names
+- Existing container names
+- Existing host ports
+- Existing database separation
+- Existing project architecture
+- Existing `.gitignore`
+- Existing `.env.example` sample values and conventions
+- Existing npm workspace structure
+- Existing package manager
+- Existing `package-lock.json` consistency
+
+Do not switch to Bun or introduce another package manager.
+
+Do not make unrelated dependency upgrades.
+
+---
+
+# 3. Environment and secret protection
+
+The real `.env` file contains actual local configuration and secrets.
+
+Rules:
+
+1. Never create, overwrite, reset, or modify the user's real `.env`.
+2. Never print actual values of `JWT_SECRET`, `INTERNAL_SERVICE_KEY`, database passwords, tokens, or other secrets in your report.
+3. Never generate replacement secrets.
+4. Never replace existing environment values with placeholders in a real environment file.
+5. Preserve `.env.example` and its safe sample values.
+6. Only add an environment variable to `.env.example` when it is genuinely required by a necessary implementation change.
+7. Do not overwrite an existing setting because a different sample value looks more convenient.
+8. Do not require the user to provide the real `.env` contents.
+
+Expected Event Management configuration:
+
+- `EVENT_MANAGEMENT_PORT=3002`
+- `SERVICE_HTTP_TIMEOUT_MS=5000`
+- `EVENT_POSTGRES_USER=event_app`
+- `EVENT_POSTGRES_DB=event_db`
+- `EVENT_POSTGRES_PORT=5433` on the host
+- Event database container port remains `5432`
+- `IDENTITY_SERVICE_URL=http://localhost:3001` for local execution
+- Docker internal Identity URL remains `http://identity-service:3001`
+
+`TICKETING_SERVICE_URL` must remain optional and empty because Ticketing Service has not been implemented.
+
+Do NOT set it to `http://localhost:3003`.
+
+Do not create a fake dependency on Ticketing Service.
+
+---
+
+# 4. Correct Event and Session lifecycle behavior
+
+This section is critical.
+
+The data model is already designed as:
+
+- One Event can contain multiple Sessions.
+- Every Session is a separate database record.
+- Each Session has its own independent status.
+- The Event has a separate aggregate lifecycle status.
+
+Do not merge Session records into a single Event status.
+
+Do not add a new database model for individual Sessions.
+
+Do not remove the existing Session status field.
+
+The existing statuses are:
+
+Event:
+- `DRAFT`
+- `PUBLISHED`
+- `CANCELLED`
+- `COMPLETED`
+
+Session:
+- `SCHEDULED`
+- `CANCELLED`
+- `COMPLETED`
+
+## Required Session state behavior
+
+A Session's status must be independent of every other Session.
+
+For example, one Event may have:
+
+- Session 1: `COMPLETED`
+- Session 2: `CANCELLED`
+- Session 3: `SCHEDULED`
+- Session 4: `SCHEDULED`
+
+Changing Session 2 to `CANCELLED` must never modify the status of Sessions 1, 3, or 4.
+
+The allowed operational transitions are:
+
+`SCHEDULED → CANCELLED`
+
+`SCHEDULED → COMPLETED`
+
+Terminal statuses must not transition back to `SCHEDULED` or to another terminal status.
+
+Operational Session transitions must not be performed on a `DRAFT` Event. Draft Sessions should be managed through the existing draft editing/deletion operations, not treated as sessions that have already entered their operational lifecycle.
+
+Do not introduce a new Session status unless an explicit existing requirement proves it necessary.
+
+## Required Event aggregate status behavior
+
+Use one consistent aggregation rule wherever the Event status is recalculated.
+
+- If at least one Session remains `SCHEDULED`, the Event remains `PUBLISHED`.
+- If no Session remains `SCHEDULED` and every Session is `CANCELLED`, the Event becomes `CANCELLED`.
+- If no Session remains `SCHEDULED` and at least one Session is `COMPLETED`, the Event becomes `COMPLETED`.
+
+The Event's aggregate status must never overwrite or replace individual Session statuses.
+
+The status calculation must consider the actual persisted statuses of all Sessions belonging to the Event.
+
+A published Event must have at least one valid scheduled Session when it is first published.
+
+## Fix the existing cancelEvent inconsistency
+
+The current `cancelEvent` implementation sets the Event to `CANCELLED` unconditionally after cancelling its remaining scheduled Sessions.
+
+This is incorrect when one or more Sessions had already completed.
+
+Required behavior:
+
+1. Lock and validate the Event.
+2. Cancel all remaining `SCHEDULED` Sessions within the same database transaction.
+3. Preserve already `COMPLETED` and already `CANCELLED` Session statuses.
+4. Recalculate the Event status using the single aggregate rule described above.
+5. Commit all changes atomically.
+
+Example:
+
+Before cancellation:
+- Session 1: `COMPLETED`
+- Session 2: `SCHEDULED`
+- Session 3: `CANCELLED`
+
+After cancellation:
+- Session 1: `COMPLETED`
+- Session 2: `CANCELLED`
+- Session 3: `CANCELLED`
+
+Event status:
+
+`COMPLETED`
+
+This does NOT mean every Session was completed. It means the Event has no remaining scheduled Sessions and at least one Session was completed.
+
+Do not use separate contradictory status-calculation rules in `transitionSession` and `cancelEvent`.
+
+Implement a shared, transaction-safe status reconciliation mechanism where appropriate.
+
+## Important: preserve the existing published-session creation policy
+
+The current implementation allows creating a new Session for a `PUBLISHED` Event, while restricting edits to published Sessions.
+
+The existing requirements explicitly restrict changes to published Session details, but do not conclusively prohibit adding another Session.
+
+Therefore:
+
+- Do not arbitrarily change this behavior during this corrective pass.
+- Preserve the current eligibility rules for Session creation unless an explicit repository requirement contradicts them.
+- Make the operation concurrency-safe.
+- Clearly report that this business policy was preserved rather than treating it as a confirmed defect.
+
+Do not introduce new business restrictions without evidence.
+
+---
+
+# 5. Concurrency safety and transaction locking
+
+This is one of the most important parts of this task.
+
+The current implementation has several operations that can execute concurrently without a shared locking strategy.
+
+A correct implementation must protect the following operations:
+
+- Publishing an Event
+- Cancelling an Event
+- Completing an Event
+- Updating an Event
+- Creating a Session
+- Updating a Session
+- Deleting a Session
+- Transitioning a Session
+- Recalculating Event aggregate status
+- Editing a Venue or its Seat layout
+- Creating a Session that references a Venue
+- Editing or deactivating a TimeSlot
+- Creating a Session that references a TimeSlot
+
+## Event-level synchronization
+
+Every transaction that modifies an Event or one of its Sessions must coordinate through the parent Event row.
+
+Use PostgreSQL row-level locking with `SELECT ... FOR UPDATE`, or an equivalent correctly supported Prisma/PostgreSQL mechanism.
+
+The important requirement is not merely adding a lock statement. The lock must actually protect the complete read-validate-write transaction.
+
+For Session operations:
+
+1. Identify the parent Event.
+2. Begin a database transaction.
+3. Acquire the Event row lock.
+4. Reload the Event state after acquiring the lock.
+5. Validate whether the operation is still allowed.
+6. Acquire the other required resource locks.
+7. Perform the operation.
+8. Recalculate the Event aggregate status when necessary.
+9. Commit.
+
+Do not validate stale Event state before obtaining the lock and then rely on that earlier validation.
+
+## Lock ordering
+
+Define and follow one consistent lock ordering across all operations that touch multiple resources.
+
+Use this order:
+
+1. Tenant-scoped subscription/quota advisory lock, only when needed for Event publication and quota enforcement.
+2. Event row.
+3. Venue rows, ordered deterministically by UUID when more than one Venue is involved.
+4. TimeSlot rows, ordered deterministically by UUID when more than one is involved.
+5. Session rows, ordered deterministically by UUID when more than one is involved.
+
+Important:
+
+- Never introduce a path that obtains the Tenant advisory lock after obtaining the Event row if another path acquires these in the opposite order.
+- Operations that only modify a Venue must lock the Venue and must not subsequently attempt to acquire an Event lock.
+- Operations that only modify a TimeSlot must lock the TimeSlot and must not subsequently attempt to acquire an Event lock.
+- Do not create a circular lock dependency.
+- Keep all relevant locks inside the same database transaction.
+- Handle missing rows and state changes after waiting for a lock.
+- Avoid unnecessary locks and long-running transactions.
+
+For a Session update that changes its Venue or TimeSlot, lock the relevant old and new resource rows in deterministic order.
+
+For an Event publication transaction, preserve the existing tenant-scoped quota synchronization. Event-level locking alone does not prevent two different Events belonging to the same Tenant from exceeding the active-event limit simultaneously.
+
+## Venue synchronization
+
+The existing Venue row-locking strategy is useful and must be preserved.
+
+Verify that:
+
+- Session creation and Venue layout editing cannot pass each other concurrently.
+- Venue layout changes and Session creation serialize using the same Venue row lock.
+- The Venue is revalidated after the lock is acquired.
+- Venue ownership and active status are checked inside the protected transaction.
+- Existing Seats are not modified while a conflicting Session creation is in progress.
+
+Do not remove existing Venue protections.
+
+## TimeSlot synchronization
+
+Fix the missing synchronization between TimeSlot management and Session creation.
+
+Session creation must lock the selected TimeSlot row and verify that it remains active after acquiring the lock.
+
+TimeSlot update and deactivation operations must use the same row-locking strategy.
+
+This must prevent a new Session from being created using a TimeSlot that has concurrently been deactivated or modified.
+
+Do not rely only on an application-level `findUnique` or `findFirst` before the transaction.
+
+## Advisory lock verification
+
+The existing active-event quota logic uses:
+
+`pg_advisory_xact_lock(hashtextextended(...))`
+
+Do not assume that the current use of `$executeRaw` is automatically incorrect merely because it executes a `SELECT`.
+
+Inspect the actual Prisma version, PostgreSQL adapter behavior, and query semantics.
+
+If the current implementation is not reliably supported, replace it with a correct supported approach, such as an appropriate `$queryRaw` operation or another verified mechanism.
+
+Do not remove the tenant-scoped quota lock.
+
+Do not replace it with an application-level in-memory lock.
+
+Add a real PostgreSQL integration test where possible to demonstrate that concurrent publication attempts cannot exceed the Tenant's active-event limit.
+
+A mocked function-call assertion is not sufficient proof of database locking.
+
+---
+
+# 6. Fix DTO validation for nullable and optional fields
+
+Inspect every DTO used by:
+
+- Events
+- Venues
+- Sessions
+- TimeSlots
+
+The current use of `@IsOptional()` can skip validation for both `undefined` and `null`.
+
+For optional fields that are NOT nullable:
+
+- Omitted/undefined values must remain valid in PATCH requests.
+- Explicit `null` must fail validation with HTTP 400.
+- Invalid values must not reach service methods.
+
+Use an appropriate `class-validator` approach, such as conditional validation that skips only `undefined`, or a custom validator.
+
+For fields that are intentionally nullable, preserve that behavior.
+
+Known nullable fields include descriptions where the existing model permits clearing them:
+
+- Event description
+- Venue description
+
+For those fields, explicit `null` must remain valid.
+
+Do not accidentally convert nullable columns to non-nullable columns.
+
+Do not accidentally make required create fields optional.
+
+Test at least:
+
+- PATCH with omitted title.
+- PATCH with `title: null`.
+- PATCH with a valid title.
+- PATCH with omitted description.
+- PATCH with `description: null`.
+- PATCH with a valid description.
+- Invalid Session date and price.
+- Invalid TimeSlot values.
+- Invalid Seat numbers.
+
+Invalid requests must produce an appropriate 400 response, not an internal 500.
+
+Do not silently coerce invalid input into valid-looking values.
+
+---
+
+# 7. Live Platform Admin authorization using Identity
+
+The current Event Management administrative authorization checks the `PLATFORM_ADMIN` claim in the JWT but does not verify that the account's current role/status still permits administrative access.
+
+This allows a previously issued token to remain effective after the user's account or role has changed.
+
+Fix this without modifying Identity Service.
+
+The existing Identity endpoint is:
+
+`GET /api/v1/auth/me`
+
+Before implementing:
+
+1. Inspect its actual route.
+2. Inspect its authentication guard.
+3. Inspect the exact response envelope and field names.
+4. Inspect how it represents active/inactive accounts and current system roles.
+5. Do not guess its response structure.
+
+Use the existing Identity client or extend it minimally to call the verified endpoint.
+
+Forward the authenticated user's original Bearer token securely to Identity where required.
+
+For every Platform Admin protected operation, verify the current user state and current system role from Identity rather than trusting only the JWT claim.
+
+Required behavior:
+
+- Active user with current `PLATFORM_ADMIN` role: allow.
+- User no longer having `PLATFORM_ADMIN`: deny with 403.
+- Inactive/suspended/deleted user: deny.
+- Invalid/missing token: appropriate 401 response.
+- Identity service unavailable or timeout: fail closed with 503 or the existing consistent service-unavailable error behavior.
+- Unexpected or malformed Identity response: fail closed.
+- Do not cache admin authorization in a way that permits stale permissions.
+- Do not log access tokens or secrets.
+
+Do not alter existing Tenant OWNER/MANAGER authorization behavior.
+
+Keep tenant-context verification through the existing internal Identity endpoint.
+
+Do not introduce direct database access between Identity and Event Management.
+
+Do not add a fake Identity endpoint or assume an endpoint that does not exist.
+
+Add unit tests for active admin, changed role, inactive account, invalid response, and Identity outage.
+
+---
+
+# 8. Prisma configuration and local environment loading
+
+Inspect:
+
+`apps/event-management-service/prisma.config.ts`
+
+The repository's real `.env` file is stored in the repository root, while Prisma commands are executed through npm workspaces.
+
+The current use of:
+
+`import 'dotenv/config'`
+
+may load `.env` relative to the workspace's current working directory rather than the repository root.
+
+Make root `.env` loading explicit and reliable for local Prisma CLI commands.
+
+Requirements:
+
+- Resolve the repository root path reliably from the config file location.
+- Do not hardcode a user-specific absolute Windows path.
+- Do not overwrite environment variables already provided by Docker or the process environment.
+- Do not require a separate `.env` inside the Event Management workspace.
+- Do not print secret values.
+- Do not modify the real `.env`.
+
+Verify compatibility with both:
+
+1. Local npm workspace Prisma commands.
+2. Docker execution, where environment variables are injected into the container.
+
+The following commands must remain supported:
+
+- `npm run prisma:validate:event`
+- `npm run prisma:generate:event`
+- `npm run prisma:migrate:deploy:event`
+
+If any command requires a test or database connection, report that requirement honestly.
+
+---
+
+# 9. Environment validation
+
+Inspect Event Management environment validation.
+
+Reject invalid `NODE_ENV` values instead of silently treating arbitrary strings as `development`.
+
+Only accept the intended values:
+
+- `development`
+- `production`
+- `test`
+
+Do not modify Identity Service's existing environment implementation as part of this task.
+
+For production, preserve the existing strict secret validation.
+
+Do not weaken the minimum secret length.
+
+Do not allow placeholder or empty production secrets.
+
+Do not add unnecessary environment variables.
+
+If a related limitation remains in the protected Identity implementation, report it separately rather than silently modifying Identity.
+
+---
+
+# 10. Docker build context protection
+
+There is no root-level `.dockerignore` in the current repository.
+
+Create an appropriate `.dockerignore` at the repository root.
+
+At minimum, exclude:
+
+- Real `.env` files.
+- `.env.*` files, while explicitly retaining `.env.example`.
+- `node_modules` directories.
+- Generated `dist` directories.
+- Coverage output.
+- Git metadata.
+- Temporary files.
+- Unnecessary local archives and logs.
+
+Do not accidentally exclude files required to build the project, including:
+
+- `package.json`
+- `package-lock.json`
+- workspace source files
+- Prisma schema and migrations
+- shared package sources
+- Dockerfiles
+- `.env.example`
+
+Inspect the actual Dockerfiles and Compose build contexts before selecting patterns.
+
+The `.dockerignore` must reduce the build context without breaking Docker builds.
+
+Do not claim that adding `.dockerignore` alone proves that secrets are absent from existing images. Report the scope of the protection accurately.
+
+---
+
+# 11. Preserve database and domain design
+
+The current Event Management service owns its own database:
+
+`event_db`
+
+Identity owns a separate database.
+
+Do not introduce cross-service database access or foreign keys to Identity tables.
+
+The Event Management service currently has five main business tables:
+
+1. `venues`
+2. `seats`
+3. `events`
+4. `time_slots`
+5. `sessions`
+
+Preserve this design unless a proven defect makes a schema change unavoidable.
+
+## Venue rules
+
+Preserve the distinction:
+
+- System catalog Venue: `is_catalog=true`, `tenant_id=NULL`.
+- Tenant-owned Venue: `is_catalog=false`, `tenant_id` is non-null.
+
+Catalog Venue management belongs to Platform Admin.
+
+Tenant organizers may select catalog Venues but must not edit their details or Seat layout.
+
+Tenant-owned Venue management belongs to Tenant OWNER/MANAGER.
+
+Do not introduce per-Tenant copies of catalog Venues.
+
+Venue capacity remains derived from the number of Seats; do not add a duplicate capacity field.
+
+Do not add availability fields to physical Seats. Per-Session inventory belongs to Ticketing Service later.
+
+Preserve existing restrictions against modifying a Venue layout while scheduled Sessions reference it.
+
+## TimeSlot rules
+
+TimeSlots are system-controlled predefined slots.
+
+Ordinary organizers select existing active TimeSlots. They do not create, edit, or deactivate them.
+
+Preserve the initial four slots:
+
+- 14:00–16:00
+- 16:00–18:00
+- 18:00–20:00
+- 20:00–22:00
+
+Preserve database-level protection against overlapping active TimeSlots.
+
+Back-to-back slots are valid.
+
+Do not remove the PostgreSQL exclusion constraint or weaken it to an application-only check.
+
+If a TimeSlot is referenced by a Session, it must not be physically deleted or have its time range changed.
+
+Deactivation may be allowed according to the existing rules, provided it is concurrency-safe.
+
+## Session rules
+
+Preserve:
+
+- Session price must be nonnegative.
+- Session date validation.
+- Unique Event/date/TimeSlot constraint.
+- Unique Venue/date/TimeSlot constraint.
+- Venue must be active.
+- Venue must have at least one Seat.
+- Event and private Venue must belong to the same Tenant.
+- TimeSlot must be active at creation time.
+- BigInt price must serialize as a decimal string in JSON.
+- Published Session details must not be freely edited.
+- Ticketing-owned inventory, holds, reservations, orders, payments, and refunds must not be implemented here.
+
+Do not introduce SessionSeats into this service.
+
+Do not claim that cancelling an Event cancels Ticketing reservations or refunds payments. Ticketing does not exist yet.
+
+## Migration protection
+
+Compare the existing Prisma schema and SQL migration before making changes.
+
+Do not:
+
+- Delete existing migrations.
+- Reset the database.
+- Drop existing tables.
+- Remove data constraints for convenience.
+- Generate destructive migration steps without a demonstrated requirement.
+- Add a new enum or column merely to represent a UI preference.
+
+If a schema change is necessary, explain why and make a minimal additive migration.
+
+Preserve existing migration history.
+
+Do not execute destructive database commands.
+
+---
+
+# 12. API behavior and error handling
+
+Inspect all affected controllers, guards, services, and response DTOs.
+
+Ensure:
+
+- Unauthorized requests return appropriate 401 responses.
+- Authenticated but unauthorized requests return 403.
+- Invalid input returns 400.
+- Missing resources return 404.
+- Identity unavailability returns 503.
+- Database uniqueness conflicts are translated to appropriate conflict responses.
+- PostgreSQL exclusion violations are handled consistently.
+- Unexpected failures do not expose secrets, SQL connection strings, tokens, or stack traces to API consumers.
+
+Ensure all affected endpoints continue to use the established response envelope.
+
+Do not rename existing endpoints or change response formats without a proven need.
+
+The Session list endpoint must expose the independent status of each Session.
+
+The Event detail response may remain concise, but the API documentation must make clear that the Session list endpoint is required to retrieve individual Session statuses.
+
+Do not return only the Event aggregate status when a client requests the Session list.
+
+---
+
+# 13. Tests to add or improve
+
+The existing Event Management tests are mostly Unit Tests using mocks. They do not prove actual PostgreSQL row locking or exclusion-constraint behavior.
+
+Preserve all existing tests and add tests for the corrections.
+
+## Unit tests
+
+At minimum, cover:
+
+1. Independent status of multiple Sessions.
+2. Event aggregate status when Sessions remain scheduled.
+3. Event aggregate status when all Sessions are cancelled.
+4. Event aggregate status when all Sessions are terminal and at least one completed.
+5. Cancelling an Event with previously completed Sessions.
+6. Preventing operational transitions on a DRAFT Event.
+7. Preventing transitions from terminal Session statuses.
+8. Null rejection for non-nullable PATCH fields.
+9. Allowing null for intentionally nullable description fields.
+10. Platform Admin live authorization.
+11. Identity failure and malformed response handling.
+12. TimeSlot active-state validation.
+13. Existing Venue ownership and Seat-layout restrictions.
+14. Active-event quota enforcement.
+
+## PostgreSQL integration tests
+
+Where the existing repository test infrastructure permits, create genuine integration tests using an isolated PostgreSQL test database.
+
+Do not use mocked Prisma functions to claim database-lock correctness.
+
+Cover:
+
+- Concurrent Session creation and Event publication.
+- Concurrent Session transitions.
+- Concurrent Event cancellation and Session updates.
+- Concurrent TimeSlot deactivation and Session creation.
+- Concurrent Venue layout modification and Session creation.
+- Concurrent publication attempts for different Events belonging to one Tenant, ensuring the active-event quota is not exceeded.
+- The actual TimeSlot exclusion constraint.
+- Unique Session constraints.
+
+Use an explicitly isolated test database.
+
+Never run integration tests against the user's real development database or production data.
+
+Do not add a complicated new dependency or require a new infrastructure service without a clear reason.
+
+If PostgreSQL is unavailable in the AI Studio environment:
+
+- Add or prepare the integration tests where practical.
+- Run all available Unit Tests and static checks.
+- Clearly mark PostgreSQL integration tests as NOT RUN.
+- Explain the exact local command or prerequisite needed to run them.
+- Never claim that real database locking was verified if it was not.
+
+---
+
+# 14. Documentation updates
+
+The root `README.md` and `docs/architecture.md` currently describe Event Management as a future service.
+
+Update them to reflect the actual Phase 2 implementation.
+
+Ensure documentation accurately describes:
+
+- Identity Service
+- Event Management Service
+- Separate databases
+- Venue and Seat ownership
+- Event and Session relationship
+- Independent Session statuses
+- Aggregate Event status rules
+- TimeSlot restrictions
+- Authentication and Tenant authorization
+- Existing API endpoints
+- Current implementation boundaries
+- Ticketing functionality that is NOT implemented yet
+
+Do not document fake endpoints or nonexistent functionality.
+
+Do not claim that Ticketing, payments, refunds, reservations, or ticket inventory are implemented.
+
+Ensure documentation does not claim that locking guarantees exist unless the corresponding code actually implements them.
+
+---
+
+# 15. Build, lint, and test verification
+
+Use npm only.
+
+After making changes, run the relevant checks available in the environment.
+
+At minimum, attempt:
+
+- `npm run prisma:validate:event`
+- `npm run prisma:generate:event`
+- `npm run build:contracts`
+- `npm run lint:event`
+- `npm run typecheck:event`
+- `npm run test:event`
+- `npm run build:event`
+- `npm run lint`
+- `npm test`
+
+Also verify:
+
+- Root `npm run dev` remains unchanged.
+- `docker-compose.yml` remains compatible.
+- `docker compose config --quiet` succeeds if Docker is available.
+- Docker build succeeds if Docker is available.
+- The Event Management health endpoint and Identity integration are not broken if a live environment is available.
+
+Do not report a command as successful unless it was actually executed and completed successfully.
+
+If a check cannot run because the AI Studio container lacks Docker, PostgreSQL, environment secrets, or another dependency, state that explicitly.
+
+Do not invent test results.
+
+Do not change the root `npm run dev` script to make these checks pass.
+
+Do not add preview-specific configuration.
+
+---
+
+# 16. Scope control and implementation quality
+
+Do not rebuild the project.
+
+Do not refactor unrelated files.
+
+Do not rename existing services, packages, databases, Docker Compose services, endpoints, or environment variables.
+
+Do not add fake Ticketing functionality.
+
+Do not introduce an event broker workflow that the current service does not need.
+
+Do not add new business features.
+
+Do not weaken validation or database constraints to make tests pass.
+
+Do not use `any` to bypass TypeScript errors.
+
+Do not suppress ESLint, TypeScript, or test errors without a clear technical justification.
+
+Do not use unsafe casts to bypass real type incompatibilities.
+
+Do not duplicate business logic across multiple services or controllers.
+
+Prefer small, focused changes that preserve existing conventions.
+
+If you discover another genuine issue directly related to the corrected code, fix it only if the correction is necessary, safe, and compatible with the existing architecture. Report it separately.
+
+If a potential change requires a new business decision, do not guess. Preserve existing behavior and identify the unresolved decision in the final report.
+
+---
+
+# 17. Final independent review before delivering
+
+After implementation and tests:
+
+1. Review every modified file again.
+2. Compare the final changes with the original repository.
+3. Check that no protected component was modified.
+4. Check for accidental changes to `.env.example`, Docker Compose, package scripts, package manager, and shared contracts.
+5. Re-read all affected transactions and lock acquisition order.
+6. Re-check Event and Session lifecycle transitions.
+7. Verify nullable and non-nullable DTO behavior.
+8. Verify that admin authorization truly checks Identity's current user state.
+9. Verify Prisma local environment loading.
+10. Verify the migration history has not been destructively changed.
+11. Search for hardcoded secrets, mock endpoints, fake services, temporary preview fixes, and debug code.
+12. Check that every modified behavior has an appropriate test.
+13. Re-run relevant checks after any final correction.
+
+Do not deliver immediately after the first successful build. Perform this final review after all changes.
+
+---
+
+# 18. Required final report
+
+Provide a detailed and honest report with these sections:
+
+## A. Summary of changes
+List every important correction and its reason.
+
+## B. Files modified
+List each modified file and explain why it changed.
+
+## C. Protected files verification
+Explicitly confirm whether these remained unchanged:
+
+- Identity Service
+- `packages/messaging-contracts/`
+- Root `npm run dev`
+- `.env.example` safe settings
+- Docker Compose service names and ports
+- Existing migration history
+
+If any protected file was changed, explain why.
+
+## D. Event and Session lifecycle
+Show the final lifecycle rules and explain how independent Session statuses are preserved.
+
+## E. Concurrency and locking
+Explain the actual lock order and how each race condition is prevented.
+
+Do not simply say "locking implemented." Explain which transaction acquires which lock and when.
+
+## F. Tests and commands
+For every check, report one of:
+
+- PASS — actually executed successfully.
+- FAIL — actually executed and failed.
+- NOT RUN — unavailable in the environment.
+
+Separate Unit Tests from PostgreSQL integration tests.
+
+## G. Known limitations
+List anything not implemented, not tested, or still requiring a business decision.
+
+## H. Final ZIP
+Provide a complete downloadable ZIP of the corrected project.
+
+The ZIP must contain the complete repository and all required source, configuration, migration, and documentation files.
+
+Do not include:
+
+- Real `.env`
+- Secrets
+- `node_modules`
+- Temporary debug artifacts
+- Unnecessary generated files
+
+Before creating the ZIP, verify its contents and confirm that the protected configuration and scripts remain intact.
+
+---
+
+# Final instruction
+
+The priority is to correct the existing implementation without damaging the already working Identity Service or the project's architecture.
+
+Do not sacrifice correctness for an impressive report.
+
+Do not claim that a race condition is fixed merely because a lock statement appears in the source.
+
+Do not claim that PostgreSQL integration tests passed unless they were actually executed against PostgreSQL.
+
+Do not modify the root development script to solve an AI Studio Preview issue.
+
+Do not guess business rules that have not been established.
+
+Make the necessary focused corrections, verify them as far as the environment permits, perform the final independent review, and deliver the complete corrected ZIP with an honest report.

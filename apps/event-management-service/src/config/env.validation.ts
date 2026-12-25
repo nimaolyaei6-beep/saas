@@ -135,13 +135,18 @@ function isValidPostgresUrl(url: string): boolean {
 export function validateEnv(rawEnv: Record<string, unknown>): AppEnvConfig {
   const errors: string[] = [];
 
-  const nodeEnvRaw = String(rawEnv.NODE_ENV ?? 'development').trim().toLowerCase();
-  const nodeEnv: AppEnvConfig['NODE_ENV'] =
-    nodeEnvRaw === 'production'
-      ? 'production'
-      : nodeEnvRaw === 'test'
-        ? 'test'
-        : 'development';
+  const nodeEnvRaw =
+    rawEnv.NODE_ENV === undefined || rawEnv.NODE_ENV === null || String(rawEnv.NODE_ENV).trim() === ''
+      ? 'development'
+      : String(rawEnv.NODE_ENV).trim().toLowerCase();
+  let nodeEnv: AppEnvConfig['NODE_ENV'] = 'development';
+  if (nodeEnvRaw === 'development' || nodeEnvRaw === 'production' || nodeEnvRaw === 'test') {
+    nodeEnv = nodeEnvRaw;
+  } else {
+    errors.push(
+      `NODE_ENV must be one of "development", "production", or "test" (received "${String(rawEnv.NODE_ENV).trim()}").`,
+    );
+  }
 
   const dbUrl = resolveEventDatabaseUrl(rawEnv);
   if (!dbUrl) {

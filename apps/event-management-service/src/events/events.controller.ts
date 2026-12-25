@@ -40,8 +40,11 @@ export class EventsController {
 
   @Get()
   @ResponseMessage('Tenant events retrieved successfully')
-  @ApiOperation({ summary: 'List events owned by the tenant' })
-  @ApiOkResponse({ description: 'Tenant events with derived session date range' })
+  @ApiOperation({
+    summary:
+      'List events owned by the tenant (returns aggregate status only; use GET /tenants/:tenantId/events/:eventId/sessions for individual Session statuses)',
+  })
+  @ApiOkResponse({ description: 'Tenant events with aggregate status and derived session date range' })
   @ApiUnauthorizedResponse({ type: ApiErrorEnvelopeDto })
   @ApiForbiddenResponse({ type: ApiErrorEnvelopeDto })
   async list(
@@ -65,8 +68,11 @@ export class EventsController {
 
   @Get(':eventId')
   @ResponseMessage('Event retrieved successfully')
-  @ApiOperation({ summary: 'Retrieve a tenant-owned event by ID' })
-  @ApiOkResponse({ description: 'Event details with derived session date range' })
+  @ApiOperation({
+    summary:
+      'Retrieve a tenant-owned event by ID (returns aggregate status only; call GET /tenants/:tenantId/events/:eventId/sessions for individual Session statuses)',
+  })
+  @ApiOkResponse({ description: 'Event details with aggregate status and derived session date range' })
   @ApiNotFoundResponse({ type: ApiErrorEnvelopeDto })
   async getOne(
     @Param('tenantId', new ParseUUIDPipe({ version: '4' })) tenantId: string,
@@ -124,8 +130,11 @@ export class EventsController {
   @Post(':eventId/cancel')
   @HttpCode(HttpStatus.OK)
   @ResponseMessage('Event cancelled successfully')
-  @ApiOperation({ summary: 'Cancel a DRAFT or PUBLISHED event and its remaining SCHEDULED local sessions' })
-  @ApiOkResponse({ description: 'Cancelled event' })
+  @ApiOperation({
+    summary:
+      'Cancel remaining SCHEDULED sessions of a DRAFT or PUBLISHED event, preserving COMPLETED/CANCELLED sessions and recalculating aggregate Event status',
+  })
+  @ApiOkResponse({ description: 'Updated event with reconciled aggregate status' })
   @ApiConflictResponse({ type: ApiErrorEnvelopeDto })
   @ApiNotFoundResponse({ type: ApiErrorEnvelopeDto })
   async cancel(

@@ -3,6 +3,10 @@ import type { EventStatus, Prisma, SessionStatus } from '../../generated/prisma/
 import { ERROR_CODES } from '../common/constants/error-codes.js';
 import { AppException } from '../common/exceptions/app.exception.js';
 import {
+  computeEventAggregateStatus,
+  sortUniqueIds,
+} from '../common/utils/event-lifecycle.util.js';
+import {
   isCheckConstraintError,
   isUniqueConstraintError,
 } from '../common/utils/prisma-error.util.js';
@@ -33,6 +37,26 @@ export interface SessionResponse {
 export interface SessionTransitionResponse {
   session: SessionResponse;
   eventStatus: EventStatus;
+}
+
+interface LockedVenueRow {
+  id: string;
+  tenant_id: string | null;
+  is_catalog: boolean;
+  is_active: boolean;
+}
+
+interface LockedTimeSlotRow {
+  id: string;
+  is_active: boolean;
+}
+
+interface LockedSessionRow {
+  id: string;
+  event_id: string;
+  venue_id: string;
+  time_slot_id: string;
+  status: SessionStatus;
 }
 
 const MAX_PG_BIGINT = 9223372036854775807n;
@@ -130,6 +154,14 @@ export class SessionsService {
     return mapSession(session);
   }
 
+  /**
+   * Schedules a session using strict lock ordering:
+   * 1. Event row lock (FOR UPDATE)
+   * 2. Venue row lock (FOR UPDATE)
+   * 3. TimeSlot row lock (FOR UPDATE)
+   *
+   * Preserves existing policy permitting session creation on DRAFT and PUBLISHED events.
+   */
   async createSession(
     tenantId: string,
     eventId: string,
@@ -140,17 +172,8 @@ export class SessionsService {
 
     try {
       return await this.prisma.$transaction(async (tx) => {
-        const event = await tx.event.findFirst({
-          where: { id: eventId, tenantId },
-          select: { id: true, status: true },
-        });
-        if (!event) {
-          throw new AppException(
-            ERROR_CODES.EVENT_NOT_FOUND,
-            'Event not found',
-            HttpStatus.NOT_FOUND,
-          );
-        }
+        // Lock order #2: parent Event row
+        const event = await this.lockEventOrThrow(tx, tenantId, eventId);
         if (event.status === 'CANCELLED' || event.status === 'COMPLETED') {
           throw new AppException(
             ERROR_CODES.INVALID_EVENT_STATE_TRANSITION,
@@ -159,9 +182,13 @@ export class SessionsService {
           );
         }
 
-        // Lock the venue row to serialize session creation against venue/seat edits
-        await this.assertVenueSelectableLocked(tx, tenantId, dto.venueId);
-        await this.assertTimeSlotActive(tx, dto.timeSlotId);
+        // Lock order #3: Venue row
+        const venue = await this.lockVenueOrThrow(tx, dto.venueId);
+        await this.assertVenueSelectable(tx, tenantId, venue);
+
+        // Lock order #4: TimeSlot row
+        const timeSlot = await this.lockTimeSlotOrThrow(tx, dto.timeSlotId);
+        this.assertTimeSlotActive(timeSlot);
 
         const created = await tx.session.create({
           data: {
@@ -210,25 +237,83 @@ export class SessionsService {
     }
   }
 
+  /**
+   * Updates a session using strict lock ordering:
+   * Event -> Venue(s) sorted by UUID -> TimeSlot(s) sorted by UUID -> Session
+   */
   async updateSession(
     tenantId: string,
     sessionId: string,
     dto: UpdateSessionDto,
   ): Promise<SessionResponse> {
+    const parsedDate =
+      dto.sessionDate !== undefined ? dateStringToPrismaDate(dto.sessionDate) : undefined;
+    const parsedPrice =
+      dto.ticketPrice !== undefined ? parseNonNegativeBigInt(dto.ticketPrice) : undefined;
+
     try {
       return await this.prisma.$transaction(async (tx) => {
-        const existing = await tx.session.findFirst({
+        const ref = await tx.session.findFirst({
           where: { id: sessionId, event: { tenantId } },
-          include: { event: { select: { status: true } } },
+          select: { eventId: true },
         });
-        if (!existing) {
+        if (!ref) {
           throw new AppException(
             ERROR_CODES.SESSION_NOT_FOUND,
             'Session not found',
             HttpStatus.NOT_FOUND,
           );
         }
-        if (existing.event.status !== 'DRAFT' || existing.status !== 'SCHEDULED') {
+
+        // Lock order #2: parent Event row
+        const event = await this.lockEventOrThrow(tx, tenantId, ref.eventId);
+        if (event.status !== 'DRAFT') {
+          throw new AppException(
+            ERROR_CODES.SESSION_IMMUTABLE,
+            'Sessions can only be modified while the parent event is DRAFT and the session is SCHEDULED',
+            HttpStatus.CONFLICT,
+          );
+        }
+
+        // Re-read current venue/timeSlot references under the Event lock so we lock
+        // old and new resources deterministically by UUID.
+        const currentRefs = await tx.session.findFirst({
+          where: { id: sessionId, eventId: event.id },
+          select: { venueId: true, timeSlotId: true },
+        });
+        if (!currentRefs) {
+          throw new AppException(
+            ERROR_CODES.SESSION_NOT_FOUND,
+            'Session not found',
+            HttpStatus.NOT_FOUND,
+          );
+        }
+
+        const targetVenueId = dto.venueId ?? currentRefs.venueId;
+        const venueChanging = targetVenueId !== currentRefs.venueId;
+        if (venueChanging) {
+          const orderedVenueIds = sortUniqueIds([currentRefs.venueId, targetVenueId]);
+          const lockedVenues = new Map<string, LockedVenueRow>();
+          for (const venueId of orderedVenueIds) {
+            lockedVenues.set(venueId, await this.lockVenueOrThrow(tx, venueId));
+          }
+          await this.assertVenueSelectable(tx, tenantId, lockedVenues.get(targetVenueId)!);
+        }
+
+        const targetTimeSlotId = dto.timeSlotId ?? currentRefs.timeSlotId;
+        const timeSlotChanging = targetTimeSlotId !== currentRefs.timeSlotId;
+        if (timeSlotChanging) {
+          const orderedSlotIds = sortUniqueIds([currentRefs.timeSlotId, targetTimeSlotId]);
+          const lockedSlots = new Map<string, LockedTimeSlotRow>();
+          for (const slotId of orderedSlotIds) {
+            lockedSlots.set(slotId, await this.lockTimeSlotOrThrow(tx, slotId));
+          }
+          this.assertTimeSlotActive(lockedSlots.get(targetTimeSlotId)!);
+        }
+
+        // Lock order #5: Session row
+        const session = await this.lockSessionOrThrow(tx, sessionId, event.id);
+        if (session.status !== 'SCHEDULED') {
           throw new AppException(
             ERROR_CODES.SESSION_IMMUTABLE,
             'Sessions can only be modified while the parent event is DRAFT and the session is SCHEDULED',
@@ -237,19 +322,17 @@ export class SessionsService {
         }
 
         const data: Prisma.SessionUpdateInput = {};
-        if (dto.venueId !== undefined && dto.venueId !== existing.venueId) {
-          await this.assertVenueSelectableLocked(tx, tenantId, dto.venueId);
-          data.venue = { connect: { id: dto.venueId } };
+        if (venueChanging) {
+          data.venue = { connect: { id: targetVenueId } };
         }
-        if (dto.timeSlotId !== undefined && dto.timeSlotId !== existing.timeSlotId) {
-          await this.assertTimeSlotActive(tx, dto.timeSlotId);
-          data.timeSlot = { connect: { id: dto.timeSlotId } };
+        if (timeSlotChanging) {
+          data.timeSlot = { connect: { id: targetTimeSlotId } };
         }
-        if (dto.sessionDate !== undefined) {
-          data.sessionDate = dateStringToPrismaDate(dto.sessionDate);
+        if (parsedDate !== undefined) {
+          data.sessionDate = parsedDate;
         }
-        if (dto.ticketPrice !== undefined) {
-          data.ticketPrice = parseNonNegativeBigInt(dto.ticketPrice);
+        if (parsedPrice !== undefined) {
+          data.ticketPrice = parsedPrice;
         }
 
         const updated = await tx.session.update({
@@ -280,24 +363,30 @@ export class SessionsService {
 
   async deleteSession(tenantId: string, sessionId: string): Promise<void> {
     await this.prisma.$transaction(async (tx) => {
-      const existing = await tx.session.findFirst({
+      const ref = await tx.session.findFirst({
         where: { id: sessionId, event: { tenantId } },
-        include: { event: { select: { status: true } } },
+        select: { eventId: true },
       });
-      if (!existing) {
+      if (!ref) {
         throw new AppException(
           ERROR_CODES.SESSION_NOT_FOUND,
           'Session not found',
           HttpStatus.NOT_FOUND,
         );
       }
-      if (existing.event.status !== 'DRAFT') {
+
+      // Lock order #2: parent Event row
+      const event = await this.lockEventOrThrow(tx, tenantId, ref.eventId);
+      if (event.status !== 'DRAFT') {
         throw new AppException(
           ERROR_CODES.SESSION_IMMUTABLE,
           'Sessions of non-DRAFT events cannot be deleted; cancel the session instead to preserve history',
           HttpStatus.CONFLICT,
         );
       }
+
+      // Lock order #5: Session row
+      await this.lockSessionOrThrow(tx, sessionId, event.id);
       await tx.session.delete({ where: { id: sessionId } });
     });
   }
@@ -316,27 +405,48 @@ export class SessionsService {
     return this.transitionSession(tenantId, sessionId, 'COMPLETED');
   }
 
+  /**
+   * Transitions a single Session independently while holding:
+   * 1. Parent Event row lock (FOR UPDATE)
+   * 2. Target Session row lock (FOR UPDATE)
+   *
+   * Operational transitions are rejected on DRAFT, CANCELLED, and COMPLETED events.
+   * Recalculates parent Event status via the single shared aggregate rule.
+   */
   private async transitionSession(
     tenantId: string,
     sessionId: string,
     targetStatus: 'CANCELLED' | 'COMPLETED',
   ): Promise<SessionTransitionResponse> {
     return this.prisma.$transaction(async (tx) => {
-      const existing = await tx.session.findFirst({
+      const ref = await tx.session.findFirst({
         where: { id: sessionId, event: { tenantId } },
-        include: { event: { select: { id: true, status: true } } },
+        select: { eventId: true },
       });
-      if (!existing) {
+      if (!ref) {
         throw new AppException(
           ERROR_CODES.SESSION_NOT_FOUND,
           'Session not found',
           HttpStatus.NOT_FOUND,
         );
       }
-      if (existing.status !== 'SCHEDULED') {
+
+      // Lock order #2: parent Event row
+      const event = await this.lockEventOrThrow(tx, tenantId, ref.eventId);
+      if (event.status !== 'PUBLISHED') {
         throw new AppException(
           ERROR_CODES.INVALID_SESSION_STATE_TRANSITION,
-          `Session in terminal status "${existing.status}" cannot transition to "${targetStatus}"`,
+          `Operational session transitions are only allowed on PUBLISHED events (current event status: "${event.status}")`,
+          HttpStatus.CONFLICT,
+        );
+      }
+
+      // Lock order #5: target Session row
+      const session = await this.lockSessionOrThrow(tx, sessionId, event.id);
+      if (session.status !== 'SCHEDULED') {
+        throw new AppException(
+          ERROR_CODES.INVALID_SESSION_STATE_TRANSITION,
+          `Session in terminal status "${session.status}" cannot transition to "${targetStatus}"`,
           HttpStatus.CONFLICT,
         );
       }
@@ -347,22 +457,20 @@ export class SessionsService {
         include: { timeSlot: { select: { startsAt: true, endsAt: true } } },
       });
 
-      let eventStatus = existing.event.status;
-      if (existing.event.status === 'PUBLISHED') {
-        const siblings = await tx.session.findMany({
-          where: { eventId: existing.event.id },
-          select: { status: true },
+      const siblings = await tx.session.findMany({
+        where: { eventId: event.id },
+        select: { status: true },
+      });
+      const nextEventStatus = computeEventAggregateStatus(
+        siblings.map((s) => s.status),
+      );
+      let eventStatus: EventStatus = event.status;
+      if (nextEventStatus !== event.status) {
+        await tx.event.update({
+          where: { id: event.id },
+          data: { status: nextEventStatus },
         });
-        const anyScheduled = siblings.some((s) => s.status === 'SCHEDULED');
-        if (!anyScheduled && siblings.length > 0) {
-          const allCancelled = siblings.every((s) => s.status === 'CANCELLED');
-          const nextEventStatus: EventStatus = allCancelled ? 'CANCELLED' : 'COMPLETED';
-          await tx.event.update({
-            where: { id: existing.event.id },
-            data: { status: nextEventStatus },
-          });
-          eventStatus = nextEventStatus;
-        }
+        eventStatus = nextEventStatus;
       }
 
       return {
@@ -372,15 +480,38 @@ export class SessionsService {
     });
   }
 
-  private async assertVenueSelectableLocked(
+  private async lockEventOrThrow(
     tx: Prisma.TransactionClient,
     tenantId: string,
-    venueId: string,
-  ): Promise<void> {
+    eventId: string,
+  ): Promise<{ id: string; tenantId: string; status: EventStatus }> {
     const locked = await tx.$queryRaw<
-      Array<{ id: string; tenant_id: string | null; is_catalog: boolean; is_active: boolean }>
-    >`SELECT id, tenant_id, is_catalog, is_active FROM venues WHERE id = ${venueId}::uuid FOR UPDATE`;
+      Array<{ id: string; tenant_id: string; status: EventStatus }>
+    >`SELECT id, tenant_id, status FROM events WHERE id = ${eventId}::uuid AND tenant_id = ${tenantId}::uuid FOR UPDATE`;
 
+    const row = locked[0];
+    if (!row) {
+      throw new AppException(
+        ERROR_CODES.EVENT_NOT_FOUND,
+        'Event not found',
+        HttpStatus.NOT_FOUND,
+      );
+    }
+
+    return {
+      id: row.id,
+      tenantId: row.tenant_id,
+      status: row.status,
+    };
+  }
+
+  private async lockVenueOrThrow(
+    tx: Prisma.TransactionClient,
+    venueId: string,
+  ): Promise<LockedVenueRow> {
+    const locked = await tx.$queryRaw<LockedVenueRow[]>`
+      SELECT id, tenant_id, is_catalog, is_active FROM venues WHERE id = ${venueId}::uuid FOR UPDATE
+    `;
     const venue = locked[0];
     if (!venue) {
       throw new AppException(
@@ -389,7 +520,14 @@ export class SessionsService {
         HttpStatus.NOT_FOUND,
       );
     }
+    return venue;
+  }
 
+  private async assertVenueSelectable(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    venue: LockedVenueRow,
+  ): Promise<void> {
     const isOwnVenue = !venue.is_catalog && venue.tenant_id === tenantId;
     const isCatalog = venue.is_catalog;
     if (!isOwnVenue && !isCatalog) {
@@ -418,14 +556,14 @@ export class SessionsService {
     }
   }
 
-  private async assertTimeSlotActive(
+  private async lockTimeSlotOrThrow(
     tx: Prisma.TransactionClient,
     timeSlotId: string,
-  ): Promise<void> {
-    const slot = await tx.timeSlot.findUnique({
-      where: { id: timeSlotId },
-      select: { id: true, isActive: true },
-    });
+  ): Promise<LockedTimeSlotRow> {
+    const locked = await tx.$queryRaw<LockedTimeSlotRow[]>`
+      SELECT id, is_active FROM time_slots WHERE id = ${timeSlotId}::uuid FOR UPDATE
+    `;
+    const slot = locked[0];
     if (!slot) {
       throw new AppException(
         ERROR_CODES.TIME_SLOT_NOT_FOUND,
@@ -433,12 +571,35 @@ export class SessionsService {
         HttpStatus.NOT_FOUND,
       );
     }
-    if (!slot.isActive) {
+    return slot;
+  }
+
+  private assertTimeSlotActive(slot: LockedTimeSlotRow): void {
+    if (!slot.is_active) {
       throw new AppException(
         ERROR_CODES.TIME_SLOT_INACTIVE,
         'Inactive time slots cannot be selected for sessions',
         HttpStatus.BAD_REQUEST,
       );
     }
+  }
+
+  private async lockSessionOrThrow(
+    tx: Prisma.TransactionClient,
+    sessionId: string,
+    eventId: string,
+  ): Promise<LockedSessionRow> {
+    const locked = await tx.$queryRaw<LockedSessionRow[]>`
+      SELECT id, event_id, venue_id, time_slot_id, status FROM sessions WHERE id = ${sessionId}::uuid AND event_id = ${eventId}::uuid FOR UPDATE
+    `;
+    const row = locked[0];
+    if (!row) {
+      throw new AppException(
+        ERROR_CODES.SESSION_NOT_FOUND,
+        'Session not found',
+        HttpStatus.NOT_FOUND,
+      );
+    }
+    return row;
   }
 }

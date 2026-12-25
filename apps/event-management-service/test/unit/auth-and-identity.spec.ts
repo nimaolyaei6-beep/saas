@@ -6,13 +6,18 @@ import type { JwtService } from '@nestjs/jwt';
 import { JwtAuthGuard } from '../../src/auth/guards/jwt-auth.guard.js';
 import { SystemRolesGuard } from '../../src/auth/guards/system-roles.guard.js';
 import { TenantAccessGuard } from '../../src/auth/guards/tenant-access.guard.js';
-import type { AuthenticatedRequest, VerifiedTenantContext } from '../../src/auth/jwt.types.js';
+import type {
+  AuthenticatedRequest,
+  VerifiedIdentityUser,
+  VerifiedTenantContext,
+} from '../../src/auth/jwt.types.js';
 import { ERROR_CODES } from '../../src/common/constants/error-codes.js';
 import { AppException } from '../../src/common/exceptions/app.exception.js';
 import type { AppEnvConfig } from '../../src/config/env.validation.js';
 import { IdentityClientService } from '../../src/identity-client/identity-client.service.js';
 
 const USER_ID = '11111111-1111-4111-8111-111111111111';
+const OTHER_USER_ID = '99999999-9999-4999-8999-999999999999';
 const TENANT_ID = '22222222-2222-4222-8222-222222222222';
 
 function makeContext(request: Partial<AuthenticatedRequest>): ExecutionContext {
@@ -50,6 +55,12 @@ const validTenantContext: VerifiedTenantContext = {
   planName: 'Professional',
   maxActiveEvents: 10,
   maxCampaignsPerMonth: 1000,
+};
+
+const activeAdminUser: VerifiedIdentityUser = {
+  id: USER_ID,
+  systemRole: 'PLATFORM_ADMIN',
+  status: 'ACTIVE',
 };
 
 describe('Auth guards & IdentityClientService', () => {
@@ -110,31 +121,119 @@ describe('Auth guards & IdentityClientService', () => {
     });
   });
 
-  describe('SystemRolesGuard', () => {
-    it('rejects non-admin user attempting PLATFORM_ADMIN endpoint with 403', () => {
+  describe('SystemRolesGuard (live Identity GET /api/v1/auth/me verification)', () => {
+    const makeRoleGuard = (userOrError: VerifiedIdentityUser | Error) => {
       const reflector = {
         getAllAndOverride: jest.fn(() => ['PLATFORM_ADMIN']),
       } as unknown as Reflector;
-      const guard = new SystemRolesGuard(reflector);
-      expect(() =>
-        guard.canActivate(makeContext({ user: { id: USER_ID, systemRole: 'USER' } })),
-      ).toThrow(AppException);
-      try {
-        guard.canActivate(makeContext({ user: { id: USER_ID, systemRole: 'USER' } }));
-      } catch (err) {
-        expect((err as AppException).getStatus()).toBe(HttpStatus.FORBIDDEN);
-        expect((err as AppException).code).toBe(ERROR_CODES.INSUFFICIENT_SYSTEM_ROLE);
-      }
+      const getCurrentUser = jest.fn(async () => {
+        if (userOrError instanceof Error) throw userOrError;
+        return userOrError;
+      });
+      const guard = new SystemRolesGuard(reflector, {
+        getCurrentUser,
+      } as unknown as IdentityClientService);
+      return { guard, getCurrentUser };
+    };
+
+    it('allows active PLATFORM_ADMIN verified live from Identity', async () => {
+      const { guard, getCurrentUser } = makeRoleGuard(activeAdminUser);
+      const req: Partial<AuthenticatedRequest> = {
+        user: { id: USER_ID, systemRole: 'PLATFORM_ADMIN' },
+        headers: { authorization: 'Bearer live.admin.jwt' },
+      };
+      await expect(guard.canActivate(makeContext(req))).resolves.toBe(true);
+      expect(getCurrentUser).toHaveBeenCalledWith('live.admin.jwt');
     });
 
-    it('allows PLATFORM_ADMIN user', () => {
-      const reflector = {
-        getAllAndOverride: jest.fn(() => ['PLATFORM_ADMIN']),
-      } as unknown as Reflector;
-      const guard = new SystemRolesGuard(reflector);
-      expect(
-        guard.canActivate(makeContext({ user: { id: USER_ID, systemRole: 'PLATFORM_ADMIN' } })),
-      ).toBe(true);
+    it('denies with 403 when JWT claims PLATFORM_ADMIN but Identity reports role changed to USER', async () => {
+      const { guard } = makeRoleGuard({
+        id: USER_ID,
+        systemRole: 'USER',
+        status: 'ACTIVE',
+      });
+      await expect(
+        guard.canActivate(
+          makeContext({
+            user: { id: USER_ID, systemRole: 'PLATFORM_ADMIN' },
+            headers: { authorization: 'Bearer stale.admin.jwt' },
+          }),
+        ),
+      ).rejects.toMatchObject({
+        status: HttpStatus.FORBIDDEN,
+        code: ERROR_CODES.INSUFFICIENT_SYSTEM_ROLE,
+      });
+    });
+
+    it('denies with 403 when Identity reports user account is SUSPENDED/inactive', async () => {
+      const { guard } = makeRoleGuard({
+        id: USER_ID,
+        systemRole: 'PLATFORM_ADMIN',
+        status: 'SUSPENDED',
+      });
+      await expect(
+        guard.canActivate(
+          makeContext({
+            user: { id: USER_ID, systemRole: 'PLATFORM_ADMIN' },
+            headers: { authorization: 'Bearer suspended.admin.jwt' },
+          }),
+        ),
+      ).rejects.toMatchObject({
+        status: HttpStatus.FORBIDDEN,
+        code: ERROR_CODES.FORBIDDEN,
+      });
+    });
+
+    it('fails closed with 401 when Identity user id mismatches JWT subject or token missing', async () => {
+      const { guard } = makeRoleGuard({
+        id: OTHER_USER_ID,
+        systemRole: 'PLATFORM_ADMIN',
+        status: 'ACTIVE',
+      });
+      await expect(
+        guard.canActivate(
+          makeContext({
+            user: { id: USER_ID, systemRole: 'PLATFORM_ADMIN' },
+            headers: { authorization: 'Bearer mismatched.jwt' },
+          }),
+        ),
+      ).rejects.toMatchObject({
+        status: HttpStatus.UNAUTHORIZED,
+        code: ERROR_CODES.UNAUTHORIZED,
+      });
+
+      await expect(
+        guard.canActivate(
+          makeContext({
+            user: { id: USER_ID, systemRole: 'PLATFORM_ADMIN' },
+            headers: {},
+          }),
+        ),
+      ).rejects.toMatchObject({
+        status: HttpStatus.UNAUTHORIZED,
+        code: ERROR_CODES.UNAUTHORIZED,
+      });
+    });
+
+    it('fails closed with 503 when Identity Service is unavailable', async () => {
+      const { guard } = makeRoleGuard(
+        new AppException(
+          ERROR_CODES.IDENTITY_SERVICE_UNAVAILABLE,
+          'Identity unavailable',
+          HttpStatus.SERVICE_UNAVAILABLE,
+        ),
+      );
+      await expect(
+        guard.canActivate(
+          makeContext({
+            user: { id: USER_ID, systemRole: 'PLATFORM_ADMIN' },
+            headers: { authorization: 'Bearer valid.jwt' },
+          }),
+        ),
+      ).rejects.toMatchObject({
+        status: HttpStatus.SERVICE_UNAVAILABLE,
+        code: ERROR_CODES.IDENTITY_SERVICE_UNAVAILABLE,
+      });
     });
   });
 
@@ -197,7 +296,7 @@ describe('Auth guards & IdentityClientService', () => {
   });
 
   describe('IdentityClientService', () => {
-    it('sends internal key header and parses valid Identity response envelope', async () => {
+    it('sends internal key header and parses valid Identity tenant-context envelope', async () => {
       const fetchMock = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
         new Response(
           JSON.stringify({ success: true, data: validTenantContext, message: 'OK' }),
@@ -231,17 +330,15 @@ describe('Auth guards & IdentityClientService', () => {
       });
     });
 
-    it('fails closed with 503 on network error, timeout, 500, or malformed envelope', async () => {
+    it('fails closed with 503 on network error, timeout, 500, or malformed tenant-context envelope', async () => {
       const client = new IdentityClientService(makeConfig());
 
-      // Network error
       jest.spyOn(globalThis, 'fetch').mockRejectedValueOnce(new TypeError('fetch failed'));
       await expect(client.getTenantContext(TENANT_ID, USER_ID)).rejects.toMatchObject({
         status: HttpStatus.SERVICE_UNAVAILABLE,
         code: ERROR_CODES.IDENTITY_SERVICE_UNAVAILABLE,
       });
 
-      // Timeout (AbortError)
       const abortErr = new Error('The operation was aborted');
       abortErr.name = 'AbortError';
       jest.spyOn(globalThis, 'fetch').mockRejectedValueOnce(abortErr);
@@ -250,18 +347,87 @@ describe('Auth guards & IdentityClientService', () => {
         code: ERROR_CODES.IDENTITY_SERVICE_UNAVAILABLE,
       });
 
-      // Identity 500
       jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response('error', { status: 500 }));
       await expect(client.getTenantContext(TENANT_ID, USER_ID)).rejects.toMatchObject({
         status: HttpStatus.SERVICE_UNAVAILABLE,
         code: ERROR_CODES.IDENTITY_SERVICE_UNAVAILABLE,
       });
 
-      // Malformed envelope
       jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
         new Response(JSON.stringify({ success: false, data: {} }), { status: 200 }),
       );
       await expect(client.getTenantContext(TENANT_ID, USER_ID)).rejects.toMatchObject({
+        status: HttpStatus.SERVICE_UNAVAILABLE,
+        code: ERROR_CODES.IDENTITY_SERVICE_UNAVAILABLE,
+      });
+    });
+
+    it('calls GET /api/v1/auth/me with Bearer token and validates user profile payload', async () => {
+      const fetchMock = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            success: true,
+            message: 'Authenticated user profile retrieved',
+            data: {
+              id: USER_ID,
+              fullName: 'Platform Admin',
+              phone: '+989120000000',
+              email: 'admin@example.com',
+              systemRole: 'PLATFORM_ADMIN',
+              status: 'ACTIVE',
+              createdAt: '2026-12-01T00:00:00.000Z',
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+      const client = new IdentityClientService(makeConfig());
+      const user = await client.getCurrentUser('secret.bearer.token');
+
+      expect(user).toEqual(activeAdminUser);
+      expect(fetchMock).toHaveBeenCalledWith(
+        'http://identity.test:3001/api/v1/auth/me',
+        expect.objectContaining({
+          method: 'GET',
+          headers: { Authorization: 'Bearer secret.bearer.token' },
+        }),
+      );
+    });
+
+    it('handles 401, 403, invalid JSON, malformed payload, and 500/network outage from GET /api/v1/auth/me', async () => {
+      const client = new IdentityClientService(makeConfig());
+
+      jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response('{}', { status: 401 }));
+      await expect(client.getCurrentUser('tok')).rejects.toMatchObject({
+        status: HttpStatus.UNAUTHORIZED,
+        code: ERROR_CODES.UNAUTHORIZED,
+      });
+
+      jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response('{}', { status: 403 }));
+      await expect(client.getCurrentUser('tok')).rejects.toMatchObject({
+        status: HttpStatus.FORBIDDEN,
+        code: ERROR_CODES.FORBIDDEN,
+      });
+
+      jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response('not-json', { status: 200 }));
+      await expect(client.getCurrentUser('tok')).rejects.toMatchObject({
+        status: HttpStatus.SERVICE_UNAVAILABLE,
+        code: ERROR_CODES.IDENTITY_SERVICE_UNAVAILABLE,
+      });
+
+      jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ success: true, data: { id: 'not-a-uuid', systemRole: 'ADMIN', status: 'ACTIVE' } }),
+          { status: 200 },
+        ),
+      );
+      await expect(client.getCurrentUser('tok')).rejects.toMatchObject({
+        status: HttpStatus.SERVICE_UNAVAILABLE,
+        code: ERROR_CODES.IDENTITY_SERVICE_UNAVAILABLE,
+      });
+
+      jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response('down', { status: 503 }));
+      await expect(client.getCurrentUser('tok')).rejects.toMatchObject({
         status: HttpStatus.SERVICE_UNAVAILABLE,
         code: ERROR_CODES.IDENTITY_SERVICE_UNAVAILABLE,
       });

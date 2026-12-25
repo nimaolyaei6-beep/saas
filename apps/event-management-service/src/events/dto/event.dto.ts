@@ -4,6 +4,7 @@ import {
   EVENT_CATEGORIES,
   type EventCategory,
 } from '../../common/constants/event-categories.js';
+import { IsOptionalNotNull } from '../../common/decorators/is-optional-not-null.decorator.js';
 
 export class CreateEventDto {
   @ApiProperty({ maxLength: 200, example: 'Tehran Jazz Night' })
@@ -13,7 +14,7 @@ export class CreateEventDto {
   title!: string;
 
   @ApiPropertyOptional({ maxLength: 4000 })
-  @IsOptional()
+  @IsOptionalNotNull()
   @IsString()
   @MaxLength(4000)
   description?: string;
@@ -28,7 +29,7 @@ export class CreateEventDto {
 
 export class UpdateEventDto {
   @ApiPropertyOptional({ maxLength: 200 })
-  @IsOptional()
+  @IsOptionalNotNull()
   @IsString()
   @IsNotEmpty()
   @MaxLength(200)
@@ -41,7 +42,7 @@ export class UpdateEventDto {
   description?: string | null;
 
   @ApiPropertyOptional({ enum: EVENT_CATEGORIES })
-  @IsOptional()
+  @IsOptionalNotNull()
   @IsString()
   @IsIn(EVENT_CATEGORIES, {
     message: `category must be one of: ${EVENT_CATEGORIES.join(', ')}`,

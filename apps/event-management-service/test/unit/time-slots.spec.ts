@@ -20,6 +20,17 @@ function makeSlot(startsAt: string, endsAt: string, isActive = true) {
   };
 }
 
+function makeLockedSlot(startsAt: string, endsAt: string, isActive = true) {
+  return [
+    {
+      id: SLOT_ID,
+      starts_at: timeStringToPrismaDate(startsAt),
+      ends_at: timeStringToPrismaDate(endsAt),
+      is_active: isActive,
+    },
+  ];
+}
+
 function makeMockPrisma(tx: Record<string, unknown> = {}, top: Record<string, unknown> = {}) {
   return {
     $transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) => cb(tx)),
@@ -92,10 +103,10 @@ describe('TimeSlotsService & initial migration seed', () => {
     expect(created.endsAt).toBe('18:00');
   });
 
-  it('forbids changing times or deleting a TimeSlot referenced by sessions', async () => {
+  it('locks TimeSlot row FOR UPDATE and forbids changing times or deleting when referenced by sessions', async () => {
     const tx = {
+      $queryRaw: jest.fn(async () => makeLockedSlot('14:00', '16:00')),
       timeSlot: {
-        findUnique: jest.fn(async () => makeSlot('14:00', '16:00')),
         update: jest.fn(),
         delete: jest.fn(),
       },
@@ -114,6 +125,21 @@ describe('TimeSlotsService & initial migration seed', () => {
       status: HttpStatus.CONFLICT,
       code: ERROR_CODES.TIME_SLOT_IN_USE,
     });
+    expect(tx.$queryRaw).toHaveBeenCalledTimes(2);
+  });
+
+  it('acquires FOR UPDATE lock inside a transaction when deactivating a TimeSlot', async () => {
+    const tx = {
+      $queryRaw: jest.fn(async () => makeLockedSlot('14:00', '16:00', true)),
+      timeSlot: {
+        update: jest.fn(async () => makeSlot('14:00', '16:00', false)),
+      },
+    };
+    const prisma = makeMockPrisma(tx);
+    const result = await new TimeSlotsService(prisma).deactivateTimeSlot(SLOT_ID);
+    expect(result.isActive).toBe(false);
+    expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+    expect(tx.$queryRaw).toHaveBeenCalledTimes(1);
   });
 
   it('filters inactive slots when listing selectable tenant slots', async () => {

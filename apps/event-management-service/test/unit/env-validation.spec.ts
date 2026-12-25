@@ -96,4 +96,13 @@ describe('event-management env validation', () => {
       validateEnv({ ...baseValidEnv, SWAGGER_ENABLED: 'yes' }),
     ).toThrow(/SWAGGER_ENABLED/);
   });
+
+  it('rejects invalid NODE_ENV values and accepts only development, production, or test', () => {
+    expect(() =>
+      validateEnv({ ...baseValidEnv, NODE_ENV: 'staging' }),
+    ).toThrow(/NODE_ENV/);
+
+    expect(validateEnv({ ...baseValidEnv, NODE_ENV: 'test' }).NODE_ENV).toBe('test');
+    expect(validateEnv({ ...baseValidEnv, NODE_ENV: undefined }).NODE_ENV).toBe('development');
+  });
 });

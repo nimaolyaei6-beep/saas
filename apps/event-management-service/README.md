@@ -33,7 +33,7 @@ Organizer requests to block a specific seat for a specific Session must be handl
 ## Identity & Access Control
 
 - JWTs issued by Identity Service are verified using the shared `JWT_SECRET` (`HS256`).
-- Platform-wide admin routes (`/api/v1/admin/*`) require `systemRole === PLATFORM_ADMIN` from the signed JWT.
+- Platform-wide admin routes (`/api/v1/admin/*`) verify the caller's current account status (`ACTIVE`) and current `systemRole === PLATFORM_ADMIN` **live** against Identity's `GET /api/v1/auth/me` endpoint (forwarding the Bearer token, no caching, never logging tokens, failing closed with `503` on outage or malformed responses).
 - Tenant-scoped routes (`/api/v1/tenants/:tenantId/*`) call Identity's internal API:
   `POST /api/v1/internal/tenants/:tenantId/context` with `x-internal-service-key` and `{ userId }`.
 - Access requires `tenantStatus === ACTIVE`, `isMember === true`, `memberRole` in `['OWNER', 'MANAGER']`, and `subscriptionStatus === ACTIVE` (explicitly checked even if numeric plan limits are returned).
@@ -41,18 +41,33 @@ Organizer requests to block a specific seat for a specific Session must be handl
 
 ## Concurrency & Lifecycle Guarantees
 
-- **Active-event quota:** Only `PUBLISHED` events count against `maxActiveEvents`. Publishing acquires a transaction-scoped PostgreSQL advisory lock (`pg_advisory_xact_lock`) per tenant before counting `PUBLISHED` events and updating status.
-- **Venue/seat locking:** Editing/replacing seats, archiving, deleting venues, and creating sessions all lock the `venues` row (`SELECT ... FOR UPDATE`) inside a database transaction so concurrent requests cannot violate the "no `SCHEDULED` sessions" rule.
-- **Session/Event transitions:** Cancelling a published event cancels all remaining `SCHEDULED` sessions in the same transaction. Cancelling the last session moves the parent event to `CANCELLED`; completing/cancelling all sessions with at least one `COMPLETED` moves it to `COMPLETED`. Local scheduling state only—Ticketing cancellation/refunds will be integrated once Ticketing exists.
+- **Strict lock ordering:**
+  1. Tenant-scoped PostgreSQL advisory lock (`SELECT pg_advisory_xact_lock(hashtextextended(tenantId, 1))::text AS locked` via `$queryRaw`) — only in `publishEvent`.
+  2. Parent `events` row (`SELECT ... FOR UPDATE`) — on all Event mutations and all Session mutations.
+  3. `venues` row(s) (`SELECT ... FOR UPDATE`, sorted by UUID when locking multiple).
+  4. `time_slots` row(s) (`SELECT ... FOR UPDATE`, sorted by UUID when locking multiple).
+  5. `sessions` row (`SELECT ... FOR UPDATE`) — before Session updates, deletes, or transitions.
+- Venue-only operations lock only `venues`; TimeSlot-only operations lock only `time_slots`.
+- **Event aggregate status:** Computed by one shared rule (`computeEventAggregateStatus`): `PUBLISHED` if any session is `SCHEDULED`, `CANCELLED` if all remaining sessions are `CANCELLED`, `COMPLETED` if no session is `SCHEDULED` and at least one is `COMPLETED`. Individual session statuses are independent (`GET /api/v1/tenants/:tenantId/events/:eventId/sessions`).
+- **Cancelling an event:** Only `SCHEDULED` sessions are cancelled; `COMPLETED` and previously `CANCELLED` sessions are preserved, and the parent `PUBLISHED` event status is recalculated via the shared aggregate rule (so it becomes `COMPLETED` if any session had completed).
+- **Published-session creation policy:** Creating a new session on a `PUBLISHED` event remains permitted (concurrency-safe under the lock order above); editing/deleting sessions of non-`DRAFT` events is rejected.
+- Local scheduling state only—Ticketing cancellation/refunds will be integrated once Ticketing exists.
 
-## Local & Docker Commands
+## Local, Docker & Integration Test Commands
 
 ```bash
 npm run prisma:validate:event
 npm run prisma:generate:event
 npm run lint:event
+npm run typecheck:event
 npm run test:event
 npm run build:event
+
+# PostgreSQL concurrency & constraint integration tests (ONLY against an isolated _test database)
+EVENT_DATABASE_URL="postgresql://event_app:PASSWORD@localhost:5433/event_db_test?schema=public" \
+npm run prisma:migrate:deploy:event && \
+EVENT_DATABASE_URL="postgresql://event_app:PASSWORD@localhost:5433/event_db_test?schema=public" \
+npm --workspace=@event-saas/event-management-service run test:integration
 ```
 
 Container startup runs `prisma migrate deploy` automatically before launching `dist/src/main.js`. Never run destructive database commands against `event_db`.

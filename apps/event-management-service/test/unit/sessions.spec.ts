@@ -1,6 +1,7 @@
 import { jest } from '@jest/globals';
 import { HttpStatus } from '@nestjs/common';
 import { ERROR_CODES } from '../../src/common/constants/error-codes.js';
+import { computeEventAggregateStatus } from '../../src/common/utils/event-lifecycle.util.js';
 import { timeStringToPrismaDate } from '../../src/common/utils/time-format.util.js';
 import type { PrismaService } from '../../src/database/prisma.service.js';
 import { SessionsService } from '../../src/sessions/sessions.service.js';
@@ -37,15 +38,24 @@ function makeMockPrisma(tx: Record<string, unknown>) {
   } as unknown as PrismaService;
 }
 
-describe('SessionsService', () => {
-  it('creates a valid session and serializes BIGINT ticketPrice as decimal string', async () => {
+describe('SessionsService & Event aggregate lifecycle', () => {
+  it('computes Event aggregate status consistently from independent Session statuses', () => {
+    expect(computeEventAggregateStatus(['COMPLETED', 'CANCELLED', 'SCHEDULED'])).toBe('PUBLISHED');
+    expect(computeEventAggregateStatus(['CANCELLED', 'CANCELLED'])).toBe('CANCELLED');
+    expect(computeEventAggregateStatus(['COMPLETED', 'CANCELLED', 'CANCELLED'])).toBe('COMPLETED');
+    expect(computeEventAggregateStatus(['COMPLETED'])).toBe('COMPLETED');
+  });
+
+  it('creates a valid session locking Event -> Venue -> TimeSlot and serializes BIGINT ticketPrice as decimal string', async () => {
     const tx = {
-      event: { findFirst: jest.fn(async () => ({ id: EVENT_ID, status: 'DRAFT' })) },
-      $queryRaw: jest.fn(async () => [
-        { id: VENUE_ID, tenant_id: TENANT_ID, is_catalog: false, is_active: true },
-      ]),
+      $queryRaw: jest
+        .fn<() => Promise<unknown>>()
+        .mockResolvedValueOnce([{ id: EVENT_ID, tenant_id: TENANT_ID, status: 'DRAFT' }])
+        .mockResolvedValueOnce([
+          { id: VENUE_ID, tenant_id: TENANT_ID, is_catalog: false, is_active: true },
+        ])
+        .mockResolvedValueOnce([{ id: SLOT_ID, is_active: true }]),
       seat: { count: jest.fn(async () => 50) },
-      timeSlot: { findUnique: jest.fn(async () => ({ id: SLOT_ID, isActive: true })) },
       session: { create: jest.fn(async () => makeSessionRow({ ticketPrice: 9007199254740993n })) },
     };
     const result = await new SessionsService(makeMockPrisma(tx)).createSession(
@@ -61,6 +71,32 @@ describe('SessionsService', () => {
     expect(result.ticketPrice).toBe('9007199254740993');
     expect(result.sessionDate).toBe('2026-12-30');
     expect(result.timeSlot).toEqual({ startsAt: '14:00', endsAt: '16:00' });
+    expect(tx.$queryRaw).toHaveBeenCalledTimes(3);
+  });
+
+  it('preserves existing policy permitting session creation on PUBLISHED events', async () => {
+    const tx = {
+      $queryRaw: jest
+        .fn<() => Promise<unknown>>()
+        .mockResolvedValueOnce([{ id: EVENT_ID, tenant_id: TENANT_ID, status: 'PUBLISHED' }])
+        .mockResolvedValueOnce([
+          { id: VENUE_ID, tenant_id: TENANT_ID, is_catalog: false, is_active: true },
+        ])
+        .mockResolvedValueOnce([{ id: SLOT_ID, is_active: true }]),
+      seat: { count: jest.fn(async () => 20) },
+      session: { create: jest.fn(async () => makeSessionRow()) },
+    };
+    const result = await new SessionsService(makeMockPrisma(tx)).createSession(
+      TENANT_ID,
+      EVENT_ID,
+      {
+        venueId: VENUE_ID,
+        timeSlotId: SLOT_ID,
+        sessionDate: '2026-12-30',
+        ticketPrice: '1000',
+      },
+    );
+    expect(result.status).toBe('SCHEDULED');
   });
 
   it('rejects negative ticket price', async () => {
@@ -75,10 +111,9 @@ describe('SessionsService', () => {
     ).rejects.toMatchObject({ status: HttpStatus.BAD_REQUEST });
   });
 
-  it('rejects cross-tenant event, inactive/other-tenant venue, zero-seat venue, and inactive TimeSlot', async () => {
-    // Cross-tenant event
+  it('rejects cross-tenant event, inactive/other-tenant venue, zero-seat venue, and inactive locked TimeSlot', async () => {
     const txNoEvent = {
-      event: { findFirst: jest.fn(async () => null) },
+      $queryRaw: jest.fn<() => Promise<unknown>>().mockResolvedValueOnce([]),
     };
     await expect(
       new SessionsService(makeMockPrisma(txNoEvent)).createSession(TENANT_ID, EVENT_ID, {
@@ -89,12 +124,13 @@ describe('SessionsService', () => {
       }),
     ).rejects.toMatchObject({ status: HttpStatus.NOT_FOUND, code: ERROR_CODES.EVENT_NOT_FOUND });
 
-    // Other tenant's private venue
     const txOtherVenue = {
-      event: { findFirst: jest.fn(async () => ({ id: EVENT_ID, status: 'DRAFT' })) },
-      $queryRaw: jest.fn(async () => [
-        { id: VENUE_ID, tenant_id: OTHER_TENANT, is_catalog: false, is_active: true },
-      ]),
+      $queryRaw: jest
+        .fn<() => Promise<unknown>>()
+        .mockResolvedValueOnce([{ id: EVENT_ID, tenant_id: TENANT_ID, status: 'DRAFT' }])
+        .mockResolvedValueOnce([
+          { id: VENUE_ID, tenant_id: OTHER_TENANT, is_catalog: false, is_active: true },
+        ]),
     };
     await expect(
       new SessionsService(makeMockPrisma(txOtherVenue)).createSession(TENANT_ID, EVENT_ID, {
@@ -105,12 +141,13 @@ describe('SessionsService', () => {
       }),
     ).rejects.toMatchObject({ status: HttpStatus.NOT_FOUND, code: ERROR_CODES.VENUE_NOT_FOUND });
 
-    // Inactive venue
     const txInactiveVenue = {
-      event: { findFirst: jest.fn(async () => ({ id: EVENT_ID, status: 'DRAFT' })) },
-      $queryRaw: jest.fn(async () => [
-        { id: VENUE_ID, tenant_id: null, is_catalog: true, is_active: false },
-      ]),
+      $queryRaw: jest
+        .fn<() => Promise<unknown>>()
+        .mockResolvedValueOnce([{ id: EVENT_ID, tenant_id: TENANT_ID, status: 'DRAFT' }])
+        .mockResolvedValueOnce([
+          { id: VENUE_ID, tenant_id: null, is_catalog: true, is_active: false },
+        ]),
     };
     await expect(
       new SessionsService(makeMockPrisma(txInactiveVenue)).createSession(TENANT_ID, EVENT_ID, {
@@ -121,12 +158,13 @@ describe('SessionsService', () => {
       }),
     ).rejects.toMatchObject({ status: HttpStatus.CONFLICT, code: ERROR_CODES.VENUE_INACTIVE });
 
-    // Zero seats
     const txNoSeats = {
-      event: { findFirst: jest.fn(async () => ({ id: EVENT_ID, status: 'DRAFT' })) },
-      $queryRaw: jest.fn(async () => [
-        { id: VENUE_ID, tenant_id: TENANT_ID, is_catalog: false, is_active: true },
-      ]),
+      $queryRaw: jest
+        .fn<() => Promise<unknown>>()
+        .mockResolvedValueOnce([{ id: EVENT_ID, tenant_id: TENANT_ID, status: 'DRAFT' }])
+        .mockResolvedValueOnce([
+          { id: VENUE_ID, tenant_id: TENANT_ID, is_catalog: false, is_active: true },
+        ]),
       seat: { count: jest.fn(async () => 0) },
     };
     await expect(
@@ -138,14 +176,15 @@ describe('SessionsService', () => {
       }),
     ).rejects.toMatchObject({ status: HttpStatus.BAD_REQUEST, code: ERROR_CODES.VENUE_NO_SEATS });
 
-    // Inactive TimeSlot
     const txInactiveSlot = {
-      event: { findFirst: jest.fn(async () => ({ id: EVENT_ID, status: 'DRAFT' })) },
-      $queryRaw: jest.fn(async () => [
-        { id: VENUE_ID, tenant_id: TENANT_ID, is_catalog: false, is_active: true },
-      ]),
+      $queryRaw: jest
+        .fn<() => Promise<unknown>>()
+        .mockResolvedValueOnce([{ id: EVENT_ID, tenant_id: TENANT_ID, status: 'DRAFT' }])
+        .mockResolvedValueOnce([
+          { id: VENUE_ID, tenant_id: TENANT_ID, is_catalog: false, is_active: true },
+        ])
+        .mockResolvedValueOnce([{ id: SLOT_ID, is_active: false }]),
       seat: { count: jest.fn(async () => 10) },
-      timeSlot: { findUnique: jest.fn(async () => ({ id: SLOT_ID, isActive: false })) },
     };
     await expect(
       new SessionsService(makeMockPrisma(txInactiveSlot)).createSession(TENANT_ID, EVENT_ID, {
@@ -162,12 +201,14 @@ describe('SessionsService', () => {
 
   it('maps event/venue schedule unique constraints to 409 SESSION_SCHEDULE_CONFLICT', async () => {
     const baseTx = (constraint: string) => ({
-      event: { findFirst: jest.fn(async () => ({ id: EVENT_ID, status: 'DRAFT' })) },
-      $queryRaw: jest.fn(async () => [
-        { id: VENUE_ID, tenant_id: TENANT_ID, is_catalog: false, is_active: true },
-      ]),
+      $queryRaw: jest
+        .fn<() => Promise<unknown>>()
+        .mockResolvedValueOnce([{ id: EVENT_ID, tenant_id: TENANT_ID, status: 'DRAFT' }])
+        .mockResolvedValueOnce([
+          { id: VENUE_ID, tenant_id: TENANT_ID, is_catalog: false, is_active: true },
+        ])
+        .mockResolvedValueOnce([{ id: SLOT_ID, is_active: true }]),
       seat: { count: jest.fn(async () => 10) },
-      timeSlot: { findUnique: jest.fn(async () => ({ id: SLOT_ID, isActive: true })) },
       session: {
         create: jest.fn(async () => {
           throw { code: 'P2002', meta: { target: constraint }, message: constraint };
@@ -198,13 +239,47 @@ describe('SessionsService', () => {
     });
   });
 
-  it('reconciles parent PUBLISHED event to CANCELLED when last session is cancelled and COMPLETED when at least one is completed', async () => {
-    const txAllCancelled = {
+  it('keeps other Sessions independent and keeps PUBLISHED event PUBLISHED while any SCHEDULED session remains', async () => {
+    const txRemaining = {
+      $queryRaw: jest
+        .fn<() => Promise<unknown>>()
+        .mockResolvedValueOnce([{ id: EVENT_ID, tenant_id: TENANT_ID, status: 'PUBLISHED' }])
+        .mockResolvedValueOnce([
+          { id: SESSION_ID, event_id: EVENT_ID, venue_id: VENUE_ID, time_slot_id: SLOT_ID, status: 'SCHEDULED' },
+        ]),
       session: {
-        findFirst: jest.fn(async () => ({
-          ...makeSessionRow(),
-          event: { id: EVENT_ID, status: 'PUBLISHED' },
-        })),
+        findFirst: jest.fn(async () => ({ eventId: EVENT_ID })),
+        update: jest.fn(async () => makeSessionRow({ status: 'CANCELLED' })),
+        findMany: jest.fn(async () => [
+          { status: 'COMPLETED' },
+          { status: 'CANCELLED' },
+          { status: 'SCHEDULED' },
+        ]),
+      },
+      event: { update: jest.fn() },
+    };
+    const res = await new SessionsService(makeMockPrisma(txRemaining)).cancelSession(
+      TENANT_ID,
+      SESSION_ID,
+    );
+    expect(res.session.status).toBe('CANCELLED');
+    expect(res.eventStatus).toBe('PUBLISHED');
+    expect(txRemaining.event.update).not.toHaveBeenCalled();
+    expect(txRemaining.session.update).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { id: SESSION_ID }, data: { status: 'CANCELLED' } }),
+    );
+  });
+
+  it('reconciles parent PUBLISHED event to CANCELLED when all sessions cancelled and COMPLETED when at least one completed', async () => {
+    const txAllCancelled = {
+      $queryRaw: jest
+        .fn<() => Promise<unknown>>()
+        .mockResolvedValueOnce([{ id: EVENT_ID, tenant_id: TENANT_ID, status: 'PUBLISHED' }])
+        .mockResolvedValueOnce([
+          { id: SESSION_ID, event_id: EVENT_ID, venue_id: VENUE_ID, time_slot_id: SLOT_ID, status: 'SCHEDULED' },
+        ]),
+      session: {
+        findFirst: jest.fn(async () => ({ eventId: EVENT_ID })),
         update: jest.fn(async () => makeSessionRow({ status: 'CANCELLED' })),
         findMany: jest.fn(async () => [{ status: 'CANCELLED' }, { status: 'CANCELLED' }]),
       },
@@ -221,11 +296,14 @@ describe('SessionsService', () => {
     });
 
     const txCompleted = {
+      $queryRaw: jest
+        .fn<() => Promise<unknown>>()
+        .mockResolvedValueOnce([{ id: EVENT_ID, tenant_id: TENANT_ID, status: 'PUBLISHED' }])
+        .mockResolvedValueOnce([
+          { id: SESSION_ID, event_id: EVENT_ID, venue_id: VENUE_ID, time_slot_id: SLOT_ID, status: 'SCHEDULED' },
+        ]),
       session: {
-        findFirst: jest.fn(async () => ({
-          ...makeSessionRow(),
-          event: { id: EVENT_ID, status: 'PUBLISHED' },
-        })),
+        findFirst: jest.fn(async () => ({ eventId: EVENT_ID })),
         update: jest.fn(async () => makeSessionRow({ status: 'COMPLETED' })),
         findMany: jest.fn(async () => [{ status: 'CANCELLED' }, { status: 'COMPLETED' }]),
       },
@@ -242,14 +320,31 @@ describe('SessionsService', () => {
     });
   });
 
-  it('rejects editing a session of a PUBLISHED event or transitioning a terminal session', async () => {
+  it('rejects operational transitions on a DRAFT event, editing a PUBLISHED event session, or transitioning a terminal session', async () => {
+    const txDraftTransition = {
+      $queryRaw: jest
+        .fn<() => Promise<unknown>>()
+        .mockResolvedValue([{ id: EVENT_ID, tenant_id: TENANT_ID, status: 'DRAFT' }]),
+      session: { findFirst: jest.fn(async () => ({ eventId: EVENT_ID })) },
+    };
+    await expect(
+      new SessionsService(makeMockPrisma(txDraftTransition)).cancelSession(TENANT_ID, SESSION_ID),
+    ).rejects.toMatchObject({
+      status: HttpStatus.CONFLICT,
+      code: ERROR_CODES.INVALID_SESSION_STATE_TRANSITION,
+    });
+    await expect(
+      new SessionsService(makeMockPrisma(txDraftTransition)).completeSession(TENANT_ID, SESSION_ID),
+    ).rejects.toMatchObject({
+      status: HttpStatus.CONFLICT,
+      code: ERROR_CODES.INVALID_SESSION_STATE_TRANSITION,
+    });
+
     const txPublished = {
-      session: {
-        findFirst: jest.fn(async () => ({
-          ...makeSessionRow(),
-          event: { status: 'PUBLISHED' },
-        })),
-      },
+      $queryRaw: jest
+        .fn<() => Promise<unknown>>()
+        .mockResolvedValueOnce([{ id: EVENT_ID, tenant_id: TENANT_ID, status: 'PUBLISHED' }]),
+      session: { findFirst: jest.fn(async () => ({ eventId: EVENT_ID })) },
     };
     await expect(
       new SessionsService(makeMockPrisma(txPublished)).updateSession(TENANT_ID, SESSION_ID, {
@@ -258,12 +353,13 @@ describe('SessionsService', () => {
     ).rejects.toMatchObject({ status: HttpStatus.CONFLICT, code: ERROR_CODES.SESSION_IMMUTABLE });
 
     const txTerminal = {
-      session: {
-        findFirst: jest.fn(async () => ({
-          ...makeSessionRow({ status: 'CANCELLED' }),
-          event: { id: EVENT_ID, status: 'PUBLISHED' },
-        })),
-      },
+      $queryRaw: jest
+        .fn<() => Promise<unknown>>()
+        .mockResolvedValueOnce([{ id: EVENT_ID, tenant_id: TENANT_ID, status: 'PUBLISHED' }])
+        .mockResolvedValueOnce([
+          { id: SESSION_ID, event_id: EVENT_ID, venue_id: VENUE_ID, time_slot_id: SLOT_ID, status: 'CANCELLED' },
+        ]),
+      session: { findFirst: jest.fn(async () => ({ eventId: EVENT_ID })) },
     };
     await expect(
       new SessionsService(makeMockPrisma(txTerminal)).completeSession(TENANT_ID, SESSION_ID),
