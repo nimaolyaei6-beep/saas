@@ -178,7 +178,40 @@ describe('Event Management PostgreSQL concurrency & constraints (integration)', 
     expect(finalEvent.status).toBe('COMPLETED');
   });
 
-  it('serializes concurrent cancelEvent and session transition so COMPLETED session sets event to COMPLETED', async () => {
+  it('keeps Event COMPLETED when cancelEvent runs after a session is already COMPLETED (sequential)', async () => {
+    const tenantId = randomUUID();
+    const venue = await seedVenueWithSeat(tenantId);
+    const slot1 = await seedTimeSlot('14:00', '16:00');
+    const slot2 = await seedTimeSlot('16:00', '18:00');
+    const event = await eventsService.createEvent(tenantId, { title: 'CancelAfterComplete', category: 'CONCERT' });
+
+    const s1 = await sessionsService.createSession(tenantId, event.id, {
+      venueId: venue.id,
+      timeSlotId: slot1.id,
+      sessionDate: '2026-12-30',
+      ticketPrice: '1000',
+    });
+    const s2 = await sessionsService.createSession(tenantId, event.id, {
+      venueId: venue.id,
+      timeSlotId: slot2.id,
+      sessionDate: '2026-12-30',
+      ticketPrice: '1000',
+    });
+    await eventsService.publishEvent(tenantId, event.id, tenantContext(tenantId, 5));
+    await sessionsService.completeSession(tenantId, s1.id);
+
+    const updated = await eventsService.cancelEvent(tenantId, event.id);
+    expect(updated.status).toBe('COMPLETED');
+
+    const [finalS1, finalS2] = await Promise.all([
+      prisma.session.findUniqueOrThrow({ where: { id: s1.id } }),
+      prisma.session.findUniqueOrThrow({ where: { id: s2.id } }),
+    ]);
+    expect(finalS1.status).toBe('COMPLETED');
+    expect(finalS2.status).toBe('CANCELLED');
+  });
+
+  it('serializes genuine concurrent completeSession and cancelEvent on the same Event row lock', async () => {
     const tenantId = randomUUID();
     const venue = await seedVenueWithSeat(tenantId);
     const slot1 = await seedTimeSlot('14:00', '16:00');
@@ -191,24 +224,99 @@ describe('Event Management PostgreSQL concurrency & constraints (integration)', 
       sessionDate: '2026-12-30',
       ticketPrice: '1000',
     });
-    await sessionsService.createSession(tenantId, event.id, {
+    const s2 = await sessionsService.createSession(tenantId, event.id, {
       venueId: venue.id,
       timeSlotId: slot2.id,
       sessionDate: '2026-12-30',
       ticketPrice: '1000',
     });
     await eventsService.publishEvent(tenantId, event.id, tenantContext(tenantId, 5));
-    await sessionsService.completeSession(tenantId, s1.id);
 
-    const updated = await eventsService.cancelEvent(tenantId, event.id);
-    expect(updated.status).toBe('COMPLETED');
+    // Hold a real FOR UPDATE lock on the Event row so both concurrent transactions
+    // genuinely arrive at PostgreSQL lock contention before being released together.
+    const barrierClient = await pool.connect();
+    let barrierOpen = false;
+    let completeResult: PromiseSettledResult<Awaited<ReturnType<typeof sessionsService.completeSession>>>;
+    let cancelResult: PromiseSettledResult<Awaited<ReturnType<typeof eventsService.cancelEvent>>>;
 
-    const persistedSessions = await prisma.session.findMany({
-      where: { eventId: event.id },
-      orderBy: { sessionDate: 'asc' },
-    });
-    const statuses = persistedSessions.map((s) => s.status).sort();
-    expect(statuses).toEqual(['CANCELLED', 'COMPLETED']);
+    try {
+      await barrierClient.query('BEGIN');
+      barrierOpen = true;
+      const pidResult = await barrierClient.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+      const barrierPid = pidResult.rows[0].pid;
+      await barrierClient.query('SELECT id FROM events WHERE id = $1::uuid FOR UPDATE', [event.id]);
+
+      const racePromise = Promise.allSettled([
+        sessionsService.completeSession(tenantId, s1.id),
+        eventsService.cancelEvent(tenantId, event.id),
+      ]);
+
+      const deadline = Date.now() + 5000;
+      let waitingCount = 0;
+      while (Date.now() < deadline) {
+        const res = await pool.query<{ waiting: number }>(
+          `SELECT COUNT(*)::int AS waiting
+           FROM pg_stat_activity
+           WHERE datname = current_database()
+             AND pid <> $1
+             AND state = 'active'
+             AND wait_event_type = 'Lock'
+             AND query ILIKE '%FROM events%FOR UPDATE%'`,
+          [barrierPid],
+        );
+        waitingCount = res.rows[0]?.waiting ?? 0;
+        if (waitingCount >= 2) {
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+
+      if (waitingCount < 2) {
+        throw new Error(
+          `Expected both concurrent transactions to wait on the Event row lock, saw ${waitingCount}`,
+        );
+      }
+
+      await barrierClient.query('ROLLBACK');
+      barrierOpen = false;
+
+      [completeResult, cancelResult] = await racePromise;
+    } finally {
+      if (barrierOpen) {
+        await barrierClient.query('ROLLBACK').catch(() => undefined);
+      }
+      barrierClient.release();
+    }
+
+    // Independently inspect final committed database state after both operations settle.
+    const [finalEvent, finalS1, finalS2] = await Promise.all([
+      prisma.event.findUniqueOrThrow({ where: { id: event.id } }),
+      prisma.session.findUniqueOrThrow({ where: { id: s1.id } }),
+      prisma.session.findUniqueOrThrow({ where: { id: s2.id } }),
+    ]);
+
+    expect(cancelResult.status).toBe('fulfilled');
+    if (cancelResult.status !== 'fulfilled') {
+      throw cancelResult.reason;
+    }
+
+    if (completeResult.status === 'fulfilled') {
+      // Outcome A: completeSession acquired the Event lock first.
+      expect(cancelResult.value.status).toBe('COMPLETED');
+      expect(finalEvent.status).toBe('COMPLETED');
+      expect(finalS1.status).toBe('COMPLETED');
+      expect(finalS2.status).toBe('CANCELLED');
+    } else {
+      // Outcome B: cancelEvent acquired the Event lock first.
+      expect(completeResult.reason).toBeInstanceOf(AppException);
+      expect((completeResult.reason as AppException).code).toBe(
+        ERROR_CODES.INVALID_SESSION_STATE_TRANSITION,
+      );
+      expect(cancelResult.value.status).toBe('CANCELLED');
+      expect(finalEvent.status).toBe('CANCELLED');
+      expect(finalS1.status).toBe('CANCELLED');
+      expect(finalS2.status).toBe('CANCELLED');
+    }
   });
 
   it('serializes concurrent TimeSlot deactivation and Session creation on the same TimeSlot row', async () => {

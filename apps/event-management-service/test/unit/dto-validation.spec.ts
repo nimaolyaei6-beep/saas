@@ -70,30 +70,70 @@ describe('DTO validation (optional vs nullable)', () => {
     expect(await expectErrorProps(UpdateSessionDto, { ticketPrice: null })).toContain('ticketPrice');
   });
 
-  it('TimeSlot DTOs reject invalid time strings and explicit null values', async () => {
+  it('TimeSlot DTOs accept strict 24-hour HH:mm and reject seconds, whitespace, invalid values, malformed formats, and null', async () => {
+    for (const [startsAt, endsAt] of [
+      ['00:00', '00:01'],
+      ['14:00', '16:00'],
+      ['16:00', '18:00'],
+      ['22:30', '23:59'],
+    ]) {
+      expect(await expectErrorProps(CreateTimeSlotDto, { startsAt, endsAt })).toEqual([]);
+      expect(await expectErrorProps(UpdateTimeSlotDto, { startsAt, endsAt })).toEqual([]);
+    }
+
+    for (const invalidTime of [
+      '14:00:00',
+      '09:15:30',
+      ' 14:00',
+      '14:00 ',
+      ' 14:00 ',
+      '24:00',
+      '25:00',
+      '16:60',
+      '16:99',
+      '14:5',
+      '9:00',
+      '1400',
+      'bad',
+      '',
+    ]) {
+      expect(
+        await expectErrorProps(CreateTimeSlotDto, {
+          startsAt: invalidTime,
+          endsAt: invalidTime,
+        }),
+      ).toEqual(expect.arrayContaining(['startsAt', 'endsAt']));
+
+      expect(await expectErrorProps(UpdateTimeSlotDto, { startsAt: invalidTime })).toContain(
+        'startsAt',
+      );
+      expect(await expectErrorProps(UpdateTimeSlotDto, { endsAt: invalidTime })).toContain(
+        'endsAt',
+      );
+    }
+
     expect(
       await expectErrorProps(CreateTimeSlotDto, {
-        startsAt: '25:00',
-        endsAt: '16:99',
+        startsAt: '14:00',
+        endsAt: '16:00',
         isActive: null,
       }),
-    ).toEqual(expect.arrayContaining(['startsAt', 'endsAt', 'isActive']));
-
+    ).toContain('isActive');
     expect(await expectErrorProps(UpdateTimeSlotDto, { startsAt: null })).toContain('startsAt');
     expect(await expectErrorProps(UpdateTimeSlotDto, { endsAt: null })).toContain('endsAt');
     expect(await expectErrorProps(UpdateTimeSlotDto, { isActive: null })).toContain('isActive');
   });
 
-  it('SeatInputDto rejects seatNumber <= 0 and non-integer seatNumber', async () => {
-    expect(await expectErrorProps(SeatInputDto, { rowLabel: 'A', seatNumber: 0 })).toContain(
-      'seatNumber',
-    );
-    expect(await expectErrorProps(SeatInputDto, { rowLabel: 'A', seatNumber: -2 })).toContain(
-      'seatNumber',
-    );
-    expect(await expectErrorProps(SeatInputDto, { rowLabel: 'A', seatNumber: 1.5 })).toContain(
-      'seatNumber',
-    );
+  it('SeatInputDto enforces PostgreSQL INTEGER bounds (1..2147483647)', async () => {
     expect(await expectErrorProps(SeatInputDto, { rowLabel: 'A', seatNumber: 1 })).toEqual([]);
+    expect(
+      await expectErrorProps(SeatInputDto, { rowLabel: 'A', seatNumber: 2_147_483_647 }),
+    ).toEqual([]);
+
+    for (const invalidSeatNumber of [0, -2, 1.5, 2_147_483_648]) {
+      expect(
+        await expectErrorProps(SeatInputDto, { rowLabel: 'A', seatNumber: invalidSeatNumber }),
+      ).toContain('seatNumber');
+    }
   });
 });

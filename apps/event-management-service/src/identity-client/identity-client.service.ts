@@ -15,7 +15,7 @@ import {
   type VerifiedIdentityUser,
   type VerifiedTenantContext,
 } from '../auth/jwt.types.js';
-import { ERROR_CODES } from '../common/constants/error-codes.js';
+import { ERROR_CODES, type ErrorCode } from '../common/constants/error-codes.js';
 import { AppException } from '../common/exceptions/app.exception.js';
 import type { AppEnvConfig } from '../config/env.validation.js';
 
@@ -119,6 +119,47 @@ function validateCurrentUserPayload(rawData: unknown): VerifiedIdentityUser | nu
   };
 }
 
+function createAbortError(): Error {
+  const error = new Error('The operation was aborted');
+  error.name = 'AbortError';
+  return error;
+}
+
+function isAbortFailure(error: unknown, signal: AbortSignal): boolean {
+  return signal.aborted || (error instanceof Error && error.name === 'AbortError');
+}
+
+async function readJsonWithAbort(response: Response, signal: AbortSignal): Promise<unknown> {
+  if (signal.aborted) {
+    throw createAbortError();
+  }
+
+  const jsonPromise = response.json();
+  // Prevent unhandled rejection if abort wins the race and jsonPromise rejects later.
+  jsonPromise.catch(() => undefined);
+
+  let onAbort: (() => void) | undefined;
+  try {
+    return await Promise.race([
+      jsonPromise,
+      new Promise<never>((_, reject) => {
+        onAbort = () => reject(createAbortError());
+        signal.addEventListener('abort', onAbort, { once: true });
+      }),
+    ]);
+  } finally {
+    if (onAbort) {
+      signal.removeEventListener('abort', onAbort);
+    }
+  }
+}
+
+interface HttpStatusErrorMapping {
+  code: ErrorCode;
+  message: string;
+  status: HttpStatus;
+}
+
 @Injectable()
 export class IdentityClientService {
   private readonly logger = new Logger(IdentityClientService.name);
@@ -127,8 +168,9 @@ export class IdentityClientService {
 
   /**
    * Calls Identity Service internal tenant-context endpoint with backend-only
-   * internal service key and bounded timeout. Fails closed with 503 on any
-   * transport, timeout, status (except 404), or response-validation failure.
+   * internal service key and bounded timeout covering headers and body parsing.
+   * Fails closed with 503 on any transport, timeout, status (except 404), or
+   * response-validation failure.
    */
   async getTenantContext(
     tenantId: string,
@@ -138,67 +180,27 @@ export class IdentityClientService {
     const internalServiceKey = this.configService.get('INTERNAL_SERVICE_KEY', {
       infer: true,
     });
-    const timeoutMs = this.configService.get('SERVICE_HTTP_TIMEOUT_MS', {
-      infer: true,
-    });
 
-    const url = `${baseUrl}/api/v1/internal/tenants/${encodeURIComponent(tenantId)}/context`;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-
-    let response: Response;
-    try {
-      response = await fetch(url, {
+    const payload = await this.fetchJsonWithTimeout({
+      url: `${baseUrl}/api/v1/internal/tenants/${encodeURIComponent(tenantId)}/context`,
+      init: {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           [INTERNAL_SERVICE_KEY_HEADER]: internalServiceKey,
         },
         body: JSON.stringify({ userId }),
-        signal: controller.signal,
-      });
-    } catch (error) {
-      const reason = error instanceof Error && error.name === 'AbortError' ? 'timeout' : 'network error';
-      this.logger.error(`Identity tenant-context request failed (${reason}).`);
-      throw new AppException(
-        ERROR_CODES.IDENTITY_SERVICE_UNAVAILABLE,
-        'Unable to verify tenant context with Identity Service at this time',
-        HttpStatus.SERVICE_UNAVAILABLE,
-      );
-    } finally {
-      clearTimeout(timer);
-    }
-
-    if (response.status === HttpStatus.NOT_FOUND) {
-      throw new AppException(
-        ERROR_CODES.TENANT_NOT_FOUND,
-        'Tenant not found',
-        HttpStatus.NOT_FOUND,
-      );
-    }
-
-    if (!response.ok) {
-      this.logger.error(
-        `Identity tenant-context endpoint returned unexpected HTTP status ${response.status}.`,
-      );
-      throw new AppException(
-        ERROR_CODES.IDENTITY_SERVICE_UNAVAILABLE,
-        'Unable to verify tenant context with Identity Service at this time',
-        HttpStatus.SERVICE_UNAVAILABLE,
-      );
-    }
-
-    let payload: unknown;
-    try {
-      payload = await response.json();
-    } catch {
-      this.logger.error('Identity tenant-context response was not valid JSON.');
-      throw new AppException(
-        ERROR_CODES.IDENTITY_SERVICE_UNAVAILABLE,
-        'Received invalid response from Identity Service',
-        HttpStatus.SERVICE_UNAVAILABLE,
-      );
-    }
+      },
+      operationLabel: 'tenant-context',
+      unavailableMessage: 'Unable to verify tenant context with Identity Service at this time',
+      statusExceptions: {
+        [HttpStatus.NOT_FOUND]: {
+          code: ERROR_CODES.TENANT_NOT_FOUND,
+          message: 'Tenant not found',
+          status: HttpStatus.NOT_FOUND,
+        },
+      },
+    });
 
     if (
       typeof payload !== 'object' ||
@@ -232,78 +234,37 @@ export class IdentityClientService {
   /**
    * Calls Identity Service GET /api/v1/auth/me with the caller's Bearer token
    * to verify the user's current database status and systemRole live (no caching).
+   * Timeout covers both request headers and response body parsing.
    * Never logs tokens or secrets. Fails closed on transport, timeout, status, or
    * response-validation failures.
    */
   async getCurrentUser(accessToken: string): Promise<VerifiedIdentityUser> {
     const baseUrl = this.configService.get('IDENTITY_SERVICE_URL', { infer: true });
-    const timeoutMs = this.configService.get('SERVICE_HTTP_TIMEOUT_MS', {
-      infer: true,
-    });
 
-    const url = `${baseUrl}/api/v1/auth/me`;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-
-    let response: Response;
-    try {
-      response = await fetch(url, {
+    const payload = await this.fetchJsonWithTimeout({
+      url: `${baseUrl}/api/v1/auth/me`,
+      init: {
         method: 'GET',
         headers: {
           Authorization: `Bearer ${accessToken}`,
         },
-        signal: controller.signal,
-      });
-    } catch (error) {
-      const reason = error instanceof Error && error.name === 'AbortError' ? 'timeout' : 'network error';
-      this.logger.error(`Identity current-user request failed (${reason}).`);
-      throw new AppException(
-        ERROR_CODES.IDENTITY_SERVICE_UNAVAILABLE,
+      },
+      operationLabel: 'current-user',
+      unavailableMessage:
         'Unable to verify administrator status with Identity Service at this time',
-        HttpStatus.SERVICE_UNAVAILABLE,
-      );
-    } finally {
-      clearTimeout(timer);
-    }
-
-    if (response.status === HttpStatus.UNAUTHORIZED) {
-      throw new AppException(
-        ERROR_CODES.UNAUTHORIZED,
-        'Authentication token is invalid, expired, or user no longer exists',
-        HttpStatus.UNAUTHORIZED,
-      );
-    }
-
-    if (response.status === HttpStatus.FORBIDDEN) {
-      throw new AppException(
-        ERROR_CODES.FORBIDDEN,
-        'User account is suspended or inactive',
-        HttpStatus.FORBIDDEN,
-      );
-    }
-
-    if (!response.ok) {
-      this.logger.error(
-        `Identity current-user endpoint returned unexpected HTTP status ${response.status}.`,
-      );
-      throw new AppException(
-        ERROR_CODES.IDENTITY_SERVICE_UNAVAILABLE,
-        'Unable to verify administrator status with Identity Service at this time',
-        HttpStatus.SERVICE_UNAVAILABLE,
-      );
-    }
-
-    let payload: unknown;
-    try {
-      payload = await response.json();
-    } catch {
-      this.logger.error('Identity current-user response was not valid JSON.');
-      throw new AppException(
-        ERROR_CODES.IDENTITY_SERVICE_UNAVAILABLE,
-        'Received invalid response from Identity Service',
-        HttpStatus.SERVICE_UNAVAILABLE,
-      );
-    }
+      statusExceptions: {
+        [HttpStatus.UNAUTHORIZED]: {
+          code: ERROR_CODES.UNAUTHORIZED,
+          message: 'Authentication token is invalid, expired, or user no longer exists',
+          status: HttpStatus.UNAUTHORIZED,
+        },
+        [HttpStatus.FORBIDDEN]: {
+          code: ERROR_CODES.FORBIDDEN,
+          message: 'User account is suspended or inactive',
+          status: HttpStatus.FORBIDDEN,
+        },
+      },
+    });
 
     if (
       typeof payload !== 'object' ||
@@ -331,5 +292,74 @@ export class IdentityClientService {
     }
 
     return validated;
+  }
+
+  private async fetchJsonWithTimeout(options: {
+    url: string;
+    init: Omit<RequestInit, 'signal'>;
+    operationLabel: string;
+    unavailableMessage: string;
+    statusExceptions?: Partial<Record<number, HttpStatusErrorMapping>>;
+  }): Promise<unknown> {
+    const timeoutMs = this.configService.get('SERVICE_HTTP_TIMEOUT_MS', {
+      infer: true,
+    });
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+    try {
+      let response: Response;
+      try {
+        response = await fetch(options.url, {
+          ...options.init,
+          signal: controller.signal,
+        });
+      } catch (error) {
+        const reason = isAbortFailure(error, controller.signal) ? 'timeout' : 'network error';
+        this.logger.error(`Identity ${options.operationLabel} request failed (${reason}).`);
+        throw new AppException(
+          ERROR_CODES.IDENTITY_SERVICE_UNAVAILABLE,
+          options.unavailableMessage,
+          HttpStatus.SERVICE_UNAVAILABLE,
+        );
+      }
+
+      const mapped = options.statusExceptions?.[response.status];
+      if (mapped) {
+        throw new AppException(mapped.code, mapped.message, mapped.status);
+      }
+
+      if (!response.ok) {
+        this.logger.error(
+          `Identity ${options.operationLabel} endpoint returned unexpected HTTP status ${response.status}.`,
+        );
+        throw new AppException(
+          ERROR_CODES.IDENTITY_SERVICE_UNAVAILABLE,
+          options.unavailableMessage,
+          HttpStatus.SERVICE_UNAVAILABLE,
+        );
+      }
+
+      try {
+        return await readJsonWithAbort(response, controller.signal);
+      } catch (error) {
+        if (isAbortFailure(error, controller.signal)) {
+          this.logger.error(`Identity ${options.operationLabel} request failed (timeout).`);
+          throw new AppException(
+            ERROR_CODES.IDENTITY_SERVICE_UNAVAILABLE,
+            options.unavailableMessage,
+            HttpStatus.SERVICE_UNAVAILABLE,
+          );
+        }
+        this.logger.error(`Identity ${options.operationLabel} response was not valid JSON.`);
+        throw new AppException(
+          ERROR_CODES.IDENTITY_SERVICE_UNAVAILABLE,
+          'Received invalid response from Identity Service',
+          HttpStatus.SERVICE_UNAVAILABLE,
+        );
+      }
+    } finally {
+      clearTimeout(timer);
+    }
   }
 }

@@ -115,11 +115,11 @@ describe('VenuesService', () => {
     });
   });
 
-  it('rejects duplicate normalized seats and zero/negative seat numbers', async () => {
-    const service = new VenuesService(makeMockPrisma({}));
+  it('rejects duplicate normalized seats and validates seatNumber within PostgreSQL INTEGER range (1..2147483647)', async () => {
+    const rejectService = new VenuesService(makeMockPrisma({}));
 
     await expect(
-      service.replaceTenantVenueSeats(TENANT_A, VENUE_ID, [
+      rejectService.replaceTenantVenueSeats(TENANT_A, VENUE_ID, [
         { rowLabel: ' a ', seatNumber: 1 },
         { rowLabel: 'A', seatNumber: 1 },
       ]),
@@ -128,11 +128,50 @@ describe('VenuesService', () => {
       code: ERROR_CODES.DUPLICATE_SEAT,
     });
 
-    await expect(
-      service.replaceTenantVenueSeats(TENANT_A, VENUE_ID, [{ rowLabel: 'A', seatNumber: 0 }]),
-    ).rejects.toMatchObject({
-      status: HttpStatus.BAD_REQUEST,
-      code: ERROR_CODES.INVALID_SEAT_LAYOUT,
+    for (const invalidSeatNumber of [0, -1, 1.5, 2_147_483_648]) {
+      await expect(
+        rejectService.replaceTenantVenueSeats(TENANT_A, VENUE_ID, [
+          { rowLabel: 'A', seatNumber: invalidSeatNumber },
+        ]),
+      ).rejects.toMatchObject({
+        status: HttpStatus.BAD_REQUEST,
+        code: ERROR_CODES.INVALID_SEAT_LAYOUT,
+      });
+    }
+
+    const createMany = jest.fn(async () => ({ count: 2 }));
+    const txValid = {
+      $queryRaw: jest.fn(async () => [makeVenueRow()]),
+      session: { count: jest.fn(async () => 0) },
+      seat: {
+        deleteMany: jest.fn(async () => ({ count: 0 })),
+        createMany,
+      },
+      venue: {
+        findUniqueOrThrow: jest.fn(async () =>
+          makeVenueRow({
+            seats: [
+              { id: 's1', venueId: VENUE_ID, rowLabel: 'A', seatNumber: 1, createdAt: new Date(), updatedAt: new Date() },
+              { id: 's2', venueId: VENUE_ID, rowLabel: 'A', seatNumber: 2_147_483_647, createdAt: new Date(), updatedAt: new Date() },
+            ],
+          }),
+        ),
+      },
+    };
+    const validResult = await new VenuesService(makeMockPrisma(txValid)).replaceTenantVenueSeats(
+      TENANT_A,
+      VENUE_ID,
+      [
+        { rowLabel: 'a', seatNumber: 1 },
+        { rowLabel: 'A', seatNumber: 2_147_483_647 },
+      ],
+    );
+    expect(validResult.capacity).toBe(2);
+    expect(createMany).toHaveBeenCalledWith({
+      data: [
+        { venueId: VENUE_ID, rowLabel: 'A', seatNumber: 1 },
+        { venueId: VENUE_ID, rowLabel: 'A', seatNumber: 2_147_483_647 },
+      ],
     });
   });
 

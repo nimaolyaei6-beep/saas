@@ -3,7 +3,13 @@ import { HttpStatus } from '@nestjs/common';
 import fs from 'node:fs';
 import path from 'node:path';
 import { ERROR_CODES } from '../../src/common/constants/error-codes.js';
-import { doTimeRangesOverlap, timeStringToPrismaDate } from '../../src/common/utils/time-format.util.js';
+import {
+  doTimeRangesOverlap,
+  formatTimeToHHMM,
+  parseTimeToSeconds,
+  prismaTimeToSeconds,
+  timeStringToPrismaDate,
+} from '../../src/common/utils/time-format.util.js';
 import type { PrismaService } from '../../src/database/prisma.service.js';
 import { TimeSlotsService } from '../../src/time-slots/time-slots.service.js';
 
@@ -151,5 +157,77 @@ describe('TimeSlotsService & initial migration seed', () => {
     expect(findMany).toHaveBeenCalledWith(
       expect.objectContaining({ where: { isActive: true } }),
     );
+  });
+
+  it('rejects HH:mm:ss, surrounding whitespace, invalid hours/minutes, and malformed strings on create/update', async () => {
+    const tx = {
+      $queryRaw: jest.fn(async () => makeLockedSlot('14:00', '16:00')),
+    };
+    const prisma = makeMockPrisma(tx);
+    const service = new TimeSlotsService(prisma);
+
+    for (const bad of [
+      '14:00:00',
+      '16:00:15',
+      ' 14:00',
+      '14:00 ',
+      '24:00',
+      '14:60',
+      '9:00',
+      'invalid',
+    ]) {
+      await expect(
+        service.createTimeSlot({ startsAt: bad, endsAt: '18:00' }),
+      ).rejects.toMatchObject({
+        status: HttpStatus.BAD_REQUEST,
+        code: ERROR_CODES.TIME_SLOT_INVALID_RANGE,
+      });
+
+      await expect(
+        service.createTimeSlot({ startsAt: '14:00', endsAt: bad }),
+      ).rejects.toMatchObject({
+        status: HttpStatus.BAD_REQUEST,
+        code: ERROR_CODES.TIME_SLOT_INVALID_RANGE,
+      });
+
+      await expect(
+        service.updateTimeSlot(SLOT_ID, { startsAt: bad }),
+      ).rejects.toMatchObject({
+        status: HttpStatus.BAD_REQUEST,
+        code: ERROR_CODES.TIME_SLOT_INVALID_RANGE,
+      });
+
+      await expect(
+        service.updateTimeSlot(SLOT_ID, { endsAt: bad }),
+      ).rejects.toMatchObject({
+        status: HttpStatus.BAD_REQUEST,
+        code: ERROR_CODES.TIME_SLOT_INVALID_RANGE,
+      });
+    }
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it('preserves internal DB time parsing and HH:mm response formatting for TIME(0) strings with seconds', async () => {
+    expect(parseTimeToSeconds('14:00:00')).toBe(14 * 3600);
+    expect(prismaTimeToSeconds('14:00:00')).toBe(14 * 3600);
+    expect(formatTimeToHHMM('14:00:00')).toBe('14:00');
+    expect(formatTimeToHHMM(timeStringToPrismaDate('16:00:00'))).toBe('16:00');
+
+    const tx = {
+      $queryRaw: jest.fn(async () => [
+        { id: SLOT_ID, starts_at: '14:00:00', ends_at: '16:00:00', is_active: true },
+      ]),
+      session: { count: jest.fn(async () => 0) },
+      timeSlot: {
+        findMany: jest.fn(async () => []),
+        update: jest.fn(async () => makeSlot('14:00', '16:00', false)),
+      },
+    };
+    const updated = await new TimeSlotsService(makeMockPrisma(tx)).updateTimeSlot(SLOT_ID, {
+      isActive: false,
+    });
+    expect(updated.startsAt).toBe('14:00');
+    expect(updated.endsAt).toBe('16:00');
+    expect(updated.isActive).toBe(false);
   });
 });

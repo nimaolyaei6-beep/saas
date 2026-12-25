@@ -3,7 +3,26 @@ import { ERROR_CODES } from '../constants/error-codes.js';
 import { AppException } from '../exceptions/app.exception.js';
 
 const TIME_PATTERN = /^([01]\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?$/;
+export const STRICT_TIME_HH_MM_PATTERN = /^([01]\d|2[0-3]):([0-5]\d)$/;
 const DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+/**
+ * Validates public TimeSlot API inputs using strict 24-hour HH:mm precision.
+ * Rejects seconds, surrounding whitespace, invalid hours/minutes, and malformed strings.
+ */
+export function parseStrictHHMMToSeconds(time: string): number {
+  const match = typeof time === 'string' ? STRICT_TIME_HH_MM_PATTERN.exec(time) : null;
+  if (!match) {
+    throw new AppException(
+      ERROR_CODES.TIME_SLOT_INVALID_RANGE,
+      `Invalid time format "${time}". Expected HH:mm (24-hour, minute precision).`,
+      HttpStatus.BAD_REQUEST,
+    );
+  }
+  const hours = Number(match[1]);
+  const minutes = Number(match[2]);
+  return hours * 3600 + minutes * 60;
+}
 
 export function parseTimeToSeconds(time: string): number {
   const match = TIME_PATTERN.exec(time.trim());

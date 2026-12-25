@@ -432,5 +432,116 @@ describe('Auth guards & IdentityClientService', () => {
         code: ERROR_CODES.IDENTITY_SERVICE_UNAVAILABLE,
       });
     });
+
+    it('keeps timeout active through response.json() and clears timers on success, failure, and timeout for both methods', async () => {
+      const clearTimeoutSpy = jest.spyOn(globalThis, 'clearTimeout');
+      const shortClient = new IdentityClientService(makeConfig({ SERVICE_HTTP_TIMEOUT_MS: 30 }));
+
+      // Helper returning a Response whose json() hangs until caller abort or forever.
+      const makeHangingBodyResponse = () =>
+        ({
+          ok: true,
+          status: 200,
+          json: () => new Promise<unknown>(() => undefined),
+        }) as unknown as Response;
+
+      // 1. getTenantContext: timeout before headers
+      clearTimeoutSpy.mockClear();
+      jest.spyOn(globalThis, 'fetch').mockImplementationOnce(
+        (_url, init) =>
+          new Promise<Response>((_, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              const err = new Error('aborted');
+              err.name = 'AbortError';
+              reject(err);
+            });
+          }),
+      );
+      await expect(shortClient.getTenantContext(TENANT_ID, USER_ID)).rejects.toMatchObject({
+        status: HttpStatus.SERVICE_UNAVAILABLE,
+        code: ERROR_CODES.IDENTITY_SERVICE_UNAVAILABLE,
+      });
+      expect(clearTimeoutSpy).toHaveBeenCalledTimes(1);
+
+      // 2. getTenantContext: timeout after headers while reading body
+      clearTimeoutSpy.mockClear();
+      jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(makeHangingBodyResponse());
+      await expect(shortClient.getTenantContext(TENANT_ID, USER_ID)).rejects.toMatchObject({
+        status: HttpStatus.SERVICE_UNAVAILABLE,
+        code: ERROR_CODES.IDENTITY_SERVICE_UNAVAILABLE,
+      });
+      expect(clearTimeoutSpy).toHaveBeenCalledTimes(1);
+
+      // 3. getTenantContext: normal success clears timer
+      clearTimeoutSpy.mockClear();
+      jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+        new Response(JSON.stringify({ success: true, data: validTenantContext }), { status: 200 }),
+      );
+      await expect(shortClient.getTenantContext(TENANT_ID, USER_ID)).resolves.toEqual(
+        validTenantContext,
+      );
+      expect(clearTimeoutSpy).toHaveBeenCalledTimes(1);
+
+      // 4. getTenantContext: malformed JSON clears timer
+      clearTimeoutSpy.mockClear();
+      jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+        new Response('not-json', { status: 200 }),
+      );
+      await expect(shortClient.getTenantContext(TENANT_ID, USER_ID)).rejects.toMatchObject({
+        status: HttpStatus.SERVICE_UNAVAILABLE,
+        code: ERROR_CODES.IDENTITY_SERVICE_UNAVAILABLE,
+      });
+      expect(clearTimeoutSpy).toHaveBeenCalledTimes(1);
+
+      // 5. getCurrentUser: timeout before headers
+      clearTimeoutSpy.mockClear();
+      jest.spyOn(globalThis, 'fetch').mockImplementationOnce(
+        (_url, init) =>
+          new Promise<Response>((_, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              const err = new Error('aborted');
+              err.name = 'AbortError';
+              reject(err);
+            });
+          }),
+      );
+      await expect(shortClient.getCurrentUser('tok')).rejects.toMatchObject({
+        status: HttpStatus.SERVICE_UNAVAILABLE,
+        code: ERROR_CODES.IDENTITY_SERVICE_UNAVAILABLE,
+      });
+      expect(clearTimeoutSpy).toHaveBeenCalledTimes(1);
+
+      // 6. getCurrentUser: timeout after headers while reading body
+      clearTimeoutSpy.mockClear();
+      jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(makeHangingBodyResponse());
+      await expect(shortClient.getCurrentUser('tok')).rejects.toMatchObject({
+        status: HttpStatus.SERVICE_UNAVAILABLE,
+        code: ERROR_CODES.IDENTITY_SERVICE_UNAVAILABLE,
+      });
+      expect(clearTimeoutSpy).toHaveBeenCalledTimes(1);
+
+      // 7. getCurrentUser: normal success clears timer
+      clearTimeoutSpy.mockClear();
+      jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            success: true,
+            data: { id: USER_ID, systemRole: 'PLATFORM_ADMIN', status: 'ACTIVE' },
+          }),
+          { status: 200 },
+        ),
+      );
+      await expect(shortClient.getCurrentUser('tok')).resolves.toEqual(activeAdminUser);
+      expect(clearTimeoutSpy).toHaveBeenCalledTimes(1);
+
+      // 8. getCurrentUser: 401 failure clears timer
+      clearTimeoutSpy.mockClear();
+      jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response('{}', { status: 401 }));
+      await expect(shortClient.getCurrentUser('tok')).rejects.toMatchObject({
+        status: HttpStatus.UNAUTHORIZED,
+        code: ERROR_CODES.UNAUTHORIZED,
+      });
+      expect(clearTimeoutSpy).toHaveBeenCalledTimes(1);
+    });
   });
 });

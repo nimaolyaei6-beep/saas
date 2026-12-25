@@ -8,11 +8,14 @@ import {
   IsNotEmpty,
   IsOptional,
   IsString,
+  Max,
   MaxLength,
   Min,
   ValidateNested,
 } from 'class-validator';
 import { IsOptionalNotNull } from '../../common/decorators/is-optional-not-null.decorator.js';
+
+export const MAX_PG_INTEGER = 2_147_483_647;
 
 export class CreateVenueDto {
   @ApiProperty({ maxLength: 150, example: 'Grand Hall' })
@@ -81,9 +84,10 @@ export class SeatInputDto {
   @MaxLength(20)
   rowLabel!: string;
 
-  @ApiProperty({ minimum: 1, example: 1 })
+  @ApiProperty({ minimum: 1, maximum: MAX_PG_INTEGER, example: 1 })
   @IsInt()
   @Min(1)
+  @Max(MAX_PG_INTEGER)
   seatNumber!: number;
 }
 

@@ -9,10 +9,11 @@ import {
 } from '../common/utils/prisma-error.util.js';
 import { normalizeRowLabel } from '../common/utils/time-format.util.js';
 import { PrismaService } from '../database/prisma.service.js';
-import type {
-  CreateVenueDto,
-  SeatInputDto,
-  UpdateVenueDto,
+import {
+  MAX_PG_INTEGER,
+  type CreateVenueDto,
+  type SeatInputDto,
+  type UpdateVenueDto,
 } from './dto/venue.dto.js';
 
 export interface SeatResponse {
@@ -66,10 +67,14 @@ function normalizeAndValidateSeats(
         HttpStatus.BAD_REQUEST,
       );
     }
-    if (!Number.isInteger(seat.seatNumber) || seat.seatNumber <= 0) {
+    if (
+      !Number.isInteger(seat.seatNumber) ||
+      seat.seatNumber <= 0 ||
+      seat.seatNumber > MAX_PG_INTEGER
+    ) {
       throw new AppException(
         ERROR_CODES.INVALID_SEAT_LAYOUT,
-        'Seat number must be a positive integer greater than 0',
+        `Seat number must be an integer between 1 and ${MAX_PG_INTEGER}`,
         HttpStatus.BAD_REQUEST,
       );
     }

@@ -11,7 +11,7 @@ import {
 import {
   doTimeRangesOverlap,
   formatTimeToHHMM,
-  parseTimeToSeconds,
+  parseStrictHHMMToSeconds,
   prismaTimeToSeconds,
   timeStringToPrismaDate,
 } from '../common/utils/time-format.util.js';
@@ -72,8 +72,8 @@ export class TimeSlotsService {
   }
 
   async createTimeSlot(dto: CreateTimeSlotDto): Promise<TimeSlotResponse> {
-    const startSec = parseTimeToSeconds(dto.startsAt);
-    const endSec = parseTimeToSeconds(dto.endsAt);
+    const startSec = parseStrictHHMMToSeconds(dto.startsAt);
+    const endSec = parseStrictHHMMToSeconds(dto.endsAt);
     if (startSec >= endSec) {
       throw new AppException(
         ERROR_CODES.TIME_SLOT_INVALID_RANGE,
@@ -131,17 +131,22 @@ export class TimeSlotsService {
     timeSlotId: string,
     dto: UpdateTimeSlotDto,
   ): Promise<TimeSlotResponse> {
+    const requestedStartSec =
+      dto.startsAt !== undefined ? parseStrictHHMMToSeconds(dto.startsAt) : undefined;
+    const requestedEndSec =
+      dto.endsAt !== undefined ? parseStrictHHMMToSeconds(dto.endsAt) : undefined;
+
     try {
       return await this.prisma.$transaction(async (tx) => {
         const existing = await this.lockTimeSlotOrThrow(tx, timeSlotId);
 
         const nextStartSec =
-          dto.startsAt !== undefined
-            ? parseTimeToSeconds(dto.startsAt)
+          requestedStartSec !== undefined
+            ? requestedStartSec
             : prismaTimeToSeconds(existing.startsAt);
         const nextEndSec =
-          dto.endsAt !== undefined
-            ? parseTimeToSeconds(dto.endsAt)
+          requestedEndSec !== undefined
+            ? requestedEndSec
             : prismaTimeToSeconds(existing.endsAt);
 
         if (nextStartSec >= nextEndSec) {
