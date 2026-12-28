@@ -1,0 +1,246 @@
+import { HttpStatus, Injectable } from '@nestjs/common';
+import { Prisma } from '../../generated/prisma/client.js';
+import { ERROR_CODES } from '../common/constants/error-codes.js';
+import {
+  buildPaginationMeta,
+  type PaginationMetaDto,
+  type PaginationQueryDto,
+} from '../common/dto/pagination-query.dto.js';
+import { AppException } from '../common/exceptions/app.exception.js';
+import {
+  isForeignKeyConstraintError,
+  isUniqueConstraintError,
+} from '../common/utils/prisma-error.util.js';
+import { PrismaService } from '../database/prisma.service.js';
+import type { CreateSegmentDto, UpdateSegmentDto } from './dto/segment.dto.js';
+import { parseSegmentRules, type SegmentRules } from './segment-rules.js';
+
+export interface SegmentResponse {
+  id: string;
+  tenantId: string;
+  name: string;
+  description: string | null;
+  rules: SegmentRules;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+function mapSegment(segment: {
+  id: string;
+  tenantId: string;
+  name: string;
+  description: string | null;
+  rulesJson: unknown;
+  createdAt: Date;
+  updatedAt: Date;
+}): SegmentResponse {
+  return {
+    id: segment.id,
+    tenantId: segment.tenantId,
+    name: segment.name,
+    description: segment.description,
+    rules: segment.rulesJson as SegmentRules,
+    createdAt: segment.createdAt,
+    updatedAt: segment.updatedAt,
+  };
+}
+
+@Injectable()
+export class SegmentsService {
+  constructor(private readonly prisma: PrismaService) {}
+
+  async listSegments(
+    tenantId: string,
+    query: PaginationQueryDto,
+  ): Promise<{ items: SegmentResponse[]; meta: PaginationMetaDto }> {
+    const skip = (query.page - 1) * query.limit;
+    const [segments, total] = await this.prisma.$transaction([
+      this.prisma.segment.findMany({
+        where: { tenantId },
+        orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
+        skip,
+        take: query.limit,
+      }),
+      this.prisma.segment.count({ where: { tenantId } }),
+    ]);
+
+    return {
+      items: segments.map(mapSegment),
+      meta: buildPaginationMeta(query.page, query.limit, total),
+    };
+  }
+
+  async createSegment(
+    tenantId: string,
+    dto: CreateSegmentDto,
+  ): Promise<SegmentResponse> {
+    const validatedRules = parseSegmentRules(dto.rules);
+    if (!validatedRules.success) {
+      throw new AppException(
+        ERROR_CODES.INVALID_SEGMENT_RULES,
+        'Segment rules validation failed',
+        HttpStatus.BAD_REQUEST,
+        validatedRules.issues,
+      );
+    }
+
+    try {
+      const created = await this.prisma.segment.create({
+        data: {
+          tenantId,
+          name: dto.name.trim(),
+          description: dto.description?.trim() ?? null,
+          rulesJson: validatedRules.data as Prisma.InputJsonValue,
+        },
+      });
+      return mapSegment(created);
+    } catch (error) {
+      if (isUniqueConstraintError(error, 'segments_tenant_name_key')) {
+        throw new AppException(
+          ERROR_CODES.SEGMENT_NAME_EXISTS,
+          'A segment with this name already exists in this tenant',
+          HttpStatus.CONFLICT,
+        );
+      }
+      throw error;
+    }
+  }
+
+  async updateSegment(
+    tenantId: string,
+    segmentId: string,
+    dto: UpdateSegmentDto,
+  ): Promise<SegmentResponse> {
+    const existing = await this.prisma.segment.findFirst({
+      where: { id: segmentId, tenantId },
+      select: { id: true },
+    });
+    if (!existing) {
+      throw new AppException(
+        ERROR_CODES.SEGMENT_NOT_FOUND,
+        'Segment was not found in this tenant',
+        HttpStatus.NOT_FOUND,
+      );
+    }
+
+    const data: Prisma.SegmentUpdateInput = {};
+    if (dto.name !== undefined) {
+      data.name = dto.name.trim();
+    }
+    if (dto.description !== undefined) {
+      data.description = dto.description === null ? null : dto.description.trim();
+    }
+    if (dto.rules !== undefined) {
+      const validatedRules = parseSegmentRules(dto.rules);
+      if (!validatedRules.success) {
+        throw new AppException(
+          ERROR_CODES.INVALID_SEGMENT_RULES,
+          'Segment rules validation failed',
+          HttpStatus.BAD_REQUEST,
+          validatedRules.issues,
+        );
+      }
+      data.rulesJson = validatedRules.data as Prisma.InputJsonValue;
+    }
+
+    try {
+      const updated = await this.prisma.segment.update({
+        where: { id: segmentId },
+        data,
+      });
+      return mapSegment(updated);
+    } catch (error) {
+      if (isUniqueConstraintError(error, 'segments_tenant_name_key')) {
+        throw new AppException(
+          ERROR_CODES.SEGMENT_NAME_EXISTS,
+          'A segment with this name already exists in this tenant',
+          HttpStatus.CONFLICT,
+        );
+      }
+      throw error;
+    }
+  }
+
+  async deleteSegment(tenantId: string, segmentId: string): Promise<void> {
+    const existing = await this.prisma.segment.findFirst({
+      where: { id: segmentId, tenantId },
+      select: { id: true },
+    });
+    if (!existing) {
+      throw new AppException(
+        ERROR_CODES.SEGMENT_NOT_FOUND,
+        'Segment was not found in this tenant',
+        HttpStatus.NOT_FOUND,
+      );
+    }
+
+    const campaignCount = await this.prisma.campaign.count({
+      where: { tenantId, segmentId },
+    });
+    if (campaignCount > 0) {
+      throw new AppException(
+        ERROR_CODES.SEGMENT_IN_USE,
+        'Segment cannot be deleted because it is referenced by existing campaigns',
+        HttpStatus.CONFLICT,
+      );
+    }
+
+    try {
+      await this.prisma.segment.delete({ where: { id: segmentId } });
+    } catch (error) {
+      if (isForeignKeyConstraintError(error)) {
+        throw new AppException(
+          ERROR_CODES.SEGMENT_IN_USE,
+          'Segment cannot be deleted because it is referenced by existing campaigns',
+          HttpStatus.CONFLICT,
+        );
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Evaluates a validated tenant segment strictly inside the provided transaction.
+   * All criteria are combined with AND; eventCategories uses OR; minPurchaseCount
+   * and minTotalSpent evaluate against the customer's total Tenant profile stats.
+   */
+  async evaluateEligibleUserIdsTx(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    rules: SegmentRules,
+  ): Promise<string[]> {
+    const conditions: Prisma.Sql[] = [
+      Prisma.sql`ap."tenant_id" = ${tenantId}::uuid`,
+    ];
+
+    if (rules.minPurchaseCount !== undefined) {
+      conditions.push(Prisma.sql`ap."purchase_count" >= ${rules.minPurchaseCount}`);
+    }
+
+    if (rules.minTotalSpent !== undefined) {
+      conditions.push(
+        Prisma.sql`ap."total_spent" >= ${rules.minTotalSpent}::numeric(38, 0)`,
+      );
+    }
+
+    if (rules.eventCategories !== undefined && rules.eventCategories.length > 0) {
+      const categoryParams = rules.eventCategories.map((cat) => Prisma.sql`${cat}`);
+      conditions.push(Prisma.sql`EXISTS (
+        SELECT 1
+        FROM "purchase_history" ph
+        WHERE ph."tenant_id" = ${tenantId}::uuid
+          AND ph."user_id" = ap."user_id"
+          AND ph."event_category" IN (${Prisma.join(categoryParams)})
+      )`);
+    }
+
+    const rows = await tx.$queryRaw<Array<{ user_id: string }>>(Prisma.sql`
+      SELECT ap."user_id"
+      FROM "audience_profiles" ap
+      WHERE ${Prisma.join(conditions, ' AND ')}
+      ORDER BY ap."user_id" ASC
+    `);
+
+    return rows.map((row) => row.user_id);
+  }
+}

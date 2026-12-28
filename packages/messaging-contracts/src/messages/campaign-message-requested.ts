@@ -2,7 +2,13 @@ import { z } from 'zod';
 import { MESSAGE_TYPES, ROUTING_KEYS, SERVICE_NAMES } from '../constants.js';
 import { createMessageEnvelopeSchema, type MessageEnvelope } from '../envelope.js';
 
-export const campaignChannelSchema = z.enum(['EMAIL', 'SMS', 'PUSH', 'IN_APP']);
+export const campaignChannelSchema = z.enum([
+  'EMAIL',
+  'SMS',
+  'SMS_MOCK',
+  'PUSH',
+  'IN_APP',
+]);
 export type CampaignChannel = z.infer<typeof campaignChannelSchema>;
 
 export const campaignMessageRequestedDataSchema = z

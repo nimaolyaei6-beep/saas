@@ -49,12 +49,23 @@
     "prisma:validate:ticketing": "npm --workspace=@event-saas/ticketing-service run prisma:validate",
     "prisma:migrate:dev:ticketing": "npm --workspace=@event-saas/ticketing-service run prisma:migrate:dev",
     "prisma:migrate:deploy:ticketing": "npm --workspace=@event-saas/ticketing-service run prisma:migrate:deploy",
-    "build:all": "npm run build:contracts && npm run build:identity && npm run build:event && npm run build:ticketing",
-    "typecheck:all": "npm run lint && npm run typecheck:event && npm run typecheck:ticketing",
-    "test:all": "npm run test && npm run test:event && npm run test:ticketing",
+    "build:audience": "npm --workspace=@event-saas/audience-marketing-service run build",
+    "start:audience": "npm --workspace=@event-saas/audience-marketing-service run start:prod",
+    "dev:audience": "npm --workspace=@event-saas/audience-marketing-service run start:dev",
+    "lint:audience": "npm --workspace=@event-saas/audience-marketing-service run typecheck",
+    "typecheck:audience": "npm --workspace=@event-saas/audience-marketing-service run typecheck",
+    "test:audience": "npm --workspace=@event-saas/audience-marketing-service run test",
+    "test:integration:audience": "npm --workspace=@event-saas/audience-marketing-service run test:integration",
+    "prisma:generate:audience": "npm --workspace=@event-saas/audience-marketing-service run prisma:generate",
+    "prisma:validate:audience": "npm --workspace=@event-saas/audience-marketing-service run prisma:validate",
+    "prisma:migrate:dev:audience": "npm --workspace=@event-saas/audience-marketing-service run prisma:migrate:dev",
+    "prisma:migrate:deploy:audience": "npm --workspace=@event-saas/audience-marketing-service run prisma:migrate:deploy",
+    "build:all": "npm run build:contracts && npm run build:identity && npm run build:event && npm run build:ticketing && npm run build:audience",
+    "typecheck:all": "npm run lint && npm run typecheck:event && npm run typecheck:ticketing && npm run typecheck:audience",
+    "test:all": "npm run test && npm run test:event && npm run test:ticketing && npm run test:audience",
     "test:integration:event": "npm --workspace=@event-saas/event-management-service run test:integration",
     "test:integration:cross-service": "node --test test/cross-service/cross-service.integration.test.mjs",
-    "test:integration:all": "npm run test:integration:event && npm run test:integration:ticketing && npm run test:integration:cross-service"
+    "test:integration:all": "npm run test:integration:event && npm run test:integration:ticketing && npm run test:integration:audience && npm run test:integration:cross-service"
   },
   "devDependencies": {
     "@jest/globals": "30.0.0"

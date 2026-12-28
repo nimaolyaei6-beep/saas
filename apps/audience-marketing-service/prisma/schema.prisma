@@ -1,0 +1,141 @@
+generator client {
+  provider        = "prisma-client"
+  output          = "../generated/prisma"
+  previewFeatures = ["partialIndexes"]
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum CampaignChannel {
+  IN_APP
+  SMS_MOCK
+}
+
+enum CampaignStatus {
+  PROCESSING
+  COMPLETED
+  COMPLETED_WITH_ERRORS
+}
+
+enum CampaignRecipientStatus {
+  PENDING
+  SUCCESS
+  FAILED
+}
+
+enum WaitlistStatus {
+  ACTIVE
+  CANCELLED
+}
+
+model AudienceProfile {
+  id              String   @id @default(uuid()) @db.Uuid
+  tenantId        String   @map("tenant_id") @db.Uuid
+  userId          String   @map("user_id") @db.Uuid
+  firstPurchaseAt DateTime @map("first_purchase_at") @db.Timestamptz(6)
+  lastPurchaseAt  DateTime @map("last_purchase_at") @db.Timestamptz(6)
+  purchaseCount   Int      @map("purchase_count")
+  totalSpent      Decimal  @map("total_spent") @db.Decimal(38, 0)
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@unique([tenantId, userId], map: "audience_profiles_tenant_user_key")
+  @@index([tenantId, lastPurchaseAt(sort: Desc)], map: "audience_profiles_tenant_last_purchase_idx")
+  @@index([tenantId, totalSpent(sort: Desc)], map: "audience_profiles_tenant_total_spent_idx")
+  @@index([tenantId, purchaseCount(sort: Desc)], map: "audience_profiles_tenant_purchase_count_idx")
+  @@map("audience_profiles")
+}
+
+model PurchaseHistory {
+  id            String   @id @default(uuid()) @db.Uuid
+  tenantId      String   @map("tenant_id") @db.Uuid
+  userId        String   @map("user_id") @db.Uuid
+  orderId       String   @unique(map: "purchase_history_order_id_key") @map("order_id") @db.Uuid
+  sessionId     String   @map("session_id") @db.Uuid
+  eventId       String   @map("event_id") @db.Uuid
+  eventCategory String   @map("event_category") @db.VarChar(50)
+  eventTitle    String   @map("event_title") @db.VarChar(255)
+  amount        Decimal  @db.Decimal(20, 0)
+  purchasedAt   DateTime @map("purchased_at") @db.Timestamptz(6)
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@index([tenantId, userId, purchasedAt(sort: Desc)], map: "purchase_history_tenant_user_purchased_idx")
+  @@index([tenantId, eventCategory, userId], map: "purchase_history_tenant_category_user_idx")
+  @@map("purchase_history")
+}
+
+model Segment {
+  id          String   @id @default(uuid()) @db.Uuid
+  tenantId    String   @map("tenant_id") @db.Uuid
+  name        String   @db.VarChar(150)
+  description String?  @db.Text
+  rulesJson   Json     @map("rules_json") @db.JsonB
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  campaigns Campaign[]
+
+  @@unique([tenantId, name], map: "segments_tenant_name_key")
+  @@index([tenantId, createdAt(sort: Desc)], map: "segments_tenant_created_at_idx")
+  @@map("segments")
+}
+
+model Campaign {
+  id          String          @id @default(uuid()) @db.Uuid
+  tenantId    String          @map("tenant_id") @db.Uuid
+  segmentId   String          @map("segment_id") @db.Uuid
+  title       String          @db.VarChar(255)
+  message     String          @db.Text
+  channel     CampaignChannel
+  status      CampaignStatus  @default(PROCESSING)
+  createdAt   DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+  startedAt   DateTime        @default(now()) @map("started_at") @db.Timestamptz(6)
+  completedAt DateTime?       @map("completed_at") @db.Timestamptz(6)
+
+  segment    Segment             @relation(fields: [segmentId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  recipients CampaignRecipient[]
+
+  @@index([tenantId, startedAt], map: "campaigns_tenant_started_at_idx")
+  @@index([tenantId, createdAt(sort: Desc)], map: "campaigns_tenant_created_at_idx")
+  @@index([segmentId], map: "campaigns_segment_id_idx")
+  @@map("campaigns")
+}
+
+model CampaignRecipient {
+  campaignId              String                  @map("campaign_id") @db.Uuid
+  userId                  String                  @map("user_id") @db.Uuid
+  status                  CampaignRecipientStatus @default(PENDING)
+  createdAt               DateTime                @default(now()) @map("created_at") @db.Timestamptz(6)
+  requestMessageId        String                  @unique(map: "campaign_recipients_request_message_id_key") @map("request_message_id") @db.Uuid
+  requestPublishedAt      DateTime?               @map("request_published_at") @db.Timestamptz(6)
+  requestPublishAttempts  Int                     @default(0) @map("request_publish_attempts")
+  requestNextPublishAt    DateTime?               @map("request_next_publish_at") @db.Timestamptz(6)
+  requestLastPublishError String?                 @map("request_last_publish_error") @db.Text
+  requestClaimToken       String?                 @map("request_claim_token") @db.Uuid
+  requestClaimExpiresAt   DateTime?               @map("request_claim_expires_at") @db.Timestamptz(6)
+  resultMessageId         String?                 @unique(map: "campaign_recipients_result_message_id_key") @map("result_message_id") @db.Uuid
+  resultReceivedAt        DateTime?               @map("result_received_at") @db.Timestamptz(6)
+
+  campaign Campaign @relation(fields: [campaignId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+
+  @@id([campaignId, userId])
+  @@index([requestNextPublishAt, createdAt], map: "campaign_recipients_outbox_pending_idx", where: raw("request_published_at IS NULL"))
+  @@index([campaignId, status], map: "campaign_recipients_campaign_status_idx")
+  @@map("campaign_recipients")
+}
+
+model WaitlistEntry {
+  sessionId String         @map("session_id") @db.Uuid
+  userId    String         @map("user_id") @db.Uuid
+  tenantId  String         @map("tenant_id") @db.Uuid
+  status    WaitlistStatus @default(ACTIVE)
+  createdAt DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime       @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@id([sessionId, userId])
+  @@index([tenantId, sessionId, status, createdAt], map: "waitlist_entries_tenant_session_status_idx")
+  @@index([userId, status], map: "waitlist_entries_user_status_idx")
+  @@map("waitlist_entries")
+}

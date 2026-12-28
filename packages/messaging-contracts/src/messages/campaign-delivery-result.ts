@@ -2,7 +2,12 @@ import { z } from 'zod';
 import { MESSAGE_TYPES, ROUTING_KEYS, SERVICE_NAMES } from '../constants.js';
 import { createMessageEnvelopeSchema, isoUtcTimestampSchema, type MessageEnvelope } from '../envelope.js';
 
-export const campaignDeliveryStatusSchema = z.enum(['SENT', 'DELIVERED', 'FAILED']);
+export const campaignDeliveryStatusSchema = z.enum([
+  'SENT',
+  'DELIVERED',
+  'SUCCESS',
+  'FAILED',
+]);
 export type CampaignDeliveryStatus = z.infer<typeof campaignDeliveryStatusSchema>;
 
 export const campaignDeliveryResultDataSchema = z
