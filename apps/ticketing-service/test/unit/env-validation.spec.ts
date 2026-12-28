@@ -89,5 +89,17 @@ describe('ticketing env validation', () => {
         SWAGGER_ENABLED: 'maybe',
       }),
     ).toThrow(/SWAGGER_ENABLED/);
+
+    const devBase: Record<string, unknown> = { ...baseValidEnv };
+    delete devBase.SWAGGER_ENABLED;
+    expect(validateEnv(devBase).SWAGGER_ENABLED).toBe(true);
+
+    const prodBase: Record<string, unknown> = {
+      ...devBase,
+      NODE_ENV: 'production',
+      JWT_SECRET: 'ab7f8e9d0c1b2a3f4e5d6c7b8a9f0e1d2c3b4a5f6e7d8c9b',
+      INTERNAL_SERVICE_KEY: 'fe9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e1d0c9b8a7f',
+    };
+    expect(validateEnv(prodBase).SWAGGER_ENABLED).toBe(false);
   });
 });

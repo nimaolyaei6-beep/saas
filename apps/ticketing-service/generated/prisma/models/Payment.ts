@@ -50,6 +50,8 @@ export type PaymentMinAggregateOutputType = {
   orderPaidPublishAttempts: number | null
   orderPaidNextPublishAt: Date | null
   orderPaidLastError: string | null
+  orderPaidClaimToken: string | null
+  orderPaidClaimExpiresAt: Date | null
 }
 
 export type PaymentMaxAggregateOutputType = {
@@ -66,6 +68,8 @@ export type PaymentMaxAggregateOutputType = {
   orderPaidPublishAttempts: number | null
   orderPaidNextPublishAt: Date | null
   orderPaidLastError: string | null
+  orderPaidClaimToken: string | null
+  orderPaidClaimExpiresAt: Date | null
 }
 
 export type PaymentCountAggregateOutputType = {
@@ -82,6 +86,8 @@ export type PaymentCountAggregateOutputType = {
   orderPaidPublishAttempts: number
   orderPaidNextPublishAt: number
   orderPaidLastError: number
+  orderPaidClaimToken: number
+  orderPaidClaimExpiresAt: number
   _all: number
 }
 
@@ -110,6 +116,8 @@ export type PaymentMinAggregateInputType = {
   orderPaidPublishAttempts?: true
   orderPaidNextPublishAt?: true
   orderPaidLastError?: true
+  orderPaidClaimToken?: true
+  orderPaidClaimExpiresAt?: true
 }
 
 export type PaymentMaxAggregateInputType = {
@@ -126,6 +134,8 @@ export type PaymentMaxAggregateInputType = {
   orderPaidPublishAttempts?: true
   orderPaidNextPublishAt?: true
   orderPaidLastError?: true
+  orderPaidClaimToken?: true
+  orderPaidClaimExpiresAt?: true
 }
 
 export type PaymentCountAggregateInputType = {
@@ -142,6 +152,8 @@ export type PaymentCountAggregateInputType = {
   orderPaidPublishAttempts?: true
   orderPaidNextPublishAt?: true
   orderPaidLastError?: true
+  orderPaidClaimToken?: true
+  orderPaidClaimExpiresAt?: true
   _all?: true
 }
 
@@ -245,6 +257,8 @@ export type PaymentGroupByOutputType = {
   orderPaidPublishAttempts: number
   orderPaidNextPublishAt: Date | null
   orderPaidLastError: string | null
+  orderPaidClaimToken: string | null
+  orderPaidClaimExpiresAt: Date | null
   _count: PaymentCountAggregateOutputType | null
   _avg: PaymentAvgAggregateOutputType | null
   _sum: PaymentSumAggregateOutputType | null
@@ -284,6 +298,8 @@ export type PaymentWhereInput = {
   orderPaidPublishAttempts?: Prisma.IntFilter<"Payment"> | number
   orderPaidNextPublishAt?: Prisma.DateTimeNullableFilter<"Payment"> | Date | string | null
   orderPaidLastError?: Prisma.StringNullableFilter<"Payment"> | string | null
+  orderPaidClaimToken?: Prisma.UuidNullableFilter<"Payment"> | string | null
+  orderPaidClaimExpiresAt?: Prisma.DateTimeNullableFilter<"Payment"> | Date | string | null
   order?: Prisma.XOR<Prisma.OrderScalarRelationFilter, Prisma.OrderWhereInput>
 }
 
@@ -301,6 +317,8 @@ export type PaymentOrderByWithRelationInput = {
   orderPaidPublishAttempts?: Prisma.SortOrder
   orderPaidNextPublishAt?: Prisma.SortOrderInput | Prisma.SortOrder
   orderPaidLastError?: Prisma.SortOrderInput | Prisma.SortOrder
+  orderPaidClaimToken?: Prisma.SortOrderInput | Prisma.SortOrder
+  orderPaidClaimExpiresAt?: Prisma.SortOrderInput | Prisma.SortOrder
   order?: Prisma.OrderOrderByWithRelationInput
 }
 
@@ -321,6 +339,8 @@ export type PaymentWhereUniqueInput = Prisma.AtLeast<{
   orderPaidPublishAttempts?: Prisma.IntFilter<"Payment"> | number
   orderPaidNextPublishAt?: Prisma.DateTimeNullableFilter<"Payment"> | Date | string | null
   orderPaidLastError?: Prisma.StringNullableFilter<"Payment"> | string | null
+  orderPaidClaimToken?: Prisma.UuidNullableFilter<"Payment"> | string | null
+  orderPaidClaimExpiresAt?: Prisma.DateTimeNullableFilter<"Payment"> | Date | string | null
   order?: Prisma.XOR<Prisma.OrderScalarRelationFilter, Prisma.OrderWhereInput>
 }, "id" | "transactionRef" | "orderPaidMessageId">
 
@@ -338,6 +358,8 @@ export type PaymentOrderByWithAggregationInput = {
   orderPaidPublishAttempts?: Prisma.SortOrder
   orderPaidNextPublishAt?: Prisma.SortOrderInput | Prisma.SortOrder
   orderPaidLastError?: Prisma.SortOrderInput | Prisma.SortOrder
+  orderPaidClaimToken?: Prisma.SortOrderInput | Prisma.SortOrder
+  orderPaidClaimExpiresAt?: Prisma.SortOrderInput | Prisma.SortOrder
   _count?: Prisma.PaymentCountOrderByAggregateInput
   _avg?: Prisma.PaymentAvgOrderByAggregateInput
   _max?: Prisma.PaymentMaxOrderByAggregateInput
@@ -362,6 +384,8 @@ export type PaymentScalarWhereWithAggregatesInput = {
   orderPaidPublishAttempts?: Prisma.IntWithAggregatesFilter<"Payment"> | number
   orderPaidNextPublishAt?: Prisma.DateTimeNullableWithAggregatesFilter<"Payment"> | Date | string | null
   orderPaidLastError?: Prisma.StringNullableWithAggregatesFilter<"Payment"> | string | null
+  orderPaidClaimToken?: Prisma.UuidNullableWithAggregatesFilter<"Payment"> | string | null
+  orderPaidClaimExpiresAt?: Prisma.DateTimeNullableWithAggregatesFilter<"Payment"> | Date | string | null
 }
 
 export type PaymentCreateInput = {
@@ -377,6 +401,8 @@ export type PaymentCreateInput = {
   orderPaidPublishAttempts?: number
   orderPaidNextPublishAt?: Date | string | null
   orderPaidLastError?: string | null
+  orderPaidClaimToken?: string | null
+  orderPaidClaimExpiresAt?: Date | string | null
   order: Prisma.OrderCreateNestedOneWithoutPaymentsInput
 }
 
@@ -394,6 +420,8 @@ export type PaymentUncheckedCreateInput = {
   orderPaidPublishAttempts?: number
   orderPaidNextPublishAt?: Date | string | null
   orderPaidLastError?: string | null
+  orderPaidClaimToken?: string | null
+  orderPaidClaimExpiresAt?: Date | string | null
 }
 
 export type PaymentUpdateInput = {
@@ -409,6 +437,8 @@ export type PaymentUpdateInput = {
   orderPaidPublishAttempts?: Prisma.IntFieldUpdateOperationsInput | number
   orderPaidNextPublishAt?: Prisma.NullableDateTimeFieldUpdateOperationsInput | Date | string | null
   orderPaidLastError?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
+  orderPaidClaimToken?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
+  orderPaidClaimExpiresAt?: Prisma.NullableDateTimeFieldUpdateOperationsInput | Date | string | null
   order?: Prisma.OrderUpdateOneRequiredWithoutPaymentsNestedInput
 }
 
@@ -426,6 +456,8 @@ export type PaymentUncheckedUpdateInput = {
   orderPaidPublishAttempts?: Prisma.IntFieldUpdateOperationsInput | number
   orderPaidNextPublishAt?: Prisma.NullableDateTimeFieldUpdateOperationsInput | Date | string | null
   orderPaidLastError?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
+  orderPaidClaimToken?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
+  orderPaidClaimExpiresAt?: Prisma.NullableDateTimeFieldUpdateOperationsInput | Date | string | null
 }
 
 export type PaymentCreateManyInput = {
@@ -442,6 +474,8 @@ export type PaymentCreateManyInput = {
   orderPaidPublishAttempts?: number
   orderPaidNextPublishAt?: Date | string | null
   orderPaidLastError?: string | null
+  orderPaidClaimToken?: string | null
+  orderPaidClaimExpiresAt?: Date | string | null
 }
 
 export type PaymentUpdateManyMutationInput = {
@@ -457,6 +491,8 @@ export type PaymentUpdateManyMutationInput = {
   orderPaidPublishAttempts?: Prisma.IntFieldUpdateOperationsInput | number
   orderPaidNextPublishAt?: Prisma.NullableDateTimeFieldUpdateOperationsInput | Date | string | null
   orderPaidLastError?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
+  orderPaidClaimToken?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
+  orderPaidClaimExpiresAt?: Prisma.NullableDateTimeFieldUpdateOperationsInput | Date | string | null
 }
 
 export type PaymentUncheckedUpdateManyInput = {
@@ -473,6 +509,8 @@ export type PaymentUncheckedUpdateManyInput = {
   orderPaidPublishAttempts?: Prisma.IntFieldUpdateOperationsInput | number
   orderPaidNextPublishAt?: Prisma.NullableDateTimeFieldUpdateOperationsInput | Date | string | null
   orderPaidLastError?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
+  orderPaidClaimToken?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
+  orderPaidClaimExpiresAt?: Prisma.NullableDateTimeFieldUpdateOperationsInput | Date | string | null
 }
 
 export type PaymentListRelationFilter = {
@@ -499,6 +537,8 @@ export type PaymentCountOrderByAggregateInput = {
   orderPaidPublishAttempts?: Prisma.SortOrder
   orderPaidNextPublishAt?: Prisma.SortOrder
   orderPaidLastError?: Prisma.SortOrder
+  orderPaidClaimToken?: Prisma.SortOrder
+  orderPaidClaimExpiresAt?: Prisma.SortOrder
 }
 
 export type PaymentAvgOrderByAggregateInput = {
@@ -520,6 +560,8 @@ export type PaymentMaxOrderByAggregateInput = {
   orderPaidPublishAttempts?: Prisma.SortOrder
   orderPaidNextPublishAt?: Prisma.SortOrder
   orderPaidLastError?: Prisma.SortOrder
+  orderPaidClaimToken?: Prisma.SortOrder
+  orderPaidClaimExpiresAt?: Prisma.SortOrder
 }
 
 export type PaymentMinOrderByAggregateInput = {
@@ -536,6 +578,8 @@ export type PaymentMinOrderByAggregateInput = {
   orderPaidPublishAttempts?: Prisma.SortOrder
   orderPaidNextPublishAt?: Prisma.SortOrder
   orderPaidLastError?: Prisma.SortOrder
+  orderPaidClaimToken?: Prisma.SortOrder
+  orderPaidClaimExpiresAt?: Prisma.SortOrder
 }
 
 export type PaymentSumOrderByAggregateInput = {
@@ -602,6 +646,8 @@ export type PaymentCreateWithoutOrderInput = {
   orderPaidPublishAttempts?: number
   orderPaidNextPublishAt?: Date | string | null
   orderPaidLastError?: string | null
+  orderPaidClaimToken?: string | null
+  orderPaidClaimExpiresAt?: Date | string | null
 }
 
 export type PaymentUncheckedCreateWithoutOrderInput = {
@@ -617,6 +663,8 @@ export type PaymentUncheckedCreateWithoutOrderInput = {
   orderPaidPublishAttempts?: number
   orderPaidNextPublishAt?: Date | string | null
   orderPaidLastError?: string | null
+  orderPaidClaimToken?: string | null
+  orderPaidClaimExpiresAt?: Date | string | null
 }
 
 export type PaymentCreateOrConnectWithoutOrderInput = {
@@ -662,6 +710,8 @@ export type PaymentScalarWhereInput = {
   orderPaidPublishAttempts?: Prisma.IntFilter<"Payment"> | number
   orderPaidNextPublishAt?: Prisma.DateTimeNullableFilter<"Payment"> | Date | string | null
   orderPaidLastError?: Prisma.StringNullableFilter<"Payment"> | string | null
+  orderPaidClaimToken?: Prisma.UuidNullableFilter<"Payment"> | string | null
+  orderPaidClaimExpiresAt?: Prisma.DateTimeNullableFilter<"Payment"> | Date | string | null
 }
 
 export type PaymentCreateManyOrderInput = {
@@ -677,6 +727,8 @@ export type PaymentCreateManyOrderInput = {
   orderPaidPublishAttempts?: number
   orderPaidNextPublishAt?: Date | string | null
   orderPaidLastError?: string | null
+  orderPaidClaimToken?: string | null
+  orderPaidClaimExpiresAt?: Date | string | null
 }
 
 export type PaymentUpdateWithoutOrderInput = {
@@ -692,6 +744,8 @@ export type PaymentUpdateWithoutOrderInput = {
   orderPaidPublishAttempts?: Prisma.IntFieldUpdateOperationsInput | number
   orderPaidNextPublishAt?: Prisma.NullableDateTimeFieldUpdateOperationsInput | Date | string | null
   orderPaidLastError?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
+  orderPaidClaimToken?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
+  orderPaidClaimExpiresAt?: Prisma.NullableDateTimeFieldUpdateOperationsInput | Date | string | null
 }
 
 export type PaymentUncheckedUpdateWithoutOrderInput = {
@@ -707,6 +761,8 @@ export type PaymentUncheckedUpdateWithoutOrderInput = {
   orderPaidPublishAttempts?: Prisma.IntFieldUpdateOperationsInput | number
   orderPaidNextPublishAt?: Prisma.NullableDateTimeFieldUpdateOperationsInput | Date | string | null
   orderPaidLastError?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
+  orderPaidClaimToken?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
+  orderPaidClaimExpiresAt?: Prisma.NullableDateTimeFieldUpdateOperationsInput | Date | string | null
 }
 
 export type PaymentUncheckedUpdateManyWithoutOrderInput = {
@@ -722,6 +778,8 @@ export type PaymentUncheckedUpdateManyWithoutOrderInput = {
   orderPaidPublishAttempts?: Prisma.IntFieldUpdateOperationsInput | number
   orderPaidNextPublishAt?: Prisma.NullableDateTimeFieldUpdateOperationsInput | Date | string | null
   orderPaidLastError?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
+  orderPaidClaimToken?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
+  orderPaidClaimExpiresAt?: Prisma.NullableDateTimeFieldUpdateOperationsInput | Date | string | null
 }
 
 
@@ -740,6 +798,8 @@ export type PaymentSelect<ExtArgs extends runtime.Types.Extensions.InternalArgs 
   orderPaidPublishAttempts?: boolean
   orderPaidNextPublishAt?: boolean
   orderPaidLastError?: boolean
+  orderPaidClaimToken?: boolean
+  orderPaidClaimExpiresAt?: boolean
   order?: boolean | Prisma.OrderDefaultArgs<ExtArgs>
 }, ExtArgs["result"]["payment"]>
 
@@ -757,6 +817,8 @@ export type PaymentSelectCreateManyAndReturn<ExtArgs extends runtime.Types.Exten
   orderPaidPublishAttempts?: boolean
   orderPaidNextPublishAt?: boolean
   orderPaidLastError?: boolean
+  orderPaidClaimToken?: boolean
+  orderPaidClaimExpiresAt?: boolean
   order?: boolean | Prisma.OrderDefaultArgs<ExtArgs>
 }, ExtArgs["result"]["payment"]>
 
@@ -774,6 +836,8 @@ export type PaymentSelectUpdateManyAndReturn<ExtArgs extends runtime.Types.Exten
   orderPaidPublishAttempts?: boolean
   orderPaidNextPublishAt?: boolean
   orderPaidLastError?: boolean
+  orderPaidClaimToken?: boolean
+  orderPaidClaimExpiresAt?: boolean
   order?: boolean | Prisma.OrderDefaultArgs<ExtArgs>
 }, ExtArgs["result"]["payment"]>
 
@@ -791,9 +855,11 @@ export type PaymentSelectScalar = {
   orderPaidPublishAttempts?: boolean
   orderPaidNextPublishAt?: boolean
   orderPaidLastError?: boolean
+  orderPaidClaimToken?: boolean
+  orderPaidClaimExpiresAt?: boolean
 }
 
-export type PaymentOmit<ExtArgs extends runtime.Types.Extensions.InternalArgs = runtime.Types.Extensions.DefaultArgs> = runtime.Types.Extensions.GetOmit<"id" | "orderId" | "amount" | "status" | "transactionRef" | "failureReason" | "createdAt" | "paidAt" | "orderPaidMessageId" | "orderPaidPublishedAt" | "orderPaidPublishAttempts" | "orderPaidNextPublishAt" | "orderPaidLastError", ExtArgs["result"]["payment"]>
+export type PaymentOmit<ExtArgs extends runtime.Types.Extensions.InternalArgs = runtime.Types.Extensions.DefaultArgs> = runtime.Types.Extensions.GetOmit<"id" | "orderId" | "amount" | "status" | "transactionRef" | "failureReason" | "createdAt" | "paidAt" | "orderPaidMessageId" | "orderPaidPublishedAt" | "orderPaidPublishAttempts" | "orderPaidNextPublishAt" | "orderPaidLastError" | "orderPaidClaimToken" | "orderPaidClaimExpiresAt", ExtArgs["result"]["payment"]>
 export type PaymentInclude<ExtArgs extends runtime.Types.Extensions.InternalArgs = runtime.Types.Extensions.DefaultArgs> = {
   order?: boolean | Prisma.OrderDefaultArgs<ExtArgs>
 }
@@ -823,6 +889,8 @@ export type $PaymentPayload<ExtArgs extends runtime.Types.Extensions.InternalArg
     orderPaidPublishAttempts: number
     orderPaidNextPublishAt: Date | null
     orderPaidLastError: string | null
+    orderPaidClaimToken: string | null
+    orderPaidClaimExpiresAt: Date | null
   }, ExtArgs["result"]["payment"]>
   composites: {}
 }
@@ -1260,6 +1328,8 @@ export interface PaymentFieldRefs {
   readonly orderPaidPublishAttempts: Prisma.FieldRef<"Payment", 'Int'>
   readonly orderPaidNextPublishAt: Prisma.FieldRef<"Payment", 'DateTime'>
   readonly orderPaidLastError: Prisma.FieldRef<"Payment", 'String'>
+  readonly orderPaidClaimToken: Prisma.FieldRef<"Payment", 'String'>
+  readonly orderPaidClaimExpiresAt: Prisma.FieldRef<"Payment", 'DateTime'>
 }
     
 

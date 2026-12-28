@@ -196,6 +196,7 @@ describe('Event Management ↔ Ticketing integration', () => {
       retireSessionInventory: jest.fn(),
     } as unknown as TicketingClientService;
 
+    let capturedClaimToken: string | null = null;
     const tx1 = {
       $queryRaw: jest
         .fn<() => Promise<unknown>>()
@@ -211,23 +212,33 @@ describe('Event Management ↔ Ticketing integration', () => {
         findMany: jest.fn(async () => [{ id: SEAT_ID, rowLabel: 'A', seatNumber: 1 }]),
       },
       session: {
-        create: jest.fn(async ({ data }: { data: Record<string, unknown> }) => ({
-          id: data.id,
-          eventId: EVENT_ID,
-          venueId: VENUE_ID,
-          timeSlotId: SLOT_ID,
-          sessionDate: new Date('2026-12-30T00:00:00.000Z'),
-          ticketPrice: 50000n,
-          status: 'SCHEDULED',
-          pendingOperation: data.pendingOperation ?? null,
-          createdAt: new Date(),
-          updatedAt: new Date(),
-        })),
+        create: jest.fn(async ({ data }: { data: Record<string, unknown> }) => {
+          capturedClaimToken =
+            typeof data.pendingOperationClaimToken === 'string'
+              ? data.pendingOperationClaimToken
+              : null;
+          return {
+            id: data.id,
+            eventId: EVENT_ID,
+            venueId: VENUE_ID,
+            timeSlotId: SLOT_ID,
+            sessionDate: new Date('2026-12-30T00:00:00.000Z'),
+            ticketPrice: 50000n,
+            status: 'SCHEDULED',
+            pendingOperation: data.pendingOperation ?? null,
+            createdAt: new Date(),
+            updatedAt: new Date(),
+          };
+        }),
       },
     };
     const tx2 = {
       $queryRaw: jest.fn(async () => [
-        { pending_operation: 'INIT_INVENTORY', pending_operation_attempts: 0 },
+        {
+          pending_operation: 'INIT_INVENTORY',
+          pending_operation_attempts: 0,
+          pending_operation_claim_token: capturedClaimToken,
+        },
       ]),
       session: { update: recordFailureUpdate },
     };

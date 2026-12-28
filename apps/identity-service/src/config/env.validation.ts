@@ -1,3 +1,5 @@
+import { randomBytes } from 'node:crypto';
+
 export interface AppEnvConfig {
   NODE_ENV: 'development' | 'production' | 'test';
   IDENTITY_PORT: number;
@@ -43,7 +45,7 @@ function parsePositiveInt(raw: unknown, fallback: number, name: string): number 
   return parsed;
 }
 
-function parseBoolean(raw: unknown, fallback: boolean): boolean {
+function parseBooleanStrict(raw: unknown, fallback: boolean, name: string): boolean {
   if (raw === undefined || raw === null || raw === '') {
     return fallback;
   }
@@ -54,7 +56,7 @@ function parseBoolean(raw: unknown, fallback: boolean): boolean {
   if (normalized === 'false' || normalized === '0') {
     return false;
   }
-  return fallback;
+  throw new Error(`Environment variable ${name} must be a boolean (true/false/1/0).`);
 }
 
 /**
@@ -120,36 +122,63 @@ export function validateEnv(rawEnv: Record<string, unknown>): AppEnvConfig {
 
   const dbUrl = resolveIdentityDatabaseUrl(rawEnv);
   if (!dbUrl) {
-    errors.push(
-      'IDENTITY_DATABASE_URL (or POSTGRES_HOST, POSTGRES_USER, POSTGRES_PASSWORD, POSTGRES_DB) is required.',
-    );
+    if (nodeEnv === 'production') {
+      errors.push(
+        'IDENTITY_DATABASE_URL (or POSTGRES_HOST, POSTGRES_USER, POSTGRES_PASSWORD, POSTGRES_DB) is required.',
+      );
+    } else {
+      console.warn(
+        '[identity-service] IDENTITY_DATABASE_URL not set — running in offline database mode.',
+      );
+    }
   } else if (!isValidPostgresUrl(dbUrl)) {
     errors.push('IDENTITY_DATABASE_URL must be a valid PostgreSQL connection URL.');
   }
 
-  const jwtSecret = typeof rawEnv.JWT_SECRET === 'string' ? rawEnv.JWT_SECRET.trim() : '';
+  let jwtSecret = typeof rawEnv.JWT_SECRET === 'string' ? rawEnv.JWT_SECRET.trim() : '';
   if (!jwtSecret) {
-    errors.push('JWT_SECRET is required.');
+    if (nodeEnv === 'production') {
+      errors.push('JWT_SECRET is required.');
+    } else {
+      jwtSecret = randomBytes(32).toString('hex');
+      console.warn(
+        '[identity-service] JWT_SECRET not set — generated an ephemeral development secret.',
+      );
+    }
   } else if (nodeEnv === 'production' && isWeakSecret(jwtSecret)) {
     errors.push('JWT_SECRET must be at least 32 characters and not a placeholder in production.');
   } else if (jwtSecret.length < 16) {
     errors.push('JWT_SECRET must be at least 16 characters long.');
   }
 
-  const internalServiceKey = typeof rawEnv.INTERNAL_SERVICE_KEY === 'string'
+  let internalServiceKey = typeof rawEnv.INTERNAL_SERVICE_KEY === 'string'
     ? rawEnv.INTERNAL_SERVICE_KEY.trim()
     : '';
   if (!internalServiceKey) {
-    errors.push('INTERNAL_SERVICE_KEY is required.');
+    if (nodeEnv === 'production') {
+      errors.push('INTERNAL_SERVICE_KEY is required.');
+    } else {
+      internalServiceKey = randomBytes(32).toString('hex');
+      console.warn(
+        '[identity-service] INTERNAL_SERVICE_KEY not set — generated an ephemeral development key.',
+      );
+    }
   } else if (nodeEnv === 'production' && isWeakSecret(internalServiceKey)) {
     errors.push('INTERNAL_SERVICE_KEY must be at least 32 characters and not a placeholder in production.');
   } else if (internalServiceKey.length < 16) {
     errors.push('INTERNAL_SERVICE_KEY must be at least 16 characters long.');
   }
 
-  const port = parsePositiveInt(rawEnv.IDENTITY_PORT, 3001, 'IDENTITY_PORT');
+  const hasExplicitPort =
+    rawEnv.PORT !== undefined && rawEnv.PORT !== null && String(rawEnv.PORT).trim() !== '';
+  const portVarName = hasExplicitPort ? 'PORT' : 'IDENTITY_PORT';
+  const port = parsePositiveInt(
+    hasExplicitPort ? rawEnv.PORT : rawEnv.IDENTITY_PORT,
+    3000,
+    portVarName,
+  );
   if (port > 65535) {
-    errors.push('IDENTITY_PORT must be between 1 and 65535.');
+    errors.push(`${portVarName} must be between 1 and 65535.`);
   }
 
   const jwtAccessExpiresMinutes = parsePositiveInt(
@@ -178,7 +207,11 @@ export function validateEnv(rawEnv: Record<string, unknown>): AppEnvConfig {
     ? corsRaw.split(',').map((origin) => origin.trim()).filter((origin) => origin.length > 0 && origin !== '*')
     : [];
 
-  const swaggerEnabled = parseBoolean(rawEnv.SWAGGER_ENABLED, nodeEnv !== 'production');
+  const swaggerEnabled = parseBooleanStrict(
+    rawEnv.SWAGGER_ENABLED,
+    nodeEnv !== 'production',
+    'SWAGGER_ENABLED',
+  );
   const subscriptionExpirationCron =
     typeof rawEnv.SUBSCRIPTION_EXPIRATION_CRON === 'string' && rawEnv.SUBSCRIPTION_EXPIRATION_CRON.trim()
       ? rawEnv.SUBSCRIPTION_EXPIRATION_CRON.trim()

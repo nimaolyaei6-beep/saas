@@ -1,6 +1,7 @@
 generator client {
-  provider = "prisma-client"
-  output   = "../generated/prisma"
+  provider        = "prisma-client"
+  output          = "../generated/prisma"
+  previewFeatures = ["partialIndexes"]
 }
 
 datasource db {
@@ -77,6 +78,8 @@ model TenantMember {
 
   @@id([tenantId, userId])
   @@index([userId], map: "tenant_members_user_id_idx")
+  @@unique([tenantId], map: "tenant_members_one_owner_per_tenant", where: raw("(role = 'OWNER')"))
+  @@unique([tenantId], map: "tenant_members_one_manager_per_tenant", where: raw("(role = 'MANAGER')"))
   @@map("tenant_members")
 }
 
@@ -107,5 +110,6 @@ model Subscription {
 
   @@index([tenantId], map: "subscriptions_tenant_id_idx")
   @@index([planId], map: "subscriptions_plan_id_idx")
+  @@unique([tenantId], map: "subscriptions_one_active_per_tenant", where: raw("(status = 'ACTIVE')"))
   @@map("subscriptions")
 }

@@ -19,7 +19,13 @@ async function bootstrap(): Promise<void> {
   const swaggerEnabled = configService.get('SWAGGER_ENABLED', { infer: true });
 
   app.enableShutdownHooks();
-  app.use(helmet());
+  app.use(
+    helmet({
+      contentSecurityPolicy: false,
+      crossOriginEmbedderPolicy: false,
+      frameguard: false,
+    }),
+  );
 
   app.enableCors({
     origin: corsOrigins.length > 0 ? corsOrigins : false,
@@ -65,6 +71,19 @@ async function bootstrap(): Promise<void> {
       swaggerOptions: { persistAuthorization: true },
     });
   }
+
+  const httpInstance = app.getHttpAdapter().getInstance();
+  httpInstance.get('/', (_req: unknown, res: { redirect: (code: number, url: string) => void; json: (body: Record<string, string>) => void }) => {
+    if (swaggerEnabled) {
+      res.redirect(302, '/docs');
+      return;
+    }
+    res.json({
+      status: 'ok',
+      service: 'identity-service',
+      health: '/health',
+    });
+  });
 
   await app.listen(port, '0.0.0.0');
   const logger = new Logger('Bootstrap');

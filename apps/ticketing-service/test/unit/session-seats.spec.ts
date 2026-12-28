@@ -266,4 +266,27 @@ describe('SessionSeatsService', () => {
     });
     expect(prisma.$transaction).not.toHaveBeenCalled();
   });
+
+  it('validates SeatSnapshotDto.seatNumber against PostgreSQL INT4 upper bound', async () => {
+    const { plainToInstance } = await import('class-transformer');
+    const { validate } = await import('class-validator');
+    const { MAX_PG_INTEGER, SeatSnapshotDto } = await import(
+      '../../src/session-seats/dto/session-seat.dto.js'
+    );
+
+    const validDto = plainToInstance(SeatSnapshotDto, {
+      seatId: SEAT_1,
+      rowLabel: 'A',
+      seatNumber: MAX_PG_INTEGER,
+    });
+    expect(await validate(validDto)).toHaveLength(0);
+
+    const overflowDto = plainToInstance(SeatSnapshotDto, {
+      seatId: SEAT_1,
+      rowLabel: 'A',
+      seatNumber: MAX_PG_INTEGER + 1,
+    });
+    const errors = await validate(overflowDto);
+    expect(errors.some((e) => e.property === 'seatNumber')).toBe(true);
+  });
 });

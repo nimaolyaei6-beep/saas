@@ -23,11 +23,20 @@ export class HealthController {
       res.status(HttpStatus.SERVICE_UNAVAILABLE);
     }
 
-    return {
+    const body: Record<string, unknown> = {
       status,
       service: 'ticketing-service',
       database: dbReady ? 'up' : 'down',
       timestamp: new Date().toISOString(),
     };
+
+    if (dbReady && process.env.NODE_ENV === 'test') {
+      const databaseName = await this.prisma.getDatabaseName();
+      if (databaseName) {
+        body.databaseName = databaseName;
+      }
+    }
+
+    return body;
   }
 }

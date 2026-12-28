@@ -145,6 +145,7 @@ describe('SessionsService & Event aggregate lifecycle', () => {
       retireSessionInventory: jest.fn(),
     } as unknown as TicketingClientService;
 
+    let capturedInitToken: string | null = null;
     const tx1 = {
       $queryRaw: jest
         .fn<() => Promise<unknown>>()
@@ -160,7 +161,8 @@ describe('SessionsService & Event aggregate lifecycle', () => {
         findMany: jest.fn(async () => [{ id: SEAT_ID, rowLabel: 'A', seatNumber: 1 }]),
       },
       session: {
-        create: jest.fn(async () => {
+        create: jest.fn(async ({ data }: { data: { pendingOperationClaimToken?: string } }) => {
+          capturedInitToken = data.pendingOperationClaimToken ?? null;
           callOrder.push('tx1.createPendingInit');
           return makeSessionRow({ pendingOperation: 'INIT_INVENTORY' });
         }),
@@ -172,7 +174,7 @@ describe('SessionsService & Event aggregate lifecycle', () => {
         .mockResolvedValueOnce([
           { id: EVENT_ID, tenant_id: TENANT_ID, status: 'PUBLISHED', pending_operation: null },
         ])
-        .mockResolvedValueOnce([
+        .mockImplementationOnce(async () => [
           {
             id: SESSION_ID,
             event_id: EVENT_ID,
@@ -181,6 +183,8 @@ describe('SessionsService & Event aggregate lifecycle', () => {
             status: 'SCHEDULED',
             pending_operation: 'INIT_INVENTORY',
             pending_operation_attempts: 0,
+            pending_operation_claim_token: capturedInitToken,
+            pending_operation_lease_expires_at: null,
           },
         ]),
       session: {
@@ -437,6 +441,7 @@ describe('SessionsService & Event aggregate lifecycle', () => {
       retireSessionInventory: jest.fn(),
     } as unknown as TicketingClientService;
 
+    let capturedCancelToken: string | null = null;
     const tx1 = {
       $queryRaw: jest
         .fn<() => Promise<unknown>>()
@@ -452,12 +457,15 @@ describe('SessionsService & Event aggregate lifecycle', () => {
             status: 'SCHEDULED',
             pending_operation: null,
             pending_operation_attempts: 0,
+            pending_operation_claim_token: null,
+            pending_operation_lease_expires_at: null,
           },
         ]),
       seat: { findMany: jest.fn(async () => [{ id: SEAT_ID, rowLabel: 'A', seatNumber: 1 }]) },
       session: {
         findFirst: jest.fn(async () => ({ eventId: EVENT_ID })),
-        update: jest.fn(async () => {
+        update: jest.fn(async ({ data }: { data: { pendingOperationClaimToken?: string } }) => {
+          capturedCancelToken = data.pendingOperationClaimToken ?? null;
           callOrder.push('tx1.markPendingCancel');
           return makeSessionRow({ pendingOperation: 'CANCEL' });
         }),
@@ -469,7 +477,7 @@ describe('SessionsService & Event aggregate lifecycle', () => {
         .mockResolvedValueOnce([
           { id: EVENT_ID, tenant_id: TENANT_ID, status: 'PUBLISHED', pending_operation: null },
         ])
-        .mockResolvedValueOnce([
+        .mockImplementationOnce(async () => [
           {
             id: SESSION_ID,
             event_id: EVENT_ID,
@@ -478,6 +486,8 @@ describe('SessionsService & Event aggregate lifecycle', () => {
             status: 'SCHEDULED',
             pending_operation: 'CANCEL',
             pending_operation_attempts: 0,
+            pending_operation_claim_token: capturedCancelToken,
+            pending_operation_lease_expires_at: null,
           },
         ]),
       session: {
@@ -517,6 +527,7 @@ describe('SessionsService & Event aggregate lifecycle', () => {
   });
 
   it('reconciles parent PUBLISHED event to CANCELLED when all sessions cancelled and COMPLETED when at least one completed', async () => {
+    let capturedCancelToken: string | null = null;
     const cancelTx1 = {
       $queryRaw: jest
         .fn<() => Promise<unknown>>()
@@ -532,12 +543,17 @@ describe('SessionsService & Event aggregate lifecycle', () => {
             status: 'SCHEDULED',
             pending_operation: null,
             pending_operation_attempts: 0,
+            pending_operation_claim_token: null,
+            pending_operation_lease_expires_at: null,
           },
         ]),
       seat: { findMany: jest.fn(async () => [{ id: SEAT_ID, rowLabel: 'A', seatNumber: 1 }]) },
       session: {
         findFirst: jest.fn(async () => ({ eventId: EVENT_ID })),
-        update: jest.fn(async () => makeSessionRow({ pendingOperation: 'CANCEL' })),
+        update: jest.fn(async ({ data }: { data: { pendingOperationClaimToken?: string } }) => {
+          capturedCancelToken = data.pendingOperationClaimToken ?? null;
+          return makeSessionRow({ pendingOperation: 'CANCEL' });
+        }),
       },
     };
     const cancelTx2 = {
@@ -546,7 +562,7 @@ describe('SessionsService & Event aggregate lifecycle', () => {
         .mockResolvedValueOnce([
           { id: EVENT_ID, tenant_id: TENANT_ID, status: 'PUBLISHED', pending_operation: null },
         ])
-        .mockResolvedValueOnce([
+        .mockImplementationOnce(async () => [
           {
             id: SESSION_ID,
             event_id: EVENT_ID,
@@ -555,6 +571,8 @@ describe('SessionsService & Event aggregate lifecycle', () => {
             status: 'SCHEDULED',
             pending_operation: 'CANCEL',
             pending_operation_attempts: 0,
+            pending_operation_claim_token: capturedCancelToken,
+            pending_operation_lease_expires_at: null,
           },
         ]),
       session: {
@@ -573,6 +591,7 @@ describe('SessionsService & Event aggregate lifecycle', () => {
       data: { status: 'CANCELLED' },
     });
 
+    let capturedCompleteToken: string | null = null;
     const completeTx1 = {
       $queryRaw: jest
         .fn<() => Promise<unknown>>()
@@ -588,12 +607,17 @@ describe('SessionsService & Event aggregate lifecycle', () => {
             status: 'SCHEDULED',
             pending_operation: null,
             pending_operation_attempts: 0,
+            pending_operation_claim_token: null,
+            pending_operation_lease_expires_at: null,
           },
         ]),
       seat: { findMany: jest.fn(async () => [{ id: SEAT_ID, rowLabel: 'A', seatNumber: 1 }]) },
       session: {
         findFirst: jest.fn(async () => ({ eventId: EVENT_ID })),
-        update: jest.fn(async () => makeSessionRow({ pendingOperation: 'COMPLETE' })),
+        update: jest.fn(async ({ data }: { data: { pendingOperationClaimToken?: string } }) => {
+          capturedCompleteToken = data.pendingOperationClaimToken ?? null;
+          return makeSessionRow({ pendingOperation: 'COMPLETE' });
+        }),
       },
     };
     const completeTx2 = {
@@ -602,7 +626,7 @@ describe('SessionsService & Event aggregate lifecycle', () => {
         .mockResolvedValueOnce([
           { id: EVENT_ID, tenant_id: TENANT_ID, status: 'PUBLISHED', pending_operation: null },
         ])
-        .mockResolvedValueOnce([
+        .mockImplementationOnce(async () => [
           {
             id: SESSION_ID,
             event_id: EVENT_ID,
@@ -611,6 +635,8 @@ describe('SessionsService & Event aggregate lifecycle', () => {
             status: 'SCHEDULED',
             pending_operation: 'COMPLETE',
             pending_operation_attempts: 0,
+            pending_operation_claim_token: capturedCompleteToken,
+            pending_operation_lease_expires_at: null,
           },
         ]),
       session: {

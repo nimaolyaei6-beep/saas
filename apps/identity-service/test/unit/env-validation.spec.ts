@@ -91,4 +91,26 @@ describe('validateEnv', () => {
       }),
     ).toThrow(/DEFAULT_SUBSCRIPTION_DAYS must be a positive integer/);
   });
+
+  it('prefers explicit PORT over IDENTITY_PORT for managed runtimes and rejects invalid PORT', () => {
+    expect(
+      validateEnv({ ...VALID_BASE_ENV, PORT: '3000', IDENTITY_PORT: '3001' }).IDENTITY_PORT,
+    ).toBe(3000);
+    expect(
+      validateEnv({ ...VALID_BASE_ENV, PORT: '  ', IDENTITY_PORT: '3001' }).IDENTITY_PORT,
+    ).toBe(3001);
+    expect(() =>
+      validateEnv({ ...VALID_BASE_ENV, PORT: '70000' }),
+    ).toThrow(/PORT must be between 1 and 65535/);
+  });
+
+  it('defaults SWAGGER_ENABLED to false in production, true in development, and rejects invalid booleans', () => {
+    expect(validateEnv(VALID_BASE_ENV).SWAGGER_ENABLED).toBe(false);
+    expect(
+      validateEnv({ ...VALID_BASE_ENV, NODE_ENV: 'development' }).SWAGGER_ENABLED,
+    ).toBe(true);
+    expect(() =>
+      validateEnv({ ...VALID_BASE_ENV, SWAGGER_ENABLED: 'yes' }),
+    ).toThrow(/SWAGGER_ENABLED must be a boolean/);
+  });
 });

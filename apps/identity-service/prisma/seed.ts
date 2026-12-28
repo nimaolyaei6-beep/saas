@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { pathToFileURL } from 'node:url';
 import { PrismaPg } from '@prisma/adapter-pg';
 import argon2 from 'argon2';
 import {
@@ -9,71 +10,146 @@ import {
   UserStatus,
 } from '../generated/prisma/client.js';
 import { normalizePhone } from '../src/common/utils/normalizers.js';
+import { resolveIdentityDatabaseUrl } from '../src/config/env.validation.js';
 
 interface SeedPlanEnvSpec {
   name: string;
+  required: boolean;
   priceVar: string;
   maxActiveEventsVar: string;
   maxCampaignsVar: string;
 }
 
+export interface ValidatedSeedPlan {
+  name: string;
+  price: number;
+  maxActiveEvents: number;
+  maxCampaignsPerMonth: number;
+}
+
+export interface ValidatedSeedConfig {
+  databaseUrl: string;
+  admin: {
+    fullName: string;
+    phone: string;
+    password: string;
+  };
+  plans: ValidatedSeedPlan[];
+}
+
 const PLAN_SPECS: SeedPlanEnvSpec[] = [
   {
     name: 'Basic',
+    required: true,
     priceVar: 'SEED_PLAN_BASIC_PRICE',
     maxActiveEventsVar: 'SEED_PLAN_BASIC_MAX_ACTIVE_EVENTS',
     maxCampaignsVar: 'SEED_PLAN_BASIC_MAX_CAMPAIGNS_PER_MONTH',
   },
   {
     name: 'Professional',
+    required: false,
     priceVar: 'SEED_PLAN_PRO_PRICE',
     maxActiveEventsVar: 'SEED_PLAN_PRO_MAX_ACTIVE_EVENTS',
     maxCampaignsVar: 'SEED_PLAN_PRO_MAX_CAMPAIGNS_PER_MONTH',
   },
   {
     name: 'Enterprise',
+    required: false,
     priceVar: 'SEED_PLAN_ENTERPRISE_PRICE',
     maxActiveEventsVar: 'SEED_PLAN_ENTERPRISE_MAX_ACTIVE_EVENTS',
     maxCampaignsVar: 'SEED_PLAN_ENTERPRISE_MAX_CAMPAIGNS_PER_MONTH',
   },
 ];
 
-function parseNonNegativeNumber(raw: string | undefined): number | null {
-  if (!raw || raw.trim() === '') return null;
-  const val = Number(raw.trim());
-  if (!Number.isFinite(val) || val < 0) return null;
+function parseNonNegativeNumber(raw: string | undefined, varName: string): number {
+  const trimmed = raw?.trim() ?? '';
+  if (!trimmed) {
+    throw new Error(`${varName} is required and must be a non-negative number.`);
+  }
+  const val = Number(trimmed);
+  if (!Number.isFinite(val) || val < 0) {
+    throw new Error(`${varName} must be a finite non-negative number.`);
+  }
   return val;
 }
 
-function parseNonNegativeInt(raw: string | undefined): number | null {
-  if (!raw || raw.trim() === '') return null;
-  const val = Number(raw.trim());
-  if (!Number.isInteger(val) || val < 0) return null;
+function parseNonNegativeInt(raw: string | undefined, varName: string): number {
+  const trimmed = raw?.trim() ?? '';
+  if (!trimmed) {
+    throw new Error(`${varName} is required and must be a non-negative integer.`);
+  }
+  const val = Number(trimmed);
+  if (!Number.isInteger(val) || val < 0) {
+    throw new Error(`${varName} must be a non-negative integer.`);
+  }
   return val;
 }
 
-async function seedPlatformAdmin(prisma: PrismaClient): Promise<void> {
-  const name = process.env.PLATFORM_ADMIN_NAME?.trim();
-  const rawPhone = process.env.PLATFORM_ADMIN_PHONE?.trim();
-  const password = process.env.PLATFORM_ADMIN_PASSWORD;
-
-  if (!name || !rawPhone || !password) {
-    console.log(
-      '[seed] Skipping PLATFORM_ADMIN creation: PLATFORM_ADMIN_NAME, PLATFORM_ADMIN_PHONE, or PLATFORM_ADMIN_PASSWORD is not configured.',
+/**
+ * Validates all required seed configuration up front and fails loudly on missing,
+ * invalid, or partially configured environment variables. Never prints secrets.
+ */
+export function validateSeedEnv(
+  env: Record<string, string | undefined> = process.env,
+): ValidatedSeedConfig {
+  const databaseUrl = resolveIdentityDatabaseUrl(env);
+  if (!databaseUrl) {
+    throw new Error(
+      'IDENTITY_DATABASE_URL (or POSTGRES_HOST, POSTGRES_USER, POSTGRES_PASSWORD, POSTGRES_DB) is required to run seed.',
     );
-    return;
   }
 
+  const fullName = env.PLATFORM_ADMIN_NAME?.trim() ?? '';
+  const rawPhone = env.PLATFORM_ADMIN_PHONE?.trim() ?? '';
+  const password = env.PLATFORM_ADMIN_PASSWORD ?? '';
+
+  if (!fullName) {
+    throw new Error('PLATFORM_ADMIN_NAME is required to run seed.');
+  }
+  if (!rawPhone) {
+    throw new Error('PLATFORM_ADMIN_PHONE is required to run seed.');
+  }
+  if (!password) {
+    throw new Error('PLATFORM_ADMIN_PASSWORD is required to run seed.');
+  }
   if (password.length < 12) {
-    console.log(
-      '[seed] Skipping PLATFORM_ADMIN creation: PLATFORM_ADMIN_PASSWORD must be at least 12 characters.',
-    );
-    return;
+    throw new Error('PLATFORM_ADMIN_PASSWORD must be at least 12 characters long.');
   }
 
   const phone = normalizePhone(rawPhone);
+  const plans: ValidatedSeedPlan[] = [];
+
+  for (const spec of PLAN_SPECS) {
+    const rawPrice = env[spec.priceVar]?.trim() ?? '';
+    const rawEvents = env[spec.maxActiveEventsVar]?.trim() ?? '';
+    const rawCampaigns = env[spec.maxCampaignsVar]?.trim() ?? '';
+    const anySet = Boolean(rawPrice || rawEvents || rawCampaigns);
+
+    if (!spec.required && !anySet) {
+      continue;
+    }
+
+    plans.push({
+      name: spec.name,
+      price: parseNonNegativeNumber(rawPrice, spec.priceVar),
+      maxActiveEvents: parseNonNegativeInt(rawEvents, spec.maxActiveEventsVar),
+      maxCampaignsPerMonth: parseNonNegativeInt(rawCampaigns, spec.maxCampaignsVar),
+    });
+  }
+
+  return {
+    databaseUrl,
+    admin: { fullName, phone, password },
+    plans,
+  };
+}
+
+async function seedPlatformAdmin(
+  prisma: PrismaClient,
+  admin: ValidatedSeedConfig['admin'],
+): Promise<void> {
   const existing = await prisma.user.findUnique({
-    where: { phone },
+    where: { phone: admin.phone },
     select: { id: true, systemRole: true },
   });
 
@@ -83,7 +159,7 @@ async function seedPlatformAdmin(prisma: PrismaClient): Promise<void> {
     return;
   }
 
-  const passwordHash = await argon2.hash(password, {
+  const passwordHash = await argon2.hash(admin.password, {
     type: argon2.argon2id,
     memoryCost: 65536,
     timeCost: 3,
@@ -92,8 +168,8 @@ async function seedPlatformAdmin(prisma: PrismaClient): Promise<void> {
 
   await prisma.user.create({
     data: {
-      fullName: name,
-      phone,
+      fullName: admin.fullName,
+      phone: admin.phone,
       email: null,
       passwordHash,
       systemRole: SystemRole.PLATFORM_ADMIN,
@@ -104,65 +180,59 @@ async function seedPlatformAdmin(prisma: PrismaClient): Promise<void> {
   console.log('[seed] Created PLATFORM_ADMIN account successfully.');
 }
 
-async function seedPlans(prisma: PrismaClient): Promise<void> {
-  for (const spec of PLAN_SPECS) {
-    const price = parseNonNegativeNumber(process.env[spec.priceVar]);
-    const maxActiveEvents = parseNonNegativeInt(process.env[spec.maxActiveEventsVar]);
-    const maxCampaignsPerMonth = parseNonNegativeInt(process.env[spec.maxCampaignsVar]);
-
-    if (price === null || maxActiveEvents === null || maxCampaignsPerMonth === null) {
-      console.log(
-        `[seed] Skipping plan "${spec.name}": missing or invalid ENV configuration (${spec.priceVar}, ${spec.maxActiveEventsVar}, ${spec.maxCampaignsVar}).`,
-      );
-      continue;
-    }
-
+async function seedPlans(
+  prisma: PrismaClient,
+  plans: readonly ValidatedSeedPlan[],
+): Promise<void> {
+  for (const plan of plans) {
     const existing = await prisma.plan.findUnique({
-      where: { name: spec.name },
+      where: { name: plan.name },
       select: { id: true },
     });
 
     if (existing) {
-      console.log(`[seed] Plan "${spec.name}" already exists; skipping.`);
+      console.log(`[seed] Plan "${plan.name}" already exists; skipping.`);
       continue;
     }
 
     await prisma.plan.create({
       data: {
-        name: spec.name,
-        price: new Prisma.Decimal(price),
-        maxActiveEvents,
-        maxCampaignsPerMonth,
+        name: plan.name,
+        price: new Prisma.Decimal(plan.price),
+        maxActiveEvents: plan.maxActiveEvents,
+        maxCampaignsPerMonth: plan.maxCampaignsPerMonth,
         status: PlanStatus.ACTIVE,
       },
     });
 
-    console.log(`[seed] Created plan "${spec.name}".`);
+    console.log(`[seed] Created plan "${plan.name}".`);
   }
 }
 
-async function main(): Promise<void> {
-  const connectionString = process.env.IDENTITY_DATABASE_URL?.trim();
-  if (!connectionString) {
-    throw new Error('IDENTITY_DATABASE_URL is required to run seed.');
-  }
-
-  const adapter = new PrismaPg({ connectionString });
+export async function main(): Promise<void> {
+  const config = validateSeedEnv(process.env);
+  const adapter = new PrismaPg({ connectionString: config.databaseUrl });
   const prisma = new PrismaClient({ adapter });
 
   try {
     await prisma.$connect();
-    await seedPlatformAdmin(prisma);
-    await seedPlans(prisma);
+    await seedPlatformAdmin(prisma, config.admin);
+    await seedPlans(prisma, config.plans);
     console.log('[seed] Seed process completed.');
   } finally {
     await prisma.$disconnect();
   }
 }
 
-main().catch((error: unknown) => {
-  console.error(
-    `[seed] Failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
-  );
-  process.exit(1);
-});
+const isDirectExecution =
+  typeof process.argv[1] === 'string' &&
+  import.meta.url === pathToFileURL(process.argv[1]).href;
+
+if (isDirectExecution) {
+  main().catch((error: unknown) => {
+    console.error(
+      `[seed] Failed: ${error instanceof Error ? error.message : 'Unknown error'}`,
+    );
+    process.exit(1);
+  });
+}

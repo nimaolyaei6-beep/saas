@@ -106,6 +106,8 @@ model Payment {
   orderPaidPublishAttempts Int           @default(0) @map("order_paid_publish_attempts")
   orderPaidNextPublishAt   DateTime?     @map("order_paid_next_publish_at") @db.Timestamptz(6)
   orderPaidLastError       String?       @map("order_paid_last_error") @db.Text
+  orderPaidClaimToken      String?       @map("order_paid_claim_token") @db.Uuid
+  orderPaidClaimExpiresAt  DateTime?     @map("order_paid_claim_expires_at") @db.Timestamptz(6)
 
   order Order @relation(fields: [orderId], references: [id], onDelete: Restrict, onUpdate: Cascade)
 

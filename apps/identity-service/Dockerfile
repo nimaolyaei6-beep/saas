@@ -13,8 +13,8 @@ COPY package.json package-lock.json tsconfig.base.json ./
 COPY packages/messaging-contracts/package.json packages/messaging-contracts/
 COPY apps/identity-service/package.json apps/identity-service/
 
-# Install exact lockfile-pinned dependencies (including local Prisma 7 CLI)
-RUN npm ci
+# Install exact lockfile-pinned dependencies for Identity workspace only (including local Prisma 7 CLI)
+RUN npm ci --workspace=@event-saas/identity-service --workspace=@event-saas/messaging-contracts --include-workspace-root
 
 # Copy contracts & identity-service sources only (never other services)
 COPY packages/messaging-contracts/ packages/messaging-contracts/

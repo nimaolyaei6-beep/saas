@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   Injectable,
   Logger,
@@ -15,6 +16,11 @@ import {
   type OrderPaidMessage,
 } from '@event-saas/messaging-contracts';
 import { connect, type ChannelModel, type ConfirmChannel } from 'amqplib';
+import { Prisma } from '../../generated/prisma/client.js';
+import { redactSensitiveText } from '../common/logger/sanitized-logger.js';
+import { formatBigInt } from '../common/utils/money.util.js';
+import type { AppEnvConfig } from '../config/env.validation.js';
+import { PrismaService } from '../database/prisma.service.js';
 
 interface BrokerReturnedMessage {
   fields?: {
@@ -25,15 +31,11 @@ interface BrokerReturnedMessage {
     messageId?: string;
   };
 }
-import { Prisma } from '../../generated/prisma/client.js';
-import { redactSensitiveText } from '../common/logger/sanitized-logger.js';
-import { formatBigInt } from '../common/utils/money.util.js';
-import type { AppEnvConfig } from '../config/env.validation.js';
-import { PrismaService } from '../database/prisma.service.js';
 
 export const OUTBOX_BATCH_SIZE = 20;
 export const OUTBOX_PUBLISH_INTERVAL_MS = 5_000;
 export const OUTBOX_LEASE_SECONDS = 60;
+export const OUTBOX_LEASE_RENEW_INTERVAL_MS = 20_000;
 export const OUTBOX_BASE_BACKOFF_MS = 5_000;
 export const OUTBOX_MAX_BACKOFF_MS = 300_000;
 export const ORDER_PAID_CONFIRM_TIMEOUT_MS = 10_000;
@@ -79,6 +81,12 @@ export interface PublishBatchSummary {
   failed: number;
 }
 
+export interface PublishBatchOptions {
+  leaseSeconds?: number;
+  leaseRenewIntervalMs?: number;
+  confirmTimeoutMs?: number;
+}
+
 @Injectable()
 export class OrderPaidPublisherService implements OnModuleDestroy {
   private readonly logger = new Logger(OrderPaidPublisherService.name);
@@ -121,14 +129,24 @@ export class OrderPaidPublisherService implements OnModuleDestroy {
 
   /**
    * Claims due successful payments with unpublished OrderPaid messages using
-   * FOR UPDATE SKIP LOCKED, publishes each envelope with persistent + mandatory
-   * delivery and ConfirmChannel publisher confirms, and records published_at ONLY
-   * after BOTH broker ACK AND confirmation that the message was not returned as
-   * unroutable. On any failure, preserves the stable orderPaidMessageId and
-   * schedules bounded exponential backoff retry.
+   * FOR UPDATE SKIP LOCKED and a unique claimToken + lease expiration on each row.
+   * Renews the active claim lease via heartbeat while publishing, publishes with
+   * persistent + mandatory delivery and ConfirmChannel confirms, and fences ALL
+   * finalization / failure updates on `orderPaidClaimToken` + `orderPaidPublishedAt: null`
+   * so a stale worker can never overwrite a newer owner or double-mark completion.
    */
-  async publishPendingBatch(limit = OUTBOX_BATCH_SIZE): Promise<PublishBatchSummary> {
-    const claimed = await this.claimDuePayments(limit);
+  async publishPendingBatch(
+    limit = OUTBOX_BATCH_SIZE,
+    options: PublishBatchOptions = {},
+  ): Promise<PublishBatchSummary> {
+    const leaseSeconds = options.leaseSeconds ?? OUTBOX_LEASE_SECONDS;
+    const leaseRenewIntervalMs =
+      options.leaseRenewIntervalMs ?? OUTBOX_LEASE_RENEW_INTERVAL_MS;
+    const confirmTimeoutMs =
+      options.confirmTimeoutMs ?? ORDER_PAID_CONFIRM_TIMEOUT_MS;
+    const claimToken = randomUUID();
+
+    const claimed = await this.claimDuePayments(limit, claimToken, leaseSeconds);
     if (claimed.length === 0) {
       return { claimed: 0, published: 0, failed: 0 };
     }
@@ -137,20 +155,40 @@ export class OrderPaidPublisherService implements OnModuleDestroy {
     let failed = 0;
 
     for (const row of claimed) {
+      const heartbeat = this.startClaimLeaseHeartbeat(
+        row.payment_id,
+        claimToken,
+        leaseSeconds,
+        leaseRenewIntervalMs,
+      );
+
       try {
         const message = this.buildEnvelope(row);
         const channel = await this.ensureConfirmChannel();
-        await this.publishMandatoryWithConfirm(channel, message);
+        await this.publishMandatoryWithConfirm(channel, message, confirmTimeoutMs);
 
-        await this.prisma.payment.update({
-          where: { id: row.payment_id },
+        const finalized = await this.prisma.payment.updateMany({
+          where: {
+            id: row.payment_id,
+            orderPaidClaimToken: claimToken,
+            orderPaidPublishedAt: null,
+          },
           data: {
             orderPaidPublishedAt: new Date(),
             orderPaidNextPublishAt: null,
             orderPaidLastError: null,
+            orderPaidClaimToken: null,
+            orderPaidClaimExpiresAt: null,
           },
         });
-        published += 1;
+
+        if (finalized.count === 1) {
+          published += 1;
+        } else {
+          this.logger.warn(
+            `Stale OrderPaid owner ${claimToken} skipped finalization for payment ${row.payment_id} (ownership changed or already published).`,
+          );
+        }
       } catch (error) {
         failed += 1;
         const nextAttempts = row.order_paid_publish_attempts + 1;
@@ -163,18 +201,32 @@ export class OrderPaidPublisherService implements OnModuleDestroy {
           `Failed to publish OrderPaid message ${row.order_paid_message_id} (attempt ${nextAttempts}, retrying in ${backoffMs}ms): ${sanitizedError}`,
         );
 
-        await this.prisma.payment.update({
-          where: { id: row.payment_id },
+        const updated = await this.prisma.payment.updateMany({
+          where: {
+            id: row.payment_id,
+            orderPaidClaimToken: claimToken,
+            orderPaidPublishedAt: null,
+          },
           data: {
             orderPaidPublishAttempts: nextAttempts,
             orderPaidNextPublishAt: new Date(Date.now() + backoffMs),
             orderPaidLastError: sanitizedError,
+            orderPaidClaimToken: null,
+            orderPaidClaimExpiresAt: null,
           },
         });
+
+        if (updated.count !== 1) {
+          this.logger.warn(
+            `Stale OrderPaid owner ${claimToken} skipped failure update for payment ${row.payment_id} (ownership changed or already published).`,
+          );
+        }
 
         await this.resetBrokerHandles(
           error instanceof Error ? error : new Error(sanitizedError),
         );
+      } finally {
+        await heartbeat.stop();
       }
     }
 
@@ -233,7 +285,70 @@ export class OrderPaidPublisherService implements OnModuleDestroy {
     );
   }
 
-  private async claimDuePayments(limit: number): Promise<PendingPaymentOutboxRow[]> {
+  async renewClaimLease(
+    paymentId: string,
+    claimToken: string,
+    leaseSeconds = OUTBOX_LEASE_SECONDS,
+  ): Promise<boolean> {
+    const renewed = await this.prisma.$executeRaw(
+      Prisma.sql`
+        UPDATE payments
+        SET order_paid_claim_expires_at = NOW() + (${leaseSeconds} * INTERVAL '1 second')
+        WHERE id = ${paymentId}::uuid
+          AND order_paid_claim_token = ${claimToken}::uuid
+          AND order_paid_published_at IS NULL
+      `,
+    );
+    return Number(renewed) === 1;
+  }
+
+  private startClaimLeaseHeartbeat(
+    paymentId: string,
+    claimToken: string,
+    leaseSeconds: number,
+    intervalMs: number,
+  ): { stop: () => Promise<void> } {
+    if (intervalMs <= 0) {
+      return { stop: async () => undefined };
+    }
+
+    let stopped = false;
+    let inFlight: Promise<void> | null = null;
+
+    const timer = setInterval(() => {
+      if (stopped || inFlight) {
+        return;
+      }
+      inFlight = this.renewClaimLease(paymentId, claimToken, leaseSeconds)
+        .then(() => undefined)
+        .catch((error: unknown) => {
+          const msg = error instanceof Error ? error.message : String(error);
+          this.logger.warn(
+            `OrderPaid lease renewal failed for payment ${paymentId}: ${redactSensitiveText(msg)}`,
+          );
+        })
+        .finally(() => {
+          inFlight = null;
+        });
+    }, intervalMs);
+    timer.unref?.();
+
+    return {
+      stop: async () => {
+        stopped = true;
+        clearInterval(timer);
+        if (inFlight) {
+          await inFlight;
+        }
+      },
+    };
+  }
+
+  private async claimDuePayments(
+    limit: number,
+    claimToken: string,
+    leaseSeconds: number,
+  ): Promise<PendingPaymentOutboxRow[]> {
     return this.prisma.$transaction(async (tx) => {
       const rows = await tx.$queryRaw<PendingPaymentOutboxRow[]>(
         Prisma.sql`
@@ -257,6 +372,7 @@ export class OrderPaidPublisherService implements OnModuleDestroy {
             AND p.paid_at IS NOT NULL
             AND p.order_paid_message_id IS NOT NULL
             AND (p.order_paid_next_publish_at IS NULL OR p.order_paid_next_publish_at <= NOW())
+            AND (p.order_paid_claim_expires_at IS NULL OR p.order_paid_claim_expires_at <= NOW())
           ORDER BY p.paid_at ASC, p.id ASC
           LIMIT ${limit}
           FOR UPDATE OF p SKIP LOCKED
@@ -271,8 +387,10 @@ export class OrderPaidPublisherService implements OnModuleDestroy {
       await tx.$executeRaw(
         Prisma.sql`
           UPDATE payments
-          SET order_paid_next_publish_at = NOW() + (${OUTBOX_LEASE_SECONDS} * INTERVAL '1 second')
+          SET order_paid_claim_token = ${claimToken}::uuid,
+              order_paid_claim_expires_at = NOW() + (${leaseSeconds} * INTERVAL '1 second')
           WHERE id IN (${Prisma.join(paymentIds.map((id) => Prisma.sql`${id}::uuid`))})
+            AND order_paid_published_at IS NULL
         `,
       );
 
@@ -355,6 +473,7 @@ export class OrderPaidPublisherService implements OnModuleDestroy {
   private publishMandatoryWithConfirm(
     channel: ConfirmChannel,
     message: OrderPaidMessage,
+    confirmTimeoutMs = ORDER_PAID_CONFIRM_TIMEOUT_MS,
   ): Promise<void> {
     const body = Buffer.from(JSON.stringify(message), 'utf8');
     const timestamp = Math.floor(new Date(message.occurredAt).getTime() / 1000);
@@ -368,11 +487,12 @@ export class OrderPaidPublisherService implements OnModuleDestroy {
           this.inFlightPublishes.delete(messageId);
           reject(
             new Error(
-              `Timed out waiting for RabbitMQ publisher confirm (${ORDER_PAID_CONFIRM_TIMEOUT_MS}ms) [messageId=${messageId}]`,
+              `Timed out waiting for RabbitMQ publisher confirm (${confirmTimeoutMs}ms) [messageId=${messageId}]`,
             ),
           );
         }
-      }, ORDER_PAID_CONFIRM_TIMEOUT_MS);
+      }, confirmTimeoutMs);
+      timer.unref?.();
 
       const entry: InFlightPublish = {
         returnedReason: null,

@@ -1,9 +1,11 @@
-import { HttpStatus, Injectable } from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
+import { HttpStatus, Injectable, Logger } from '@nestjs/common';
 import type { EventStatus, Prisma } from '../../generated/prisma/client.js';
 import type { VerifiedTenantContext } from '../auth/jwt.types.js';
 import { ERROR_CODES } from '../common/constants/error-codes.js';
 import { isValidEventCategory } from '../common/constants/event-categories.js';
 import {
+  LIFECYCLE_LEASE_RENEW_INTERVAL_MS,
   LIFECYCLE_LEASE_SECONDS,
   MAX_SEATS_PER_SESSION,
   computeLifecycleBackoffMs,
@@ -46,6 +48,8 @@ interface LockedEventRow {
   status: EventStatus;
   pendingOperation: string | null;
   pendingOperationAttempts: number;
+  pendingOperationClaimToken: string | null;
+  pendingOperationLeaseExpiresAt: Date | null;
 }
 
 function validateTitle(title: string): string {
@@ -84,7 +88,13 @@ function clearEventPendingData(): Prisma.EventUpdateInput {
     pendingOperationAttempts: 0,
     pendingOperationNextRetryAt: null,
     pendingOperationLastError: null,
+    pendingOperationClaimToken: null,
+    pendingOperationLeaseExpiresAt: null,
   };
+}
+
+function isLeaseActive(leaseExpiresAt: Date | null | undefined, now = new Date()): boolean {
+  return leaseExpiresAt instanceof Date && leaseExpiresAt.getTime() > now.getTime();
 }
 
 function mapEvent(event: {
@@ -123,6 +133,8 @@ function mapEvent(event: {
 
 @Injectable()
 export class EventsService {
+  private readonly logger = new Logger(EventsService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly ticketingClient: TicketingClientService,
@@ -382,6 +394,16 @@ export class EventsService {
           HttpStatus.CONFLICT,
         );
       }
+      if (
+        event.pendingOperation === 'PUBLISH' &&
+        isLeaseActive(event.pendingOperationLeaseExpiresAt)
+      ) {
+        throw new AppException(
+          ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
+          'Event publish is already in progress',
+          HttpStatus.CONFLICT,
+        );
+      }
       if (event.status !== 'DRAFT') {
         throw new AppException(
           ERROR_CODES.INVALID_EVENT_STATE_TRANSITION,
@@ -448,16 +470,20 @@ export class EventsService {
 
       const now = new Date();
       const leaseUntil = new Date(now.getTime() + LIFECYCLE_LEASE_SECONDS * 1000);
+      const claimToken = randomUUID();
       await tx.event.update({
         where: { id: eventId },
         data: {
           pendingOperation: 'PUBLISH',
           ...(event.pendingOperation !== 'PUBLISH' ? { pendingOperationAt: now } : {}),
           pendingOperationNextRetryAt: leaseUntil,
+          pendingOperationClaimToken: claimToken,
+          pendingOperationLeaseExpiresAt: leaseUntil,
         },
       });
 
       return {
+        claimToken,
         inventoryPayload,
         expectedSessionIds: scheduledSessions.map((s) => s.id),
       };
@@ -466,6 +492,7 @@ export class EventsService {
     return this.executeAndFinalizePublish(
       tenantId,
       eventId,
+      prepared.claimToken,
       prepared.inventoryPayload,
       prepared.expectedSessionIds,
     );
@@ -493,6 +520,16 @@ export class EventsService {
           HttpStatus.CONFLICT,
         );
       }
+      if (
+        event.pendingOperation === 'CANCEL' &&
+        isLeaseActive(event.pendingOperationLeaseExpiresAt)
+      ) {
+        throw new AppException(
+          ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
+          'Event cancellation is already in progress',
+          HttpStatus.CONFLICT,
+        );
+      }
 
       const scheduledSessions = await tx.session.findMany({
         where: { eventId, status: 'SCHEDULED' },
@@ -517,6 +554,8 @@ export class EventsService {
             pendingOperationAttempts: 0,
             pendingOperationNextRetryAt: null,
             pendingOperationLastError: null,
+            pendingOperationClaimToken: null,
+            pendingOperationLeaseExpiresAt: null,
           },
         });
 
@@ -553,23 +592,38 @@ export class EventsService {
 
       const now = new Date();
       const leaseUntil = new Date(now.getTime() + LIFECYCLE_LEASE_SECONDS * 1000);
+      const claimToken = randomUUID();
+      const preemptingOtherOp = event.pendingOperation !== 'CANCEL';
       await tx.event.update({
         where: { id: eventId },
         data: {
           pendingOperation: 'CANCEL',
-          ...(event.pendingOperation !== 'CANCEL' ? { pendingOperationAt: now } : {}),
+          ...(preemptingOtherOp
+            ? {
+                pendingOperationAt: now,
+                pendingOperationAttempts: 0,
+                pendingOperationLastError: null,
+              }
+            : {}),
           pendingOperationNextRetryAt: leaseUntil,
+          pendingOperationClaimToken: claimToken,
+          pendingOperationLeaseExpiresAt: leaseUntil,
         },
       });
 
-      return { kind: 'PENDING_CLOSE' as const, closePayload };
+      return { kind: 'PENDING_CLOSE' as const, claimToken, closePayload };
     });
 
     if (prepared.kind === 'DONE') {
       return prepared.event;
     }
 
-    return this.executeAndFinalizeCancel(tenantId, eventId, prepared.closePayload);
+    return this.executeAndFinalizeCancel(
+      tenantId,
+      eventId,
+      prepared.claimToken,
+      prepared.closePayload,
+    );
   }
 
   /**
@@ -654,6 +708,7 @@ export class EventsService {
         WHERE id = ${eventId}::uuid
           AND pending_operation IS NOT NULL
           AND (pending_operation_next_retry_at IS NULL OR pending_operation_next_retry_at <= NOW())
+          AND (pending_operation_lease_expires_at IS NULL OR pending_operation_lease_expires_at <= NOW())
         FOR UPDATE SKIP LOCKED
       `;
 
@@ -674,15 +729,21 @@ export class EventsService {
       );
 
       const leaseUntil = new Date(Date.now() + LIFECYCLE_LEASE_SECONDS * 1000);
+      const claimToken = randomUUID();
       await tx.event.update({
         where: { id: row.id },
-        data: { pendingOperationNextRetryAt: leaseUntil },
+        data: {
+          pendingOperationNextRetryAt: leaseUntil,
+          pendingOperationClaimToken: claimToken,
+          pendingOperationLeaseExpiresAt: leaseUntil,
+        },
       });
 
       return {
         eventId: row.id,
         tenantId: row.tenant_id,
         operation: op,
+        claimToken,
         scheduledSessions,
         venueSeatsMap,
       };
@@ -700,6 +761,7 @@ export class EventsService {
       await this.executeAndFinalizePublish(
         claim.tenantId,
         claim.eventId,
+        claim.claimToken,
         inventoryPayload,
         claim.scheduledSessions.map((s) => s.id),
       );
@@ -710,13 +772,71 @@ export class EventsService {
       sessionId: session.id,
       seats: claim.venueSeatsMap.get(session.venueId) ?? [],
     }));
-    await this.executeAndFinalizeCancel(claim.tenantId, claim.eventId, closePayload);
+    await this.executeAndFinalizeCancel(
+      claim.tenantId,
+      claim.eventId,
+      claim.claimToken,
+      closePayload,
+    );
     return true;
+  }
+
+  async renewEventClaimLease(
+    eventId: string,
+    claimToken: string,
+    expectedOp: EventPendingOperation,
+    leaseSeconds = LIFECYCLE_LEASE_SECONDS,
+  ): Promise<boolean> {
+    const renewed = await this.prisma.$executeRaw`
+      UPDATE events
+      SET pending_operation_lease_expires_at = NOW() + (${leaseSeconds} * INTERVAL '1 second'),
+          pending_operation_next_retry_at = NOW() + (${leaseSeconds} * INTERVAL '1 second')
+      WHERE id = ${eventId}::uuid
+        AND pending_operation = ${expectedOp}
+        AND pending_operation_claim_token = ${claimToken}::uuid
+    `;
+    return Number(renewed) === 1;
+  }
+
+  private startEventLeaseHeartbeat(
+    eventId: string,
+    claimToken: string,
+    expectedOp: EventPendingOperation,
+  ): { stop: () => Promise<void> } {
+    let stopped = false;
+    let inFlight: Promise<void> | null = null;
+    const timer = setInterval(() => {
+      if (stopped || inFlight) {
+        return;
+      }
+      inFlight = this.renewEventClaimLease(eventId, claimToken, expectedOp)
+        .then(() => undefined)
+        .catch((error: unknown) => {
+          this.logger.warn(
+            `Event ${eventId} lease renewal failed: ${sanitizeErrorMessage(error)}`,
+          );
+        })
+        .finally(() => {
+          inFlight = null;
+        });
+    }, LIFECYCLE_LEASE_RENEW_INTERVAL_MS);
+    timer.unref?.();
+
+    return {
+      stop: async () => {
+        stopped = true;
+        clearInterval(timer);
+        if (inFlight) {
+          await inFlight;
+        }
+      },
+    };
   }
 
   private async executeAndFinalizePublish(
     tenantId: string,
     eventId: string,
+    claimToken: string,
     inventoryPayload: Array<{ sessionId: string; seats: TicketingSeatSnapshot[] }>,
     expectedSessionIds: string[],
   ): Promise<EventResponse> {
@@ -724,6 +844,7 @@ export class EventsService {
       await this.recordEventPendingFailure(
         eventId,
         'PUBLISH',
+        claimToken,
         new Error('Event has no SCHEDULED sessions to publish'),
       );
       throw new AppException(
@@ -733,12 +854,15 @@ export class EventsService {
       );
     }
 
+    const heartbeat = this.startEventLeaseHeartbeat(eventId, claimToken, 'PUBLISH');
     try {
       const syncResult = await this.ticketingClient.syncSessionInventory(inventoryPayload);
       this.ticketingClient.assertAllSessionsSynced(expectedSessionIds, syncResult);
     } catch (error) {
-      await this.recordEventPendingFailure(eventId, 'PUBLISH', error);
+      await this.recordEventPendingFailure(eventId, 'PUBLISH', claimToken, error);
       throw error;
+    } finally {
+      await heartbeat.stop();
     }
 
     try {
@@ -746,10 +870,14 @@ export class EventsService {
         await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${tenantId}, 1))::text AS locked`;
         const event = await this.lockEventOrThrow(tx, tenantId, eventId);
 
-        if (event.pendingOperation !== 'PUBLISH' || event.status !== 'DRAFT') {
+        if (
+          event.pendingOperation !== 'PUBLISH' ||
+          event.status !== 'DRAFT' ||
+          event.pendingOperationClaimToken !== claimToken
+        ) {
           throw new AppException(
             ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
-            `Event publish could not be finalized because state changed concurrently (status="${event.status}", pendingOperation="${event.pendingOperation ?? 'none'}")`,
+            `Event publish could not be finalized because state or ownership changed concurrently (status="${event.status}", pendingOperation="${event.pendingOperation ?? 'none'}")`,
             HttpStatus.CONFLICT,
           );
         }
@@ -767,7 +895,7 @@ export class EventsService {
       });
     } catch (error) {
       if (!(error instanceof AppException && error.code === ERROR_CODES.LIFECYCLE_OPERATION_PENDING)) {
-        await this.recordEventPendingFailure(eventId, 'PUBLISH', error);
+        await this.recordEventPendingFailure(eventId, 'PUBLISH', claimToken, error);
       }
       throw error;
     }
@@ -776,24 +904,31 @@ export class EventsService {
   private async executeAndFinalizeCancel(
     tenantId: string,
     eventId: string,
+    claimToken: string,
     closePayload: Array<{ sessionId: string; seats: TicketingSeatSnapshot[] }>,
   ): Promise<EventResponse> {
     if (closePayload.length > 0) {
+      const heartbeat = this.startEventLeaseHeartbeat(eventId, claimToken, 'CANCEL');
       try {
         await this.ticketingClient.closeSessionSales(closePayload, 'EVENT_CANCELLED');
       } catch (error) {
-        await this.recordEventPendingFailure(eventId, 'CANCEL', error);
+        await this.recordEventPendingFailure(eventId, 'CANCEL', claimToken, error);
         throw error;
+      } finally {
+        await heartbeat.stop();
       }
     }
 
     try {
       return await this.prisma.$transaction(async (tx) => {
         const event = await this.lockEventOrThrow(tx, tenantId, eventId);
-        if (event.pendingOperation !== 'CANCEL') {
+        if (
+          event.pendingOperation !== 'CANCEL' ||
+          event.pendingOperationClaimToken !== claimToken
+        ) {
           throw new AppException(
             ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
-            `Event cancellation could not be finalized because state changed concurrently (status="${event.status}", pendingOperation="${event.pendingOperation ?? 'none'}")`,
+            `Event cancellation could not be finalized because state or ownership changed concurrently (status="${event.status}", pendingOperation="${event.pendingOperation ?? 'none'}")`,
             HttpStatus.CONFLICT,
           );
         }
@@ -807,6 +942,8 @@ export class EventsService {
             pendingOperationAttempts: 0,
             pendingOperationNextRetryAt: null,
             pendingOperationLastError: null,
+            pendingOperationClaimToken: null,
+            pendingOperationLeaseExpiresAt: null,
           },
         });
 
@@ -834,7 +971,7 @@ export class EventsService {
       });
     } catch (error) {
       if (!(error instanceof AppException && error.code === ERROR_CODES.LIFECYCLE_OPERATION_PENDING)) {
-        await this.recordEventPendingFailure(eventId, 'CANCEL', error);
+        await this.recordEventPendingFailure(eventId, 'CANCEL', claimToken, error);
       }
       throw error;
     }
@@ -843,21 +980,30 @@ export class EventsService {
   private async recordEventPendingFailure(
     eventId: string,
     expectedOp: EventPendingOperation,
+    claimToken: string,
     error: unknown,
   ): Promise<void> {
     const sanitized = sanitizeErrorMessage(error);
     try {
       await this.prisma.$transaction(async (tx) => {
         const locked = await tx.$queryRaw<
-          Array<{ pending_operation: string | null; pending_operation_attempts: number }>
+          Array<{
+            pending_operation: string | null;
+            pending_operation_attempts: number;
+            pending_operation_claim_token: string | null;
+          }>
         >`
-          SELECT pending_operation, pending_operation_attempts
+          SELECT pending_operation, pending_operation_attempts, pending_operation_claim_token
           FROM events
           WHERE id = ${eventId}::uuid
           FOR UPDATE
         `;
         const row = locked[0];
-        if (!row || row.pending_operation !== expectedOp) {
+        if (
+          !row ||
+          row.pending_operation !== expectedOp ||
+          row.pending_operation_claim_token !== claimToken
+        ) {
           return;
         }
         const nextAttempts = (row.pending_operation_attempts ?? 0) + 1;
@@ -868,6 +1014,8 @@ export class EventsService {
             pendingOperationAttempts: nextAttempts,
             pendingOperationNextRetryAt: new Date(Date.now() + backoffMs),
             pendingOperationLastError: sanitized,
+            pendingOperationClaimToken: null,
+            pendingOperationLeaseExpiresAt: null,
           },
         });
       });
@@ -888,9 +1036,18 @@ export class EventsService {
         status: EventStatus;
         pending_operation: string | null;
         pending_operation_attempts: number;
+        pending_operation_claim_token: string | null;
+        pending_operation_lease_expires_at: Date | null;
       }>
     >`
-      SELECT id, tenant_id, status, pending_operation, pending_operation_attempts
+      SELECT
+        id,
+        tenant_id,
+        status,
+        pending_operation,
+        pending_operation_attempts,
+        pending_operation_claim_token,
+        pending_operation_lease_expires_at
       FROM events
       WHERE id = ${eventId}::uuid AND tenant_id = ${tenantId}::uuid
       FOR UPDATE
@@ -911,6 +1068,8 @@ export class EventsService {
       status: row.status,
       pendingOperation: row.pending_operation,
       pendingOperationAttempts: row.pending_operation_attempts ?? 0,
+      pendingOperationClaimToken: row.pending_operation_claim_token ?? null,
+      pendingOperationLeaseExpiresAt: row.pending_operation_lease_expires_at ?? null,
     };
   }
 

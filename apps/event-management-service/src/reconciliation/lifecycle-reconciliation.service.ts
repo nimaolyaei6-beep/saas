@@ -99,9 +99,19 @@ export class LifecycleReconciliationService implements OnModuleInit, OnModuleDes
     const dueEvents = await this.prisma.event.findMany({
       where: {
         pendingOperation: { not: null },
-        OR: [
-          { pendingOperationNextRetryAt: null },
-          { pendingOperationNextRetryAt: { lte: now } },
+        AND: [
+          {
+            OR: [
+              { pendingOperationNextRetryAt: null },
+              { pendingOperationNextRetryAt: { lte: now } },
+            ],
+          },
+          {
+            OR: [
+              { pendingOperationLeaseExpiresAt: null },
+              { pendingOperationLeaseExpiresAt: { lte: now } },
+            ],
+          },
         ],
       },
       select: { id: true },
@@ -129,9 +139,19 @@ export class LifecycleReconciliationService implements OnModuleInit, OnModuleDes
       where: {
         pendingOperation: { not: null },
         event: { pendingOperation: null },
-        OR: [
-          { pendingOperationNextRetryAt: null },
-          { pendingOperationNextRetryAt: { lte: now } },
+        AND: [
+          {
+            OR: [
+              { pendingOperationNextRetryAt: null },
+              { pendingOperationNextRetryAt: { lte: now } },
+            ],
+          },
+          {
+            OR: [
+              { pendingOperationLeaseExpiresAt: null },
+              { pendingOperationLeaseExpiresAt: { lte: now } },
+            ],
+          },
         ],
       },
       select: { id: true },

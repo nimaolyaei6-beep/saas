@@ -10,6 +10,7 @@ import {
   IsOptional,
   IsString,
   IsUUID,
+  Max,
   MaxLength,
   Min,
   ValidateNested,
@@ -27,6 +28,7 @@ export const MAX_SEATS_PER_SESSION = 5_000;
 export const MAX_SESSIONS_PER_SYNC_BATCH = 200;
 export const MAX_SESSIONS_PER_CLOSE_BATCH = 200;
 export const MAX_TOTAL_SEATS_PER_BATCH = 50_000;
+export const MAX_PG_INTEGER = 2_147_483_647;
 export const TICKETING_JSON_BODY_LIMIT = '10mb';
 
 export class SeatSnapshotDto {
@@ -41,10 +43,11 @@ export class SeatSnapshotDto {
   @MaxLength(20)
   rowLabel!: string;
 
-  @ApiProperty({ example: 1, minimum: 1 })
+  @ApiProperty({ example: 1, minimum: 1, maximum: MAX_PG_INTEGER })
   @Type(() => Number)
   @IsInt()
   @Min(1)
+  @Max(MAX_PG_INTEGER)
   seatNumber!: number;
 }
 

@@ -104,6 +104,8 @@ function makeLockedEventRow(
   status: string = 'DRAFT',
   pendingOperation: string | null = null,
   pendingOperationAttempts = 0,
+  pendingOperationClaimToken: string | null = null,
+  pendingOperationLeaseExpiresAt: Date | null = null,
 ) {
   return [
     {
@@ -112,6 +114,8 @@ function makeLockedEventRow(
       status,
       pending_operation: pendingOperation,
       pending_operation_attempts: pendingOperationAttempts,
+      pending_operation_claim_token: pendingOperationClaimToken,
+      pending_operation_lease_expires_at: pendingOperationLeaseExpiresAt,
     },
   ];
 }
@@ -248,6 +252,7 @@ describe('EventsService', () => {
       retireSessionInventory: jest.fn(),
     } as unknown as TicketingClientService;
 
+    let capturedClaimToken: string | null = null;
     const tx1 = {
       $queryRaw: jest
         .fn<() => Promise<unknown>>()
@@ -261,7 +266,8 @@ describe('EventsService', () => {
       },
       event: {
         count: jest.fn(async () => 1),
-        update: jest.fn(async () => {
+        update: jest.fn(async ({ data }: { data: { pendingOperationClaimToken?: string } }) => {
+          capturedClaimToken = data.pendingOperationClaimToken ?? null;
           callOrder.push('tx1.markPendingPublish');
           return makeEventRow({ pendingOperation: 'PUBLISH' });
         }),
@@ -271,7 +277,9 @@ describe('EventsService', () => {
       $queryRaw: jest
         .fn<() => Promise<unknown>>()
         .mockResolvedValueOnce([{ locked: '' }])
-        .mockResolvedValueOnce(makeLockedEventRow('DRAFT', 'PUBLISH')),
+        .mockImplementationOnce(async () =>
+          makeLockedEventRow('DRAFT', 'PUBLISH', 0, capturedClaimToken),
+        ),
       event: {
         update: jest.fn(async () => {
           callOrder.push('tx2.finalizePublished');
@@ -316,6 +324,7 @@ describe('EventsService', () => {
       makeSyncResult([SESSION_ID], 'CLOSED_SKIPPED'),
     );
 
+    let capturedClaimToken: string | null = null;
     const tx1 = {
       $queryRaw: jest
         .fn<() => Promise<unknown>>()
@@ -329,13 +338,20 @@ describe('EventsService', () => {
       },
       event: {
         count: jest.fn(async () => 0),
-        update: jest.fn(async () => makeEventRow({ pendingOperation: 'PUBLISH' })),
+        update: jest.fn(async ({ data }: { data: { pendingOperationClaimToken?: string } }) => {
+          capturedClaimToken = data.pendingOperationClaimToken ?? null;
+          return makeEventRow({ pendingOperation: 'PUBLISH' });
+        }),
       },
     };
     const recordFailureUpdate = jest.fn(async () => makeEventRow());
     const txRecordFailure = {
       $queryRaw: jest.fn(async () => [
-        { pending_operation: 'PUBLISH', pending_operation_attempts: 0 },
+        {
+          pending_operation: 'PUBLISH',
+          pending_operation_attempts: 0,
+          pending_operation_claim_token: capturedClaimToken,
+        },
       ]),
       event: { update: recordFailureUpdate },
     };
@@ -474,6 +490,7 @@ describe('EventsService', () => {
 
   it('closes Ticketing safely when cancelling a DRAFT event that has a pending PUBLISH saga', async () => {
     const ticketingClient = makeMockTicketingClient();
+    let capturedClaimToken: string | null = null;
     const tx1 = {
       $queryRaw: jest.fn(async () => makeLockedEventRow('DRAFT', 'PUBLISH')),
       seat: {
@@ -487,11 +504,16 @@ describe('EventsService', () => {
         ]),
       },
       event: {
-        update: jest.fn(async () => makeEventRow({ status: 'DRAFT', pendingOperation: 'CANCEL' })),
+        update: jest.fn(async ({ data }: { data: { pendingOperationClaimToken?: string } }) => {
+          capturedClaimToken = data.pendingOperationClaimToken ?? null;
+          return makeEventRow({ status: 'DRAFT', pendingOperation: 'CANCEL' });
+        }),
       },
     };
     const tx2 = {
-      $queryRaw: jest.fn(async () => makeLockedEventRow('DRAFT', 'CANCEL')),
+      $queryRaw: jest.fn(async () =>
+        makeLockedEventRow('DRAFT', 'CANCEL', 0, capturedClaimToken),
+      ),
       session: {
         updateMany: jest.fn(async () => ({ count: 1 })),
       },
@@ -512,6 +534,7 @@ describe('EventsService', () => {
 
   it('preserves COMPLETED sessions and reconciles PUBLISHED event to COMPLETED when cancelling remaining SCHEDULED sessions', async () => {
     const ticketingClient = makeMockTicketingClient();
+    let capturedClaimToken: string | null = null;
     const tx1 = {
       $queryRaw: jest.fn(async () => makeLockedEventRow('PUBLISHED')),
       seat: {
@@ -525,11 +548,16 @@ describe('EventsService', () => {
         ]),
       },
       event: {
-        update: jest.fn(async () => makeEventRow({ status: 'PUBLISHED', pendingOperation: 'CANCEL' })),
+        update: jest.fn(async ({ data }: { data: { pendingOperationClaimToken?: string } }) => {
+          capturedClaimToken = data.pendingOperationClaimToken ?? null;
+          return makeEventRow({ status: 'PUBLISHED', pendingOperation: 'CANCEL' });
+        }),
       },
     };
     const tx2 = {
-      $queryRaw: jest.fn(async () => makeLockedEventRow('PUBLISHED', 'CANCEL')),
+      $queryRaw: jest.fn(async () =>
+        makeLockedEventRow('PUBLISHED', 'CANCEL', 0, capturedClaimToken),
+      ),
       session: {
         updateMany: jest.fn(async () => ({ count: 1 })),
         findMany: jest.fn(async () => [

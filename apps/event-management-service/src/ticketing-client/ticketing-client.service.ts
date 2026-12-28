@@ -389,22 +389,34 @@ export class TicketingClientService {
       );
     }
 
-    const returnedSet = new Set(rawIds as string[]);
-    for (const expectedId of expectedIds) {
-      if (!returnedSet.has(expectedId)) {
+    const seen = new Set<string>();
+    for (const id of rawIds as string[]) {
+      if (!expectedIds.has(id) || seen.has(id)) {
         this.logger.error(
-          `Ticketing close-session-sales batch ${batchNumber} omitted expected sessionId.`,
+          `Ticketing close-session-sales batch ${batchNumber} returned unexpected or duplicate sessionId.`,
         );
         throw new AppException(
           ERROR_CODES.TICKETING_SERVICE_UNAVAILABLE,
-          'Ticketing Service returned an incomplete sales closure result',
+          'Ticketing Service returned an invalid sales closure result',
           HttpStatus.SERVICE_UNAVAILABLE,
         );
       }
+      seen.add(id);
+    }
+
+    if (seen.size !== expectedIds.size) {
+      this.logger.error(
+        `Ticketing close-session-sales batch ${batchNumber} omitted expected sessionId.`,
+      );
+      throw new AppException(
+        ERROR_CODES.TICKETING_SERVICE_UNAVAILABLE,
+        'Ticketing Service returned an incomplete sales closure result',
+        HttpStatus.SERVICE_UNAVAILABLE,
+      );
     }
 
     return {
-      sessionIds: [...returnedSet],
+      sessionIds: [...seen],
       closedSeatRows: data.closedSeatRows,
       tombstonesInserted: data.tombstonesInserted,
       expiredOrders: data.expiredOrders,

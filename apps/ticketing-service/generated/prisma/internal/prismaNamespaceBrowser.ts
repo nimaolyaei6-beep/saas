@@ -132,7 +132,9 @@ export const PaymentScalarFieldEnum = {
   orderPaidPublishedAt: 'orderPaidPublishedAt',
   orderPaidPublishAttempts: 'orderPaidPublishAttempts',
   orderPaidNextPublishAt: 'orderPaidNextPublishAt',
-  orderPaidLastError: 'orderPaidLastError'
+  orderPaidLastError: 'orderPaidLastError',
+  orderPaidClaimToken: 'orderPaidClaimToken',
+  orderPaidClaimExpiresAt: 'orderPaidClaimExpiresAt'
 } as const
 
 export type PaymentScalarFieldEnum = (typeof PaymentScalarFieldEnum)[keyof typeof PaymentScalarFieldEnum]

@@ -32,11 +32,19 @@ export class HealthController {
   async check(@Res() res: Response): Promise<void> {
     const dbReady = await this.prisma.checkReadiness();
     const statusCode = dbReady ? HttpStatus.OK : HttpStatus.SERVICE_UNAVAILABLE;
-
-    res.status(statusCode).json({
+    const body: Record<string, unknown> = {
       status: dbReady ? 'ok' : 'degraded',
       service: 'event-management-service',
       database: dbReady ? 'up' : 'down',
-    });
+    };
+
+    if (dbReady && process.env.NODE_ENV === 'test') {
+      const databaseName = await this.prisma.getDatabaseName();
+      if (databaseName) {
+        body.databaseName = databaseName;
+      }
+    }
+
+    res.status(statusCode).json(body);
   }
 }

@@ -41,4 +41,16 @@ export class PrismaService
       return false;
     }
   }
+
+  async getDatabaseName(): Promise<string | null> {
+    try {
+      const rows = await this.$queryRaw<Array<{ current_database: string }>>`
+        SELECT current_database()::text AS current_database
+      `;
+      const name = rows[0]?.current_database;
+      return typeof name === 'string' && name.length > 0 ? name : null;
+    } catch {
+      return null;
+    }
+  }
 }

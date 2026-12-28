@@ -28,6 +28,7 @@ export type SessionPendingOperation = (typeof SESSION_PENDING_OPERATIONS)[number
 
 export const LIFECYCLE_RECONCILE_INTERVAL_MS = 10_000;
 export const LIFECYCLE_LEASE_SECONDS = 30;
+export const LIFECYCLE_LEASE_RENEW_INTERVAL_MS = 10_000;
 export const LIFECYCLE_BASE_BACKOFF_MS = 5_000;
 export const LIFECYCLE_MAX_BACKOFF_MS = 300_000;
 

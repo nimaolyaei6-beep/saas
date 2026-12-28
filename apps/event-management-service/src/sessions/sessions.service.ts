@@ -3,6 +3,7 @@ import { HttpStatus, Injectable, Logger } from '@nestjs/common';
 import type { EventStatus, Prisma, SessionStatus } from '../../generated/prisma/client.js';
 import { ERROR_CODES } from '../common/constants/error-codes.js';
 import {
+  LIFECYCLE_LEASE_RENEW_INTERVAL_MS,
   LIFECYCLE_LEASE_SECONDS,
   MAX_SEATS_PER_SESSION,
   computeLifecycleBackoffMs,
@@ -80,6 +81,8 @@ interface LockedSessionRow {
   status: SessionStatus;
   pending_operation: string | null;
   pending_operation_attempts: number;
+  pending_operation_claim_token: string | null;
+  pending_operation_lease_expires_at: Date | null;
 }
 
 const MAX_PG_BIGINT = 9223372036854775807n;
@@ -116,7 +119,13 @@ function clearSessionPendingData(): Prisma.SessionUpdateInput {
     pendingOperationAttempts: 0,
     pendingOperationNextRetryAt: null,
     pendingOperationLastError: null,
+    pendingOperationClaimToken: null,
+    pendingOperationLeaseExpiresAt: null,
   };
+}
+
+function isLeaseActive(leaseExpiresAt: Date | null | undefined, now = new Date()): boolean {
+  return leaseExpiresAt instanceof Date && leaseExpiresAt.getTime() > now.getTime();
 }
 
 function mapSession(session: {
@@ -291,7 +300,7 @@ export class SessionsService {
 
     let prepared:
       | { kind: 'DRAFT_CREATED'; session: SessionResponse }
-      | { kind: 'PENDING_INIT'; sessionId: string; seats: TicketingSeatSnapshot[] };
+      | { kind: 'PENDING_INIT'; sessionId: string; claimToken: string; seats: TicketingSeatSnapshot[] };
 
     try {
       prepared = await this.prisma.$transaction(async (tx) => {
@@ -320,6 +329,7 @@ export class SessionsService {
         const isPublished = event.status === 'PUBLISHED';
         const now = new Date();
         const leaseUntil = new Date(now.getTime() + LIFECYCLE_LEASE_SECONDS * 1000);
+        const claimToken = isPublished ? randomUUID() : null;
 
         const created = await tx.session.create({
           data: {
@@ -335,6 +345,8 @@ export class SessionsService {
                   pendingOperation: 'INIT_INVENTORY',
                   pendingOperationAt: now,
                   pendingOperationNextRetryAt: leaseUntil,
+                  pendingOperationClaimToken: claimToken,
+                  pendingOperationLeaseExpiresAt: leaseUntil,
                 }
               : {}),
           },
@@ -346,7 +358,7 @@ export class SessionsService {
         }
 
         const seats = await this.loadVenueSeatSnapshots(tx, dto.venueId);
-        return { kind: 'PENDING_INIT' as const, sessionId, seats };
+        return { kind: 'PENDING_INIT' as const, sessionId, claimToken: claimToken!, seats };
       });
     } catch (error) {
       if (isUniqueConstraintError(error, 'sessions_event_date_slot_key')) {
@@ -388,6 +400,7 @@ export class SessionsService {
       tenantId,
       eventId,
       prepared.sessionId,
+      prepared.claimToken,
       prepared.seats,
     );
   }
@@ -666,26 +679,40 @@ export class SessionsService {
           HttpStatus.CONFLICT,
         );
       }
+      if (
+        session.pending_operation === targetOp &&
+        isLeaseActive(session.pending_operation_lease_expires_at)
+      ) {
+        throw new AppException(
+          ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
+          `Session "${targetOp}" operation is already in progress`,
+          HttpStatus.CONFLICT,
+        );
+      }
 
       const now = new Date();
       const leaseUntil = new Date(now.getTime() + LIFECYCLE_LEASE_SECONDS * 1000);
+      const claimToken = randomUUID();
       await tx.session.update({
         where: { id: sessionId },
         data: {
           pendingOperation: targetOp,
           ...(session.pending_operation !== targetOp ? { pendingOperationAt: now } : {}),
           pendingOperationNextRetryAt: leaseUntil,
+          pendingOperationClaimToken: claimToken,
+          pendingOperationLeaseExpiresAt: leaseUntil,
         },
       });
 
       const seatsSnapshot = await this.loadVenueSeatSnapshots(tx, session.venue_id);
-      return { eventId: event.id, seatsSnapshot };
+      return { eventId: event.id, claimToken, seatsSnapshot };
     });
 
     return this.executeAndFinalizeSessionTransition(
       tenantId,
       prepared.eventId,
       sessionId,
+      prepared.claimToken,
       targetStatus,
       prepared.seatsSnapshot,
     );
@@ -711,6 +738,7 @@ export class SessionsService {
         WHERE id = ${sessionId}::uuid
           AND pending_operation IS NOT NULL
           AND (pending_operation_next_retry_at IS NULL OR pending_operation_next_retry_at <= NOW())
+          AND (pending_operation_lease_expires_at IS NULL OR pending_operation_lease_expires_at <= NOW())
         FOR UPDATE SKIP LOCKED
       `;
 
@@ -729,15 +757,21 @@ export class SessionsService {
 
       const seats = await this.loadVenueSeatSnapshots(tx, row.venue_id);
       const leaseUntil = new Date(Date.now() + LIFECYCLE_LEASE_SECONDS * 1000);
+      const claimToken = randomUUID();
       await tx.session.update({
         where: { id: row.id },
-        data: { pendingOperationNextRetryAt: leaseUntil },
+        data: {
+          pendingOperationNextRetryAt: leaseUntil,
+          pendingOperationClaimToken: claimToken,
+          pendingOperationLeaseExpiresAt: leaseUntil,
+        },
       });
 
       return {
         sessionId: row.id,
         eventId: row.event_id,
         tenantId: event.tenantId,
+        claimToken,
         operation: row.pending_operation as SessionPendingOperation,
         seats,
       };
@@ -752,6 +786,7 @@ export class SessionsService {
         claim.tenantId,
         claim.eventId,
         claim.sessionId,
+        claim.claimToken,
         claim.seats,
       );
       return true;
@@ -763,39 +798,104 @@ export class SessionsService {
       claim.tenantId,
       claim.eventId,
       claim.sessionId,
+      claim.claimToken,
       targetStatus,
       claim.seats,
     );
     return true;
   }
 
+  async renewSessionClaimLease(
+    sessionId: string,
+    claimToken: string,
+    expectedOp: SessionPendingOperation,
+    leaseSeconds = LIFECYCLE_LEASE_SECONDS,
+  ): Promise<boolean> {
+    const renewed = await this.prisma.$executeRaw`
+      UPDATE sessions
+      SET pending_operation_lease_expires_at = NOW() + (${leaseSeconds} * INTERVAL '1 second'),
+          pending_operation_next_retry_at = NOW() + (${leaseSeconds} * INTERVAL '1 second')
+      WHERE id = ${sessionId}::uuid
+        AND pending_operation = ${expectedOp}
+        AND pending_operation_claim_token = ${claimToken}::uuid
+    `;
+    return Number(renewed) === 1;
+  }
+
+  private startSessionLeaseHeartbeat(
+    sessionId: string,
+    claimToken: string,
+    expectedOp: SessionPendingOperation,
+  ): { stop: () => Promise<void> } {
+    let stopped = false;
+    let inFlight: Promise<void> | null = null;
+    const timer = setInterval(() => {
+      if (stopped || inFlight) {
+        return;
+      }
+      inFlight = this.renewSessionClaimLease(sessionId, claimToken, expectedOp)
+        .then(() => undefined)
+        .catch((error: unknown) => {
+          this.logger.warn(
+            `Session ${sessionId} lease renewal failed: ${sanitizeErrorMessage(error)}`,
+          );
+        })
+        .finally(() => {
+          inFlight = null;
+        });
+    }, LIFECYCLE_LEASE_RENEW_INTERVAL_MS);
+    timer.unref?.();
+
+    return {
+      stop: async () => {
+        stopped = true;
+        clearInterval(timer);
+        if (inFlight) {
+          await inFlight;
+        }
+      },
+    };
+  }
+
   private async executeAndFinalizeInitInventory(
     tenantId: string,
     eventId: string,
     sessionId: string,
+    claimToken: string,
     seats: TicketingSeatSnapshot[],
   ): Promise<SessionResponse> {
+    const heartbeat = this.startSessionLeaseHeartbeat(
+      sessionId,
+      claimToken,
+      'INIT_INVENTORY',
+    );
     try {
       const syncResult = await this.ticketingClient.syncSessionInventory([
         { sessionId, seats },
       ]);
       this.ticketingClient.assertAllSessionsSynced([sessionId], syncResult);
     } catch (error) {
-      await this.recordSessionPendingFailure(sessionId, 'INIT_INVENTORY', error);
+      await this.recordSessionPendingFailure(sessionId, 'INIT_INVENTORY', claimToken, error);
       throw error;
+    } finally {
+      await heartbeat.stop();
     }
 
     try {
       return await this.prisma.$transaction(async (tx) => {
-        await this.lockEventOrThrow(tx, tenantId, eventId);
+        const event = await this.lockEventOrThrow(tx, tenantId, eventId);
         const session = await this.lockSessionOrThrow(tx, sessionId, eventId);
 
-        if (session.pending_operation !== 'INIT_INVENTORY') {
-          const current = await tx.session.findUniqueOrThrow({
-            where: { id: sessionId },
-            include: { timeSlot: { select: { startsAt: true, endsAt: true } } },
-          });
-          return mapSession(current);
+        if (
+          event.pendingOperation !== null ||
+          session.pending_operation !== 'INIT_INVENTORY' ||
+          session.pending_operation_claim_token !== claimToken
+        ) {
+          throw new AppException(
+            ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
+            `Session inventory initialization could not be finalized because state or ownership changed concurrently (status="${session.status}", pendingOperation="${session.pending_operation ?? 'none'}")`,
+            HttpStatus.CONFLICT,
+          );
         }
 
         const updated = await tx.session.update({
@@ -806,7 +906,9 @@ export class SessionsService {
         return mapSession(updated);
       });
     } catch (error) {
-      await this.recordSessionPendingFailure(sessionId, 'INIT_INVENTORY', error);
+      if (!(error instanceof AppException && error.code === ERROR_CODES.LIFECYCLE_OPERATION_PENDING)) {
+        await this.recordSessionPendingFailure(sessionId, 'INIT_INVENTORY', claimToken, error);
+      }
       throw error;
     }
   }
@@ -815,6 +917,7 @@ export class SessionsService {
     tenantId: string,
     eventId: string,
     sessionId: string,
+    claimToken: string,
     targetStatus: 'CANCELLED' | 'COMPLETED',
     seatsSnapshot: TicketingSeatSnapshot[],
   ): Promise<SessionTransitionResponse> {
@@ -823,14 +926,17 @@ export class SessionsService {
     const closeReason =
       targetStatus === 'CANCELLED' ? 'SESSION_CANCELLED' : 'SESSION_COMPLETED';
 
+    const heartbeat = this.startSessionLeaseHeartbeat(sessionId, claimToken, targetOp);
     try {
       await this.ticketingClient.closeSessionSales(
         [{ sessionId, seats: seatsSnapshot }],
         closeReason,
       );
     } catch (error) {
-      await this.recordSessionPendingFailure(sessionId, targetOp, error);
+      await this.recordSessionPendingFailure(sessionId, targetOp, claimToken, error);
       throw error;
+    } finally {
+      await heartbeat.stop();
     }
 
     try {
@@ -838,10 +944,14 @@ export class SessionsService {
         const event = await this.lockEventOrThrow(tx, tenantId, eventId);
         const session = await this.lockSessionOrThrow(tx, sessionId, eventId);
 
-        if (session.pending_operation !== targetOp || session.status !== 'SCHEDULED') {
+        if (
+          session.pending_operation !== targetOp ||
+          session.status !== 'SCHEDULED' ||
+          session.pending_operation_claim_token !== claimToken
+        ) {
           throw new AppException(
             ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
-            `Session transition could not be finalized because state changed concurrently (status="${session.status}", pendingOperation="${session.pending_operation ?? 'none'}")`,
+            `Session transition could not be finalized because state or ownership changed concurrently (status="${session.status}", pendingOperation="${session.pending_operation ?? 'none'}")`,
             HttpStatus.CONFLICT,
           );
         }
@@ -880,7 +990,7 @@ export class SessionsService {
       });
     } catch (error) {
       if (!(error instanceof AppException && error.code === ERROR_CODES.LIFECYCLE_OPERATION_PENDING)) {
-        await this.recordSessionPendingFailure(sessionId, targetOp, error);
+        await this.recordSessionPendingFailure(sessionId, targetOp, claimToken, error);
       }
       throw error;
     }
@@ -889,21 +999,30 @@ export class SessionsService {
   private async recordSessionPendingFailure(
     sessionId: string,
     expectedOp: SessionPendingOperation,
+    claimToken: string,
     error: unknown,
   ): Promise<void> {
     const sanitized = sanitizeErrorMessage(error);
     try {
       await this.prisma.$transaction(async (tx) => {
         const locked = await tx.$queryRaw<
-          Array<{ pending_operation: string | null; pending_operation_attempts: number }>
+          Array<{
+            pending_operation: string | null;
+            pending_operation_attempts: number;
+            pending_operation_claim_token: string | null;
+          }>
         >`
-          SELECT pending_operation, pending_operation_attempts
+          SELECT pending_operation, pending_operation_attempts, pending_operation_claim_token
           FROM sessions
           WHERE id = ${sessionId}::uuid
           FOR UPDATE
         `;
         const row = locked[0];
-        if (!row || row.pending_operation !== expectedOp) {
+        if (
+          !row ||
+          row.pending_operation !== expectedOp ||
+          row.pending_operation_claim_token !== claimToken
+        ) {
           return;
         }
         const nextAttempts = (row.pending_operation_attempts ?? 0) + 1;
@@ -914,6 +1033,8 @@ export class SessionsService {
             pendingOperationAttempts: nextAttempts,
             pendingOperationNextRetryAt: new Date(Date.now() + backoffMs),
             pendingOperationLastError: sanitized,
+            pendingOperationClaimToken: null,
+            pendingOperationLeaseExpiresAt: null,
           },
         });
       });
@@ -1050,7 +1171,16 @@ export class SessionsService {
     eventId: string,
   ): Promise<LockedSessionRow> {
     const locked = await tx.$queryRaw<LockedSessionRow[]>`
-      SELECT id, event_id, venue_id, time_slot_id, status, pending_operation, pending_operation_attempts
+      SELECT
+        id,
+        event_id,
+        venue_id,
+        time_slot_id,
+        status,
+        pending_operation,
+        pending_operation_attempts,
+        pending_operation_claim_token,
+        pending_operation_lease_expires_at
       FROM sessions
       WHERE id = ${sessionId}::uuid AND event_id = ${eventId}::uuid
       FOR UPDATE
@@ -1063,7 +1193,11 @@ export class SessionsService {
         HttpStatus.NOT_FOUND,
       );
     }
-    return row;
+    return {
+      ...row,
+      pending_operation_claim_token: row.pending_operation_claim_token ?? null,
+      pending_operation_lease_expires_at: row.pending_operation_lease_expires_at ?? null,
+    };
   }
 
   private async loadVenueSeatSnapshots(
