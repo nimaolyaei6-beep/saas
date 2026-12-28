@@ -90,6 +90,8 @@ export interface PublishBatchOptions {
 
 interface BatchLeaseHeartbeat {
   isOwnershipLost: (paymentId: string) => boolean;
+  waitForInFlight: () => Promise<void>;
+  settleAndRelease: (paymentId: string) => Promise<boolean>;
   markReleased: (paymentId: string) => void;
   stop: () => Promise<void>;
 }
@@ -232,6 +234,7 @@ export class OrderPaidPublisherService implements OnModuleDestroy {
         try {
           const message = this.buildEnvelope(row);
           const channel = await this.ensureConfirmChannel();
+          await heartbeat.waitForInFlight();
 
           if (this.isShuttingDown || heartbeat.isOwnershipLost(row.payment_id)) {
             this.logger.warn(
@@ -243,7 +246,7 @@ export class OrderPaidPublisherService implements OnModuleDestroy {
           usedChannel = channel;
           await this.publishMandatoryWithConfirm(channel, message, confirmTimeoutMs);
 
-          if (heartbeat.isOwnershipLost(row.payment_id)) {
+          if (await heartbeat.settleAndRelease(row.payment_id)) {
             this.logger.warn(
               `Stale OrderPaid owner ${claimToken} skipped finalization for payment ${row.payment_id} (lease renewal reported ownership lost while publish was in flight).`,
             );
@@ -273,7 +276,7 @@ export class OrderPaidPublisherService implements OnModuleDestroy {
             );
           }
         } catch (error) {
-          if (heartbeat.isOwnershipLost(row.payment_id)) {
+          if (await heartbeat.settleAndRelease(row.payment_id)) {
             this.logger.warn(
               `Stale OrderPaid owner ${claimToken} skipped failure update for payment ${row.payment_id} (ownership lost).`,
             );
@@ -411,6 +414,11 @@ export class OrderPaidPublisherService implements OnModuleDestroy {
     if (intervalMs <= 0 || activeIds.size === 0) {
       return {
         isOwnershipLost: (id) => lostIds.has(id),
+        waitForInFlight: async () => undefined,
+        settleAndRelease: async (id) => {
+          activeIds.delete(id);
+          return lostIds.has(id);
+        },
         markReleased: (id) => {
           activeIds.delete(id);
         },
@@ -457,17 +465,28 @@ export class OrderPaidPublisherService implements OnModuleDestroy {
     }, intervalMs);
     timer.unref?.();
 
+    const waitForInFlight = async (): Promise<void> => {
+      const current = inFlight;
+      if (current) {
+        await current;
+      }
+    };
+
     return {
       isOwnershipLost: (id) => lostIds.has(id),
+      waitForInFlight,
+      settleAndRelease: async (id) => {
+        await waitForInFlight();
+        activeIds.delete(id);
+        return lostIds.has(id);
+      },
       markReleased: (id) => {
         activeIds.delete(id);
       },
       stop: async () => {
         stopped = true;
         clearInterval(timer);
-        if (inFlight) {
-          await inFlight;
-        }
+        await waitForInFlight();
       },
     };
   }

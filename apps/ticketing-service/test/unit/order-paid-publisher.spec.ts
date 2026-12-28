@@ -783,4 +783,396 @@ describe('OrderPaidPublisherService', () => {
       }),
     );
   });
+
+  it('waits for an in-flight renewal to settle before starting RabbitMQ publication', async () => {
+    const createDeferred = <T,>() => {
+      let resolve!: (value: T | PromiseLike<T>) => void;
+      let reject!: (reason?: unknown) => void;
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    };
+    const flushMicrotasks = async (turns = 8) => {
+      for (let i = 0; i < turns; i += 1) {
+        await Promise.resolve();
+      }
+    };
+
+    const channelDeferred = createDeferred<ConfirmChannel>();
+    const renewStarted = createDeferred<void>();
+    const renewDeferred = createDeferred<boolean>();
+    const updateManyMock = jest.fn(async () => ({ count: 1 }));
+    const prisma = {
+      $transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) =>
+        cb({
+          $queryRaw: jest.fn(async () => [PAYMENT_ROW]),
+          $executeRaw: jest.fn(async () => 1),
+        }),
+      ),
+      $executeRaw: jest.fn(async () => 1),
+      payment: { updateMany: updateManyMock },
+    } as unknown as PrismaService;
+    const publisher = new OrderPaidPublisherService(
+      prisma,
+      {} as unknown as ConfigService<AppEnvConfig, true>,
+    );
+
+    jest.spyOn(publisher, 'renewClaimLease').mockImplementation(() => {
+      renewStarted.resolve();
+      return renewDeferred.promise;
+    });
+
+    const channel = makeFakeChannel((_opts, cb) => cb(null));
+    jest
+      .spyOn(
+        publisher as unknown as { ensureConfirmChannel: () => Promise<ConfirmChannel> },
+        'ensureConfirmChannel',
+      )
+      .mockReturnValue(channelDeferred.promise);
+
+    const batchPromise = publisher.publishPendingBatch(10, {
+      leaseSeconds: 60,
+      leaseRenewIntervalMs: 10,
+      confirmTimeoutMs: 5_000,
+    });
+
+    await renewStarted.promise;
+    channelDeferred.resolve(channel);
+    await flushMicrotasks();
+
+    expect(channel.publish).not.toHaveBeenCalled();
+
+    renewDeferred.reject(new Error('renewal rejected before publish'));
+    const summary = await batchPromise;
+
+    expect(summary).toEqual({ claimed: 1, published: 0, failed: 0 });
+    expect(channel.publish).not.toHaveBeenCalled();
+    expect(updateManyMock).not.toHaveBeenCalled();
+  });
+
+  it('Case A: waits for an in-flight renewal after RabbitMQ ACK before finalizing (skips on reject, proceeds on resolve)', async () => {
+    const createDeferred = <T,>() => {
+      let resolve!: (value: T | PromiseLike<T>) => void;
+      let reject!: (reason?: unknown) => void;
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    };
+    const flushMicrotasks = async (turns = 8) => {
+      for (let i = 0; i < turns; i += 1) {
+        await Promise.resolve();
+      }
+    };
+
+    const runCaseA = async (outcome: 'reject' | 'resolve') => {
+      const updateManyMock = jest.fn(async () => ({ count: 1 }));
+      const renewStarted = createDeferred<void>();
+      const renewDeferred = createDeferred<boolean>();
+      const publishStarted = createDeferred<void>();
+      let ackConfirm!: () => void;
+
+      const prisma = {
+        $transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) =>
+          cb({
+            $queryRaw: jest.fn(async () => [PAYMENT_ROW]),
+            $executeRaw: jest.fn(async () => 1),
+          }),
+        ),
+        $executeRaw: jest.fn(async () => 1),
+        payment: { updateMany: updateManyMock },
+      } as unknown as PrismaService;
+      const publisher = new OrderPaidPublisherService(
+        prisma,
+        {} as unknown as ConfigService<AppEnvConfig, true>,
+      );
+
+      jest.spyOn(publisher, 'renewClaimLease').mockImplementation(() => {
+        renewStarted.resolve();
+        return renewDeferred.promise;
+      });
+
+      const channel = makeFakeChannel((_opts, cb) => {
+        ackConfirm = () => cb(null);
+        publishStarted.resolve();
+      });
+      jest
+        .spyOn(
+          publisher as unknown as { ensureConfirmChannel: () => Promise<ConfirmChannel> },
+          'ensureConfirmChannel',
+        )
+        .mockResolvedValue(channel);
+
+      const batchPromise = publisher.publishPendingBatch(10, {
+        leaseSeconds: 60,
+        leaseRenewIntervalMs: 10,
+        confirmTimeoutMs: 5_000,
+      });
+
+      await Promise.all([publishStarted.promise, renewStarted.promise]);
+      ackConfirm();
+      await flushMicrotasks();
+
+      // Finalization MUST NOT start while the heartbeat renewal is unresolved.
+      expect(updateManyMock).not.toHaveBeenCalled();
+
+      if (outcome === 'reject') {
+        renewDeferred.reject(new Error('renewal failed after ACK'));
+        const summary = await batchPromise;
+        expect(summary).toEqual({ claimed: 1, published: 0, failed: 0 });
+        expect(updateManyMock).not.toHaveBeenCalled();
+      } else {
+        renewDeferred.resolve(true);
+        const summary = await batchPromise;
+        expect(summary).toEqual({ claimed: 1, published: 1, failed: 0 });
+        expect(updateManyMock).toHaveBeenCalledTimes(1);
+        expect(updateManyMock).toHaveBeenCalledWith(
+          expect.objectContaining({
+            where: {
+              id: PAYMENT_ROW.payment_id,
+              orderPaidClaimToken: expect.any(String),
+              orderPaidPublishedAt: null,
+            },
+            data: expect.objectContaining({
+              orderPaidPublishedAt: expect.any(Date),
+              orderPaidClaimToken: null,
+              orderPaidClaimExpiresAt: null,
+            }),
+          }),
+        );
+      }
+    };
+
+    await runCaseA('reject');
+    await runCaseA('resolve');
+  });
+
+  it('Case B: waits for an in-flight renewal after RabbitMQ failure before updating failure state (skips on reject, proceeds on resolve)', async () => {
+    const createDeferred = <T,>() => {
+      let resolve!: (value: T | PromiseLike<T>) => void;
+      let reject!: (reason?: unknown) => void;
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    };
+    const flushMicrotasks = async (turns = 8) => {
+      for (let i = 0; i < turns; i += 1) {
+        await Promise.resolve();
+      }
+    };
+
+    const runCaseB = async (outcome: 'reject' | 'resolve') => {
+      const updateManyMock = jest.fn(async () => ({ count: 1 }));
+      const renewStarted = createDeferred<void>();
+      const renewDeferred = createDeferred<boolean>();
+      const publishStarted = createDeferred<void>();
+      let nackConfirm!: () => void;
+
+      const prisma = {
+        $transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) =>
+          cb({
+            $queryRaw: jest.fn(async () => [PAYMENT_ROW]),
+            $executeRaw: jest.fn(async () => 1),
+          }),
+        ),
+        $executeRaw: jest.fn(async () => 1),
+        payment: { updateMany: updateManyMock },
+      } as unknown as PrismaService;
+      const publisher = new OrderPaidPublisherService(
+        prisma,
+        {} as unknown as ConfigService<AppEnvConfig, true>,
+      );
+
+      jest.spyOn(publisher, 'renewClaimLease').mockImplementation(() => {
+        renewStarted.resolve();
+        return renewDeferred.promise;
+      });
+
+      const channel = makeFakeChannel((_opts, cb) => {
+        nackConfirm = () => cb(new Error('broker nack during pending renewal'));
+        publishStarted.resolve();
+      });
+      jest
+        .spyOn(
+          publisher as unknown as { ensureConfirmChannel: () => Promise<ConfirmChannel> },
+          'ensureConfirmChannel',
+        )
+        .mockResolvedValue(channel);
+
+      const batchPromise = publisher.publishPendingBatch(10, {
+        leaseSeconds: 60,
+        leaseRenewIntervalMs: 10,
+        confirmTimeoutMs: 5_000,
+      });
+
+      await Promise.all([publishStarted.promise, renewStarted.promise]);
+      nackConfirm();
+      await flushMicrotasks();
+
+      // Failure update MUST NOT start while the heartbeat renewal is unresolved.
+      expect(updateManyMock).not.toHaveBeenCalled();
+
+      if (outcome === 'reject') {
+        renewDeferred.reject(new Error('renewal failed after NACK'));
+        const summary = await batchPromise;
+        expect(summary).toEqual({ claimed: 1, published: 0, failed: 0 });
+        expect(updateManyMock).not.toHaveBeenCalled();
+      } else {
+        renewDeferred.resolve(true);
+        const summary = await batchPromise;
+        expect(summary).toEqual({ claimed: 1, published: 0, failed: 1 });
+        expect(updateManyMock).toHaveBeenCalledTimes(1);
+        expect(updateManyMock).toHaveBeenCalledWith(
+          expect.objectContaining({
+            where: {
+              id: PAYMENT_ROW.payment_id,
+              orderPaidClaimToken: expect.any(String),
+              orderPaidPublishedAt: null,
+            },
+            data: expect.objectContaining({
+              orderPaidPublishAttempts: 1,
+              orderPaidNextPublishAt: expect.any(Date),
+              orderPaidLastError: expect.stringContaining('broker nack during pending renewal'),
+              orderPaidClaimToken: null,
+              orderPaidClaimExpiresAt: null,
+            }),
+          }),
+        );
+      }
+    };
+
+    await runCaseB('reject');
+    await runCaseB('resolve');
+  });
+
+  it('Case C: settling one payment keeps heartbeat renewals active for unrelated payments without marking them lost', async () => {
+    const createDeferred = <T,>() => {
+      let resolve!: (value: T | PromiseLike<T>) => void;
+      let reject!: (reason?: unknown) => void;
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    };
+    const flushMicrotasks = async (turns = 8) => {
+      for (let i = 0; i < turns; i += 1) {
+        await Promise.resolve();
+      }
+    };
+
+    const PAYMENT_ROW_2 = {
+      ...PAYMENT_ROW,
+      payment_id: '12345678-1234-4234-8234-123456789012',
+      order_paid_message_id: '87654321-4321-4321-8321-210987654321',
+    };
+
+    const updateManyMock = jest.fn(async () => ({ count: 1 }));
+    const round1P1Started = createDeferred<void>();
+    const round1P2Started = createDeferred<void>();
+    const round1P1 = createDeferred<boolean>();
+    const round1P2 = createDeferred<boolean>();
+    const round2P2Started = createDeferred<void>();
+    const p1PublishStarted = createDeferred<void>();
+    const p2PublishStarted = createDeferred<void>();
+    let confirmP1!: () => void;
+    let confirmP2!: () => void;
+    const renewHistory: string[] = [];
+
+    const prisma = {
+      $transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) =>
+        cb({
+          $queryRaw: jest.fn(async () => [PAYMENT_ROW, PAYMENT_ROW_2]),
+          $executeRaw: jest.fn(async () => 2),
+        }),
+      ),
+      $executeRaw: jest.fn(async () => 1),
+      payment: { updateMany: updateManyMock },
+    } as unknown as PrismaService;
+    const publisher = new OrderPaidPublisherService(
+      prisma,
+      {} as unknown as ConfigService<AppEnvConfig, true>,
+    );
+
+    jest.spyOn(publisher, 'renewClaimLease').mockImplementation(async (paymentId) => {
+      renewHistory.push(paymentId);
+      const countForId = renewHistory.filter((id) => id === paymentId).length;
+      if (paymentId === PAYMENT_ROW.payment_id && countForId === 1) {
+        round1P1Started.resolve();
+        return round1P1.promise;
+      }
+      if (paymentId === PAYMENT_ROW_2.payment_id && countForId === 1) {
+        round1P2Started.resolve();
+        return round1P2.promise;
+      }
+      if (paymentId === PAYMENT_ROW_2.payment_id && countForId >= 2) {
+        round2P2Started.resolve();
+        return true;
+      }
+      return true;
+    });
+
+    const channel = makeFakeChannel((opts, cb) => {
+      if (opts.messageId === PAYMENT_ROW.order_paid_message_id) {
+        confirmP1 = () => cb(null);
+        p1PublishStarted.resolve();
+      } else {
+        confirmP2 = () => cb(null);
+        p2PublishStarted.resolve();
+      }
+    });
+    jest
+      .spyOn(
+        publisher as unknown as { ensureConfirmChannel: () => Promise<ConfirmChannel> },
+        'ensureConfirmChannel',
+      )
+      .mockResolvedValue(channel);
+
+    const batchPromise = publisher.publishPendingBatch(20, {
+      leaseSeconds: 60,
+      leaseRenewIntervalMs: 10,
+      confirmTimeoutMs: 5_000,
+    });
+
+    await Promise.all([
+      p1PublishStarted.promise,
+      round1P1Started.promise,
+      round1P2Started.promise,
+    ]);
+    confirmP1();
+    await flushMicrotasks();
+
+    // Payment 1 must wait for the in-flight round before any DB update.
+    expect(updateManyMock).not.toHaveBeenCalled();
+
+    round1P1.reject(new Error('payment 1 lease renewal failed'));
+    round1P2.resolve(true);
+
+    // Wait for payment 2 to start publishing and receive a subsequent heartbeat renewal round.
+    await Promise.all([p2PublishStarted.promise, round2P2Started.promise]);
+    confirmP2();
+
+    const summary = await batchPromise;
+    expect(summary).toEqual({ claimed: 2, published: 1, failed: 0 });
+    expect(renewHistory.filter((id) => id === PAYMENT_ROW.payment_id)).toHaveLength(1);
+    expect(renewHistory.filter((id) => id === PAYMENT_ROW_2.payment_id).length).toBeGreaterThanOrEqual(2);
+    expect(updateManyMock).toHaveBeenCalledTimes(1);
+    expect(updateManyMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          id: PAYMENT_ROW_2.payment_id,
+          orderPaidClaimToken: expect.any(String),
+          orderPaidPublishedAt: null,
+        }),
+        data: expect.objectContaining({
+          orderPaidPublishedAt: expect.any(Date),
+        }),
+      }),
+    );
+  });
 });

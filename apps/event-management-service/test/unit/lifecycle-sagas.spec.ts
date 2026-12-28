@@ -772,4 +772,393 @@ describe('Event Management saga fencing & strict client checks', () => {
     }
     expect(failHttp.sessionTxMock).not.toHaveBeenCalled();
   });
+
+  it('settles in-flight heartbeat renewals deterministically before recording failures or finalizing across all five saga operations', async () => {
+    const createDeferred = <T,>() => {
+      let resolve!: (value: T | PromiseLike<T>) => void;
+      let reject!: (reason?: unknown) => void;
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    };
+    const flushMicrotasks = async (turns = 8) => {
+      for (let i = 0; i < turns; i += 1) {
+        await Promise.resolve();
+      }
+    };
+
+    type OpName =
+      | 'EVENT_PUBLISH'
+      | 'EVENT_CANCEL'
+      | 'SESSION_INIT_INVENTORY'
+      | 'SESSION_CANCEL'
+      | 'SESSION_COMPLETE';
+
+    const operations: OpName[] = [
+      'EVENT_PUBLISH',
+      'EVENT_CANCEL',
+      'SESSION_INIT_INVENTORY',
+      'SESSION_CANCEL',
+      'SESSION_COMPLETE',
+    ];
+
+    const runOperationScenario = async (
+      op: OpName,
+      httpOutcome: 'reject' | 'resolve',
+      renewOutcome: 'reject' | 'resolve',
+    ) => {
+      const claimToken = '12121212-1212-4121-8121-121212121212';
+      const httpStarted = createDeferred<void>();
+      const httpDeferred = createDeferred<unknown>();
+      const renewStarted = createDeferred<void>();
+      const renewDeferred = createDeferred<number>();
+      let txCalls = 0;
+      const recordUpdateMock = jest.fn(async () => ({}));
+      const finalizeUpdateMock = jest.fn(async () => ({
+        id: op.startsWith('EVENT') ? EVENT_ID : SESSION_ID,
+        eventId: EVENT_ID,
+        venueId: VENUE_ID,
+        timeSlotId: SLOT_ID,
+        tenantId: TENANT_ID,
+        title: 'Test Event',
+        description: null,
+        category: 'CONCERT',
+        sessionDate: new Date('2026-12-30T00:00:00.000Z'),
+        ticketPrice: 50000n,
+        status:
+          op === 'EVENT_PUBLISH'
+            ? 'PUBLISHED'
+            : op === 'SESSION_INIT_INVENTORY'
+              ? 'SCHEDULED'
+              : op === 'SESSION_COMPLETE'
+                ? 'COMPLETED'
+                : 'CANCELLED',
+        pendingOperation: null,
+        pendingOperationLastError: null,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+        sessions: [],
+      }));
+
+      const makeTx = () => {
+        if (httpOutcome === 'reject') {
+          const pendingOp =
+            op === 'EVENT_PUBLISH'
+              ? 'PUBLISH'
+              : op === 'EVENT_CANCEL'
+                ? 'CANCEL'
+                : op === 'SESSION_INIT_INVENTORY'
+                  ? 'INIT_INVENTORY'
+                  : op === 'SESSION_CANCEL'
+                    ? 'CANCEL'
+                    : 'COMPLETE';
+          return {
+            $queryRaw: jest.fn(async () => [
+              {
+                pending_operation: pendingOp,
+                pending_operation_attempts: 0,
+                pending_operation_claim_token: claimToken,
+              },
+            ]),
+            event: { update: recordUpdateMock },
+            session: { update: recordUpdateMock },
+          };
+        }
+
+        if (op === 'EVENT_PUBLISH') {
+          return {
+            $queryRaw: jest
+              .fn<() => Promise<unknown>>()
+              .mockResolvedValueOnce([{ locked: '' }])
+              .mockResolvedValueOnce([
+                {
+                  id: EVENT_ID,
+                  tenant_id: TENANT_ID,
+                  status: 'DRAFT',
+                  pending_operation: 'PUBLISH',
+                  pending_operation_attempts: 0,
+                  pending_operation_claim_token: claimToken,
+                  pending_operation_lease_expires_at: new Date(Date.now() + 30_000),
+                },
+              ]),
+            event: { update: finalizeUpdateMock },
+          };
+        }
+
+        if (op === 'EVENT_CANCEL') {
+          return {
+            $queryRaw: jest.fn(async () => [
+              {
+                id: EVENT_ID,
+                tenant_id: TENANT_ID,
+                status: 'PUBLISHED',
+                pending_operation: 'CANCEL',
+                pending_operation_attempts: 0,
+                pending_operation_claim_token: claimToken,
+                pending_operation_lease_expires_at: new Date(Date.now() + 30_000),
+              },
+            ]),
+            session: {
+              updateMany: jest.fn(async () => ({ count: 1 })),
+              findMany: jest.fn(async () => [{ status: 'CANCELLED' }]),
+            },
+            event: { update: finalizeUpdateMock },
+          };
+        }
+
+        if (op === 'SESSION_INIT_INVENTORY') {
+          return {
+            $queryRaw: jest
+              .fn<() => Promise<unknown>>()
+              .mockResolvedValueOnce([
+                { id: EVENT_ID, tenant_id: TENANT_ID, status: 'PUBLISHED', pending_operation: null },
+              ])
+              .mockResolvedValueOnce([
+                {
+                  id: SESSION_ID,
+                  event_id: EVENT_ID,
+                  venue_id: VENUE_ID,
+                  time_slot_id: SLOT_ID,
+                  status: 'SCHEDULED',
+                  pending_operation: 'INIT_INVENTORY',
+                  pending_operation_attempts: 0,
+                  pending_operation_claim_token: claimToken,
+                  pending_operation_lease_expires_at: new Date(Date.now() + 30_000),
+                },
+              ]),
+            session: { update: finalizeUpdateMock },
+          };
+        }
+
+        const pendingOp = op === 'SESSION_CANCEL' ? 'CANCEL' : 'COMPLETE';
+        const terminalStatus = op === 'SESSION_CANCEL' ? 'CANCELLED' : 'COMPLETED';
+        return {
+          $queryRaw: jest
+            .fn<() => Promise<unknown>>()
+            .mockResolvedValueOnce([
+              { id: EVENT_ID, tenant_id: TENANT_ID, status: 'PUBLISHED', pending_operation: null },
+            ])
+            .mockResolvedValueOnce([
+              {
+                id: SESSION_ID,
+                event_id: EVENT_ID,
+                venue_id: VENUE_ID,
+                time_slot_id: SLOT_ID,
+                status: 'SCHEDULED',
+                pending_operation: pendingOp,
+                pending_operation_attempts: 0,
+                pending_operation_claim_token: claimToken,
+                pending_operation_lease_expires_at: new Date(Date.now() + 30_000),
+              },
+            ]),
+          session: {
+            update: finalizeUpdateMock,
+            findMany: jest.fn(async () => [{ status: terminalStatus }]),
+          },
+          event: { update: jest.fn(async () => ({})) },
+        };
+      };
+
+      const txMock = jest.fn(async (cb: (t: unknown) => Promise<unknown>) => {
+        txCalls += 1;
+        return cb(makeTx());
+      });
+      const renewMock = jest.fn(() => {
+        renewStarted.resolve();
+        return renewDeferred.promise;
+      });
+      const ticketing = {
+        syncSessionInventory: jest.fn(() => {
+          httpStarted.resolve();
+          return httpDeferred.promise;
+        }),
+        assertAllSessionsSynced: jest.fn(),
+        closeSessionSales: jest.fn(() => {
+          httpStarted.resolve();
+          return httpDeferred.promise;
+        }),
+      } as unknown as TicketingClientService;
+      const prisma = {
+        $executeRaw: renewMock,
+        $transaction: txMock,
+      } as unknown as PrismaService;
+
+      const eventsService = new EventsService(prisma, ticketing);
+      const origEventHb = (eventsService as unknown as {
+        startEventLeaseHeartbeat: (id: string, tok: string, o: 'PUBLISH' | 'CANCEL', ms?: number) => unknown;
+      }).startEventLeaseHeartbeat.bind(eventsService);
+      jest
+        .spyOn(
+          eventsService as unknown as {
+            startEventLeaseHeartbeat: (id: string, tok: string, o: 'PUBLISH' | 'CANCEL', ms?: number) => unknown;
+          },
+          'startEventLeaseHeartbeat',
+        )
+        .mockImplementation((id, tok, o) => origEventHb(id, tok, o, 10));
+
+      const sessionsService = new SessionsService(prisma, ticketing);
+      const origSessionHb = (sessionsService as unknown as {
+        startSessionLeaseHeartbeat: (id: string, tok: string, o: 'INIT_INVENTORY' | 'CANCEL' | 'COMPLETE', ms?: number) => unknown;
+      }).startSessionLeaseHeartbeat.bind(sessionsService);
+      jest
+        .spyOn(
+          sessionsService as unknown as {
+            startSessionLeaseHeartbeat: (id: string, tok: string, o: 'INIT_INVENTORY' | 'CANCEL' | 'COMPLETE', ms?: number) => unknown;
+          },
+          'startSessionLeaseHeartbeat',
+        )
+        .mockImplementation((id, tok, o) => origSessionHb(id, tok, o, 10));
+
+      const opPromise = (() => {
+        switch (op) {
+          case 'EVENT_PUBLISH':
+            return (eventsService as unknown as {
+              executeAndFinalizePublish: (
+                t: string,
+                e: string,
+                c: string,
+                p: Array<{ sessionId: string; seats: Array<{ seatId: string; rowLabel: string; seatNumber: number }> }>,
+                ids: string[],
+              ) => Promise<unknown>;
+            }).executeAndFinalizePublish(
+              TENANT_ID,
+              EVENT_ID,
+              claimToken,
+              [{ sessionId: SESSION_ID, seats: [{ seatId: SEAT_ID, rowLabel: 'A', seatNumber: 1 }] }],
+              [SESSION_ID],
+            );
+          case 'EVENT_CANCEL':
+            return (eventsService as unknown as {
+              executeAndFinalizeCancel: (
+                t: string,
+                e: string,
+                c: string,
+                p: Array<{ sessionId: string; seats: Array<{ seatId: string; rowLabel: string; seatNumber: number }> }>,
+              ) => Promise<unknown>;
+            }).executeAndFinalizeCancel(TENANT_ID, EVENT_ID, claimToken, [
+              { sessionId: SESSION_ID, seats: [{ seatId: SEAT_ID, rowLabel: 'A', seatNumber: 1 }] },
+            ]);
+          case 'SESSION_INIT_INVENTORY':
+            return (sessionsService as unknown as {
+              executeAndFinalizeInitInventory: (
+                t: string,
+                e: string,
+                s: string,
+                c: string,
+                seats: unknown[],
+              ) => Promise<unknown>;
+            }).executeAndFinalizeInitInventory(TENANT_ID, EVENT_ID, SESSION_ID, claimToken, []);
+          case 'SESSION_CANCEL':
+            return (sessionsService as unknown as {
+              executeAndFinalizeSessionTransition: (
+                t: string,
+                e: string,
+                s: string,
+                c: string,
+                st: 'CANCELLED' | 'COMPLETED',
+                seats: unknown[],
+              ) => Promise<unknown>;
+            }).executeAndFinalizeSessionTransition(
+              TENANT_ID,
+              EVENT_ID,
+              SESSION_ID,
+              claimToken,
+              'CANCELLED',
+              [],
+            );
+          case 'SESSION_COMPLETE':
+            return (sessionsService as unknown as {
+              executeAndFinalizeSessionTransition: (
+                t: string,
+                e: string,
+                s: string,
+                c: string,
+                st: 'CANCELLED' | 'COMPLETED',
+                seats: unknown[],
+              ) => Promise<unknown>;
+            }).executeAndFinalizeSessionTransition(
+              TENANT_ID,
+              EVENT_ID,
+              SESSION_ID,
+              claimToken,
+              'COMPLETED',
+              [],
+            );
+        }
+      })();
+
+      await Promise.all([httpStarted.promise, renewStarted.promise]);
+
+      if (httpOutcome === 'reject') {
+        httpDeferred.reject(new Error(`http failed for ${op}`));
+      } else if (op === 'EVENT_PUBLISH' || op === 'SESSION_INIT_INVENTORY') {
+        httpDeferred.resolve({
+          sessions: [{ sessionId: SESSION_ID, status: 'SYNCED', inserted: 1, updated: 0, deleted: 0, preserved: 0 }],
+          batchCount: 1,
+        });
+      } else {
+        httpDeferred.resolve(makeClosePayload([SESSION_ID]));
+      }
+
+      await flushMicrotasks();
+
+      // Neither pending-failure recording nor finalization may begin while heartbeat renewal is unresolved.
+      expect(txCalls).toBe(0);
+      expect(recordUpdateMock).not.toHaveBeenCalled();
+      expect(finalizeUpdateMock).not.toHaveBeenCalled();
+
+      if (renewOutcome === 'reject') {
+        renewDeferred.reject(new Error(`renewal rejected for ${op}`));
+      } else {
+        renewDeferred.resolve(1);
+      }
+
+      if (httpOutcome === 'reject') {
+        await expect(opPromise).rejects.toThrow(`http failed for ${op}`);
+        if (renewOutcome === 'reject') {
+          expect(txCalls).toBe(0);
+          expect(recordUpdateMock).not.toHaveBeenCalled();
+          expect(finalizeUpdateMock).not.toHaveBeenCalled();
+        } else {
+          expect(txCalls).toBe(1);
+          expect(recordUpdateMock).toHaveBeenCalledTimes(1);
+          expect(recordUpdateMock).toHaveBeenCalledWith(
+            expect.objectContaining({
+              data: expect.objectContaining({
+                pendingOperationAttempts: 1,
+                pendingOperationLastError: expect.stringContaining(`http failed for ${op}`),
+                pendingOperationClaimToken: null,
+                pendingOperationLeaseExpiresAt: null,
+              }),
+            }),
+          );
+          expect(finalizeUpdateMock).not.toHaveBeenCalled();
+        }
+      } else if (renewOutcome === 'reject') {
+        await expect(opPromise).rejects.toMatchObject({
+          status: HttpStatus.CONFLICT,
+          code: ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
+        });
+        expect(txCalls).toBe(0);
+        expect(recordUpdateMock).not.toHaveBeenCalled();
+        expect(finalizeUpdateMock).not.toHaveBeenCalled();
+      } else {
+        await expect(opPromise).resolves.toBeDefined();
+        expect(txCalls).toBe(1);
+        expect(finalizeUpdateMock).toHaveBeenCalledTimes(1);
+        expect(recordUpdateMock).not.toHaveBeenCalled();
+      }
+
+      expect(renewMock).toHaveBeenCalledTimes(1);
+    };
+
+    for (const op of operations) {
+      await runOperationScenario(op, 'reject', 'reject');
+      await runOperationScenario(op, 'reject', 'resolve');
+      await runOperationScenario(op, 'resolve', 'reject');
+      await runOperationScenario(op, 'resolve', 'resolve');
+    }
+  });
 });

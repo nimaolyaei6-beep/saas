@@ -841,8 +841,9 @@ export class EventsService {
       stop: async () => {
         stopped = true;
         clearInterval(timer);
-        if (inFlight) {
-          await inFlight;
+        const current = inFlight;
+        if (current) {
+          await current;
         }
       },
     };
@@ -884,6 +885,7 @@ export class EventsService {
       }
       this.ticketingClient.assertAllSessionsSynced(expectedSessionIds, syncResult);
     } catch (error) {
+      await heartbeat.stop();
       if (
         !heartbeat.isOwnershipLost() &&
         !(error instanceof AppException && error.code === ERROR_CODES.LIFECYCLE_OPERATION_PENDING)
@@ -959,6 +961,7 @@ export class EventsService {
           );
         }
       } catch (error) {
+        await heartbeat.stop();
         if (
           !heartbeat.isOwnershipLost() &&
           !(error instanceof AppException && error.code === ERROR_CODES.LIFECYCLE_OPERATION_PENDING)
