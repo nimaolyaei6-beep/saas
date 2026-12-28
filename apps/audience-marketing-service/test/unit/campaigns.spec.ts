@@ -1,15 +1,18 @@
+import 'reflect-metadata';
 import { describe, expect, it, jest } from '@jest/globals';
+import { plainToInstance } from 'class-transformer';
+import { validate } from 'class-validator';
 import type { VerifiedTenantContext } from '../../src/auth/jwt.types.js';
 import {
   CampaignsService,
   computeCampaignAggregateStatus,
 } from '../../src/campaigns/campaigns.service.js';
+import { CreateCampaignDto } from '../../src/campaigns/dto/campaign.dto.js';
 
 const TENANT_A = '11111111-1111-4111-8111-111111111111';
 const SEGMENT_1 = '22222222-2222-4222-8222-222222222222';
 const CAMPAIGN_1 = '33333333-3333-4333-8333-333333333333';
 const USER_1 = '44444444-4444-4444-8444-444444444444';
-const USER_2 = '55555555-5555-4555-8555-555555555555';
 const MSG_1 = '66666666-6666-4666-8666-666666666666';
 const MSG_2 = '77777777-7777-4777-8777-777777777777';
 
@@ -40,9 +43,67 @@ describe('CampaignsService', () => {
     expect(computeCampaignAggregateStatus(['FAILED'])).toBe('COMPLETED_WITH_ERRORS');
   });
 
+  it('rejects empty or whitespace-only campaign title and message in DTO validation', async () => {
+    const whitespaceTitle = plainToInstance(CreateCampaignDto, {
+      segmentId: SEGMENT_1,
+      title: '   \t\n  ',
+      message: 'Valid message',
+      channel: 'IN_APP',
+    });
+    const titleErrors = await validate(whitespaceTitle);
+    expect(titleErrors.some((e) => e.property === 'title')).toBe(true);
+
+    const whitespaceMessage = plainToInstance(CreateCampaignDto, {
+      segmentId: SEGMENT_1,
+      title: 'Valid title',
+      message: '   ',
+      channel: 'SMS_MOCK',
+    });
+    const messageErrors = await validate(whitespaceMessage);
+    expect(messageErrors.some((e) => e.property === 'message')).toBe(true);
+
+    const paddedValid = plainToInstance(CreateCampaignDto, {
+      segmentId: SEGMENT_1,
+      title: '  Early Bird  ',
+      message: '  Starts soon!  ',
+      channel: 'IN_APP',
+    });
+    expect(await validate(paddedValid)).toHaveLength(0);
+    expect(paddedValid.title).toBe('Early Bird');
+    expect(paddedValid.message).toBe('Starts soon!');
+  });
+
+  it('rejects whitespace-only campaign title or message defensively at service layer', async () => {
+    const prisma = { $transaction: jest.fn() };
+    const service = new CampaignsService(prisma as never, {} as never, {} as never);
+
+    await expect(
+      service.createCampaign(activeTenantContext(), {
+        segmentId: SEGMENT_1,
+        title: '   ',
+        message: 'Hello',
+        channel: 'IN_APP',
+      }),
+    ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+
+    await expect(
+      service.createCampaign(activeTenantContext(), {
+        segmentId: SEGMENT_1,
+        title: 'Promo',
+        message: '\n\t ',
+        channel: 'IN_APP',
+      }),
+    ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+
   it('requires active subscription and treats maxCampaignsPerMonth=0 as zero allowed', async () => {
     const prisma = { $transaction: jest.fn() };
-    const segments = { evaluateEligibleUserIdsTx: jest.fn() };
+    const segments = {
+      hasEligibleProfilesTx: jest.fn(),
+      snapshotCampaignRecipientsTx: jest.fn(),
+    };
     const outbox = { publishPendingBatch: jest.fn(async () => ({ claimed: 0, published: 0, failed: 0 })) };
     const service = new CampaignsService(prisma as never, segments as never, outbox as never);
 
@@ -62,12 +123,14 @@ describe('CampaignsService', () => {
       $queryRaw: jest.fn(async () => [{ locked: '' }]),
       segment: { findFirst: jest.fn(async () => ({ id: SEGMENT_1, rulesJson: {} })) },
       campaign: { count: jest.fn(async () => 0), create: jest.fn() },
-      campaignRecipient: { createMany: jest.fn() },
     };
     const zeroQuotaPrisma = {
       $transaction: jest.fn(async (fn: (client: typeof tx) => Promise<unknown>) => fn(tx)),
     };
-    const zeroSegments = { evaluateEligibleUserIdsTx: jest.fn(async () => [USER_1]) };
+    const zeroSegments = {
+      hasEligibleProfilesTx: jest.fn(async () => true),
+      snapshotCampaignRecipientsTx: jest.fn(),
+    };
     const zeroService = new CampaignsService(
       zeroQuotaPrisma as never,
       zeroSegments as never,
@@ -87,6 +150,7 @@ describe('CampaignsService', () => {
     ).rejects.toMatchObject({ code: 'CAMPAIGN_QUOTA_EXCEEDED' });
 
     expect(tx.campaign.create).not.toHaveBeenCalled();
+    expect(zeroSegments.snapshotCampaignRecipientsTx).not.toHaveBeenCalled();
   });
 
   it('rejects empty-recipient campaigns without creating campaign or consuming quota', async () => {
@@ -94,12 +158,14 @@ describe('CampaignsService', () => {
       $queryRaw: jest.fn(async () => [{ locked: '' }]),
       segment: { findFirst: jest.fn(async () => ({ id: SEGMENT_1, rulesJson: {} })) },
       campaign: { count: jest.fn(async () => 0), create: jest.fn() },
-      campaignRecipient: { createMany: jest.fn() },
     };
     const prisma = {
       $transaction: jest.fn(async (fn: (client: typeof tx) => Promise<unknown>) => fn(tx)),
     };
-    const segments = { evaluateEligibleUserIdsTx: jest.fn(async () => []) };
+    const segments = {
+      hasEligibleProfilesTx: jest.fn(async () => false),
+      snapshotCampaignRecipientsTx: jest.fn(),
+    };
     const outbox = { publishPendingBatch: jest.fn(async () => ({ claimed: 0, published: 0, failed: 0 })) };
     const service = new CampaignsService(prisma as never, segments as never, outbox as never);
 
@@ -113,10 +179,11 @@ describe('CampaignsService', () => {
     ).rejects.toMatchObject({ code: 'CAMPAIGN_NO_RECIPIENTS' });
 
     expect(tx.campaign.create).not.toHaveBeenCalled();
+    expect(segments.snapshotCampaignRecipientsTx).not.toHaveBeenCalled();
     expect(outbox.publishPendingBatch).not.toHaveBeenCalled();
   });
 
-  it('creates campaign and recipient snapshot atomically and nudges outbox ONLY after commit', async () => {
+  it('creates campaign and snapshots recipients atomically inside PostgreSQL, nudging outbox ONLY after commit', async () => {
     const events: string[] = [];
     const tx = {
       $queryRaw: jest.fn(async () => {
@@ -134,15 +201,6 @@ describe('CampaignsService', () => {
           };
         }),
       },
-      campaignRecipient: {
-        createMany: jest.fn(async ({ data }: { data: Array<Record<string, unknown>> }) => {
-          events.push(`create_recipients:${data.length}`);
-          expect(data[0].requestMessageId).toBeTruthy();
-          expect(data[1].requestMessageId).toBeTruthy();
-          expect(data[0].requestMessageId).not.toBe(data[1].requestMessageId);
-          return { count: data.length };
-        }),
-      },
     };
     const prisma = {
       $transaction: jest.fn(async (fn: (client: typeof tx) => Promise<unknown>) => {
@@ -151,7 +209,16 @@ describe('CampaignsService', () => {
         return result;
       }),
     };
-    const segments = { evaluateEligibleUserIdsTx: jest.fn(async () => [USER_1, USER_2]) };
+    const segments = {
+      hasEligibleProfilesTx: jest.fn(async () => {
+        events.push('check_eligible');
+        return true;
+      }),
+      snapshotCampaignRecipientsTx: jest.fn(async () => {
+        events.push('snapshot_recipients:2500');
+        return 2500;
+      }),
+    };
     const outbox = {
       publishPendingBatch: jest.fn(async () => {
         events.push('outbox_nudge');
@@ -172,14 +239,48 @@ describe('CampaignsService', () => {
     );
 
     expect(created.status).toBe('PROCESSING');
-    expect(created.recipientCount).toBe(2);
+    expect(created.recipientCount).toBe(2500);
     expect(events).toEqual([
       'lock',
+      'check_eligible',
       'create_campaign',
-      'create_recipients:2',
+      'snapshot_recipients:2500',
       'commit',
       'outbox_nudge',
     ]);
+  });
+
+  it('aborts transaction and skips outbox nudge if snapshot inserts zero recipients', async () => {
+    const tx = {
+      $queryRaw: jest.fn(async () => [{ locked: '' }]),
+      segment: { findFirst: jest.fn(async () => ({ id: SEGMENT_1, rulesJson: {} })) },
+      campaign: {
+        count: jest.fn(async () => 0),
+        create: jest.fn(async ({ data }: { data: Record<string, unknown> }) => ({
+          ...data,
+          createdAt: new Date('2026-12-28T12:00:00Z'),
+        })),
+      },
+    };
+    const prisma = {
+      $transaction: jest.fn(async (fn: (client: typeof tx) => Promise<unknown>) => fn(tx)),
+    };
+    const segments = {
+      hasEligibleProfilesTx: jest.fn(async () => true),
+      snapshotCampaignRecipientsTx: jest.fn(async () => 0),
+    };
+    const outbox = { publishPendingBatch: jest.fn() };
+    const service = new CampaignsService(prisma as never, segments as never, outbox as never);
+
+    await expect(
+      service.createCampaign(activeTenantContext(), {
+        segmentId: SEGMENT_1,
+        title: 'Launch',
+        message: 'Welcome!',
+        channel: 'IN_APP',
+      }),
+    ).rejects.toMatchObject({ code: 'CAMPAIGN_NO_RECIPIENTS' });
+    expect(outbox.publishPendingBatch).not.toHaveBeenCalled();
   });
 
   it('rejects tenant mismatch, deduplicates repeated resultMessageId, and never overwrites final status', async () => {

@@ -4,7 +4,10 @@ import {
   AUDIENCE_DLX_EXCHANGE,
   AUDIENCE_ORDER_PAID_QUEUE,
   AudienceMessagingConsumerService,
+  CONSUMER_RECONNECT_MAX_DELAY_MS,
   MAX_CONSUMER_RETRIES,
+  RETRY_COUNT_HEADER,
+  computeConsumerReconnectDelayMs,
 } from '../../src/rabbitmq/audience-messaging.consumer.js';
 import {
   CampaignOutboxPublisherService,
@@ -316,5 +319,188 @@ describe('AudienceMessagingConsumerService', () => {
         Buffer.from(JSON.stringify(baseResult)),
       ),
     ).toMatchObject({ action: 'DLQ', reason: 'Tenant mismatch for campaign' });
+  });
+
+  it('computes bounded exponential backoff for consumer reconnects', () => {
+    expect(computeConsumerReconnectDelayMs(0)).toBe(5_000);
+    expect(computeConsumerReconnectDelayMs(1)).toBe(10_000);
+    expect(computeConsumerReconnectDelayMs(2)).toBe(20_000);
+    expect(computeConsumerReconnectDelayMs(3)).toBe(40_000);
+    expect(computeConsumerReconnectDelayMs(4)).toBe(CONSUMER_RECONNECT_MAX_DELAY_MS);
+    expect(computeConsumerReconnectDelayMs(20)).toBe(CONSUMER_RECONNECT_MAX_DELAY_MS);
+  });
+
+  it('ACKs original message ONLY after retry publish receives broker confirmation on ConfirmChannel', async () => {
+    const consumer = new AudienceMessagingConsumerService(
+      {} as never,
+      {} as never,
+      {} as never,
+    );
+    const ack = jest.fn();
+    const nack = jest.fn();
+    const publish = jest.fn(
+      (
+        _exchange: string,
+        _routingKey: string,
+        _body: Buffer,
+        _options: Record<string, unknown>,
+        cb: (err: unknown) => void,
+      ) => {
+        expect(ack).not.toHaveBeenCalled();
+        cb(null);
+        return true;
+      },
+    );
+    const fakeChannel = {
+      ack,
+      nack,
+      publish,
+      close: jest.fn(async () => undefined),
+    };
+    const fakeConnection = { close: jest.fn(async () => undefined) };
+
+    (consumer as unknown as { channel: unknown; connection: unknown }).channel = fakeChannel;
+    (consumer as unknown as { channel: unknown; connection: unknown }).connection = fakeConnection;
+
+    const msg = {
+      content: Buffer.from('{"test":true}'),
+      properties: {
+        contentType: 'application/json',
+        contentEncoding: 'utf-8',
+        messageId: MSG_ID,
+        correlationId: 'corr-1',
+        type: 'OrderPaid',
+        timestamp: 123456,
+        headers: { 'x-origin': 'ticketing' },
+      },
+    };
+
+    await consumer.applyDecision(
+      fakeChannel as never,
+      AUDIENCE_ORDER_PAID_QUEUE,
+      msg as never,
+      { action: 'RETRY', nextRetryCount: 2, reason: 'Transient DB error' },
+      fakeConnection as never,
+    );
+
+    expect(publish).toHaveBeenCalledWith(
+      '',
+      AUDIENCE_ORDER_PAID_QUEUE,
+      msg.content,
+      expect.objectContaining({
+        persistent: true,
+        mandatory: true,
+        messageId: MSG_ID,
+        correlationId: 'corr-1',
+        type: 'OrderPaid',
+        timestamp: 123456,
+        headers: {
+          'x-origin': 'ticketing',
+          [RETRY_COUNT_HEADER]: 2,
+        },
+      }),
+      expect.any(Function),
+    );
+    expect(ack).toHaveBeenCalledTimes(1);
+    expect(nack).not.toHaveBeenCalled();
+  });
+
+  it('does NOT ACK original message and recycles channel when retry publish is NACKed', async () => {
+    const consumer = new AudienceMessagingConsumerService(
+      {} as never,
+      {} as never,
+      {} as never,
+    );
+    const ack = jest.fn();
+    const nack = jest.fn();
+    const channelClose = jest.fn(async () => undefined);
+    const connectionClose = jest.fn(async () => undefined);
+    const fakeChannel = {
+      ack,
+      nack,
+      publish: jest.fn(
+        (
+          _exchange: string,
+          _routingKey: string,
+          _body: Buffer,
+          _options: Record<string, unknown>,
+          cb: (err: unknown) => void,
+        ) => {
+          cb(new Error('broker NACK'));
+          return true;
+        },
+      ),
+      close: channelClose,
+    };
+    const fakeConnection = { close: connectionClose };
+
+    (consumer as unknown as { channel: unknown; connection: unknown }).channel = fakeChannel;
+    (consumer as unknown as { channel: unknown; connection: unknown }).connection = fakeConnection;
+
+    const msg = {
+      content: Buffer.from('{"test":true}'),
+      properties: { messageId: MSG_ID, headers: {} },
+    };
+
+    await consumer.applyDecision(
+      fakeChannel as never,
+      AUDIENCE_ORDER_PAID_QUEUE,
+      msg as never,
+      { action: 'RETRY', nextRetryCount: 1, reason: 'Transient error' },
+      fakeConnection as never,
+    );
+
+    expect(ack).not.toHaveBeenCalled();
+    expect(nack).not.toHaveBeenCalled();
+    expect(channelClose).toHaveBeenCalledTimes(1);
+    expect(connectionClose).toHaveBeenCalledTimes(1);
+    expect((consumer as unknown as { channel: unknown }).channel).toBeNull();
+    expect((consumer as unknown as { reconnectTimer: unknown }).reconnectTimer).not.toBeNull();
+
+    await consumer.onModuleDestroy();
+    expect((consumer as unknown as { reconnectTimer: unknown }).reconnectTimer).toBeNull();
+  });
+
+  it('rejects in-flight retry confirms when channel closes or message is returned unroutable', async () => {
+    const consumer = new AudienceMessagingConsumerService(
+      {} as never,
+      {} as never,
+      {} as never,
+    );
+    const ack = jest.fn();
+    const fakeChannel = {
+      ack,
+      nack: jest.fn(),
+      publish: jest.fn(() => true),
+      close: jest.fn(async () => undefined),
+    };
+    const fakeConnection = { close: jest.fn(async () => undefined) };
+
+    (consumer as unknown as { channel: unknown; connection: unknown }).channel = fakeChannel;
+    (consumer as unknown as { channel: unknown; connection: unknown }).connection = fakeConnection;
+
+    const msg = {
+      content: Buffer.from('{"test":true}'),
+      properties: { messageId: MSG_ID, headers: {} },
+    };
+
+    const decisionPromise = consumer.applyDecision(
+      fakeChannel as never,
+      AUDIENCE_ORDER_PAID_QUEUE,
+      msg as never,
+      { action: 'RETRY', nextRetryCount: 1, reason: 'DB busy' },
+      fakeConnection as never,
+    );
+
+    (
+      consumer as unknown as {
+        handleDisconnect: (reason: string, conn: unknown, ch: unknown) => void;
+      }
+    ).handleDisconnect('channel closed', fakeConnection, fakeChannel);
+
+    await decisionPromise;
+    expect(ack).not.toHaveBeenCalled();
+    expect((consumer as unknown as { channel: unknown }).channel).toBeNull();
+    await consumer.onModuleDestroy();
   });
 });

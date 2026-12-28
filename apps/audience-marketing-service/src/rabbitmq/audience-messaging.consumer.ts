@@ -14,8 +14,8 @@ import {
 } from '@event-saas/messaging-contracts';
 import {
   connect,
-  type Channel,
   type ChannelModel,
+  type ConfirmChannel,
   type ConsumeMessage,
 } from 'amqplib';
 import {
@@ -37,12 +37,37 @@ export const AUDIENCE_CAMPAIGN_DELIVERY_RESULT_DLQ =
 export const MAX_CONSUMER_RETRIES = 3;
 export const RETRY_COUNT_HEADER = 'x-audience-retry-count';
 export const CONSUMER_RECONNECT_DELAY_MS = 5_000;
+export const CONSUMER_RECONNECT_MAX_DELAY_MS = 60_000;
+export const CONSUMER_RETRY_CONFIRM_TIMEOUT_MS = 10_000;
 export const CONSUMER_PREFETCH = 10;
+
+export function computeConsumerReconnectDelayMs(attempt: number): number {
+  const safeAttempt = Math.max(0, Math.min(Math.trunc(attempt), 10));
+  return Math.min(
+    CONSUMER_RECONNECT_DELAY_MS * 2 ** safeAttempt,
+    CONSUMER_RECONNECT_MAX_DELAY_MS,
+  );
+}
 
 export type MessageProcessingDecision =
   | { action: 'ACK' }
   | { action: 'DLQ'; reason: string }
   | { action: 'RETRY'; nextRetryCount: number; reason: string };
+
+interface BrokerReturnedMessage {
+  fields?: {
+    replyCode?: number;
+    replyText?: string;
+  };
+}
+
+interface InFlightRetryConfirm {
+  channel: ConfirmChannel;
+  settled: boolean;
+  timer: NodeJS.Timeout;
+  resolve: () => void;
+  reject: (err: Error) => void;
+}
 
 function readRetryCount(msg: ConsumeMessage): number {
   const raw = msg.properties.headers?.[RETRY_COUNT_HEADER];
@@ -61,9 +86,14 @@ export class AudienceMessagingConsumerService
 {
   private readonly logger = new Logger(AudienceMessagingConsumerService.name);
   private connection: ChannelModel | null = null;
-  private channel: Channel | null = null;
+  private channel: ConfirmChannel | null = null;
+  private consumerTags: string[] = [];
   private reconnectTimer: NodeJS.Timeout | null = null;
+  private reconnectAttempt = 0;
+  private isConnecting = false;
   private isShuttingDown = false;
+  private nextRetrySeq = 0;
+  private readonly inFlightRetries = new Map<number, InFlightRetryConfirm>();
 
   constructor(
     private readonly configService: ConfigService<AppEnvConfig, true>,
@@ -72,7 +102,10 @@ export class AudienceMessagingConsumerService
   ) {}
 
   onModuleInit(): void {
-    if (process.env.NODE_ENV === 'test' && process.env.AUDIENCE_ENABLE_CONSUMER !== 'true') {
+    if (
+      process.env.NODE_ENV === 'test' &&
+      process.env.AUDIENCE_ENABLE_CONSUMER !== 'true'
+    ) {
       return;
     }
     this.scheduleConnect(0);
@@ -84,6 +117,9 @@ export class AudienceMessagingConsumerService
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    this.rejectAllInFlightRetries(
+      new Error('Audience RabbitMQ consumer shutting down'),
+    );
     await this.closeHandles();
   }
 
@@ -91,7 +127,7 @@ export class AudienceMessagingConsumerService
    * Asserts Audience-owned durable queues and DLQs bound to the shared saas.events
    * topic exchange. Never creates Notification queues or alters Ticketing's queue.
    */
-  async assertAudienceTopology(channel: Channel): Promise<void> {
+  async assertAudienceTopology(channel: ConfirmChannel): Promise<void> {
     await channel.assertExchange(SAAS_EVENTS_EXCHANGE, SAAS_EVENTS_EXCHANGE_TYPE, {
       durable: true,
     });
@@ -261,108 +297,124 @@ export class AudienceMessagingConsumerService
     }
   }
 
-  private scheduleConnect(delayMs: number): void {
-    if (this.isShuttingDown || this.reconnectTimer) {
-      return;
-    }
-    this.reconnectTimer = setTimeout(() => {
-      this.reconnectTimer = null;
-      this.connectAndConsume().catch((error: unknown) => {
-        const msg = error instanceof Error ? error.message : String(error);
-        this.logger.warn(
-          `Audience RabbitMQ consumer connection failed (retrying in ${CONSUMER_RECONNECT_DELAY_MS}ms): ${redactSensitiveText(msg)}`,
+  /**
+   * Publishes a retry message durably to the original queue on the ConfirmChannel
+   * with persistent=true and mandatory=true, resolving ONLY after broker confirm ACK
+   * and rejecting on NACK, basic.return, channel error/close, or timeout.
+   * Original message content and identifiers (messageId, correlationId, type, timestamp)
+   * are preserved unchanged; only x-audience-retry-count is updated.
+   */
+  publishRetryWithConfirm(
+    channel: ConfirmChannel,
+    queueName: string,
+    msg: ConsumeMessage,
+    nextRetryCount: number,
+    confirmTimeoutMs = CONSUMER_RETRY_CONFIRM_TIMEOUT_MS,
+  ): Promise<void> {
+    const seq = ++this.nextRetrySeq;
+
+    return new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const pending = this.inFlightRetries.get(seq);
+        if (pending && !pending.settled) {
+          pending.settled = true;
+          this.inFlightRetries.delete(seq);
+          reject(
+            new Error(
+              `Timed out waiting for RabbitMQ retry publish confirm (${confirmTimeoutMs}ms) on ${queueName}`,
+            ),
+          );
+        }
+      }, confirmTimeoutMs);
+      timer.unref?.();
+
+      const entry: InFlightRetryConfirm = {
+        channel,
+        settled: false,
+        timer,
+        resolve,
+        reject,
+      };
+      this.inFlightRetries.set(seq, entry);
+
+      try {
+        channel.publish(
+          '',
+          queueName,
+          msg.content,
+          {
+            persistent: true,
+            mandatory: true,
+            contentType: msg.properties.contentType ?? 'application/json',
+            contentEncoding: msg.properties.contentEncoding ?? 'utf-8',
+            messageId: msg.properties.messageId,
+            correlationId: msg.properties.correlationId,
+            type: msg.properties.type,
+            timestamp: msg.properties.timestamp,
+            headers: {
+              ...(msg.properties.headers ?? {}),
+              [RETRY_COUNT_HEADER]: nextRetryCount,
+            },
+          },
+          (err) => {
+            if (entry.settled) {
+              return;
+            }
+            entry.settled = true;
+            clearTimeout(entry.timer);
+            this.inFlightRetries.delete(seq);
+
+            if (err) {
+              entry.reject(
+                err instanceof Error
+                  ? err
+                  : new Error(
+                      `RabbitMQ broker NACKed retry publish on ${queueName}`,
+                    ),
+              );
+              return;
+            }
+
+            entry.resolve();
+          },
         );
-        this.scheduleConnect(CONSUMER_RECONNECT_DELAY_MS);
-      });
-    }, delayMs);
-    this.reconnectTimer.unref?.();
+      } catch (syncError) {
+        if (!entry.settled) {
+          entry.settled = true;
+          clearTimeout(entry.timer);
+          this.inFlightRetries.delete(seq);
+          entry.reject(
+            syncError instanceof Error
+              ? syncError
+              : new Error(String(syncError)),
+          );
+        }
+      }
+    });
   }
 
-  private async connectAndConsume(): Promise<void> {
-    if (this.isShuttingDown) {
-      return;
-    }
-
-    const rabbitMqUrl = this.configService.get('RABBITMQ_URL', { infer: true });
-    const connection = await connect(rabbitMqUrl, { timeout: 5_000 });
-
-    connection.on('error', (err) => {
-      this.logger.warn(
-        `RabbitMQ consumer connection error: ${redactSensitiveText(err?.message ?? 'unknown')}`,
-      );
-    });
-    connection.on('close', () => {
-      if (this.connection === connection) {
-        this.connection = null;
-        this.channel = null;
-      }
-      if (!this.isShuttingDown) {
-        this.scheduleConnect(CONSUMER_RECONNECT_DELAY_MS);
-      }
-    });
-
-    try {
-      const channel = await connection.createChannel();
-      channel.on('error', (err) => {
-        this.logger.warn(
-          `RabbitMQ consumer channel error: ${redactSensitiveText(err?.message ?? 'unknown')}`,
-        );
-      });
-
-      await channel.prefetch(CONSUMER_PREFETCH);
-      await this.assertAudienceTopology(channel);
-
-      await channel.consume(
-        AUDIENCE_ORDER_PAID_QUEUE,
-        async (msg) => {
-          if (!msg) {
-            return;
-          }
-          const retryCount = readRetryCount(msg);
-          const decision = await this.processOrderPaidMessage(msg.content, retryCount);
-          this.applyDecision(channel, AUDIENCE_ORDER_PAID_QUEUE, msg, decision);
-        },
-        { noAck: false },
-      );
-
-      await channel.consume(
-        AUDIENCE_CAMPAIGN_DELIVERY_RESULT_QUEUE,
-        async (msg) => {
-          if (!msg) {
-            return;
-          }
-          const retryCount = readRetryCount(msg);
-          const decision = await this.processCampaignDeliveryResultMessage(
-            msg.content,
-            retryCount,
-          );
-          this.applyDecision(
-            channel,
-            AUDIENCE_CAMPAIGN_DELIVERY_RESULT_QUEUE,
-            msg,
-            decision,
-          );
-        },
-        { noAck: false },
-      );
-
-      this.connection = connection;
-      this.channel = channel;
-      this.logger.log(
-        `Audience RabbitMQ consumer attached to ${AUDIENCE_ORDER_PAID_QUEUE} and ${AUDIENCE_CAMPAIGN_DELIVERY_RESULT_QUEUE}.`,
-      );
-    } catch (error) {
-      await connection.close().catch(() => undefined);
-      throw error;
-    }
-  }
-
-  private applyDecision(
-    channel: Channel,
+  /**
+   * Settles a consumed delivery strictly according to decision semantics:
+   * - ACK: Only after processing succeeded, OR after retry publish received broker confirm.
+   * - NACK(requeue=false): Only for DLQ decisions (routes to audience.dlx -> DLQ).
+   * - Unacked + channel recycle/backoff: When retry publish fails/NACKs/returns/times out.
+   *   Closing the consumer channel causes RabbitMQ to requeue the unacked delivery without
+   *   losing it or entering an immediate tight retry loop.
+   */
+  async applyDecision(
+    channel: ConfirmChannel,
     queueName: string,
     msg: ConsumeMessage,
     decision: MessageProcessingDecision,
-  ): void {
+    connection?: ChannelModel,
+  ): Promise<void> {
+    if (this.isShuttingDown || this.channel !== channel) {
+      this.logger.warn(
+        `Skipping delivery settlement on ${queueName} because consumer channel is no longer active.`,
+      );
+      return;
+    }
+
     try {
       if (decision.action === 'ACK') {
         channel.ack(msg);
@@ -373,24 +425,40 @@ export class AudienceMessagingConsumerService
         this.logger.warn(
           `Retrying message on ${queueName} (attempt ${decision.nextRetryCount}/${MAX_CONSUMER_RETRIES}): ${decision.reason}`,
         );
-        const published = channel.sendToQueue(queueName, msg.content, {
-          persistent: true,
-          contentType: msg.properties.contentType ?? 'application/json',
-          contentEncoding: msg.properties.contentEncoding ?? 'utf-8',
-          messageId: msg.properties.messageId,
-          type: msg.properties.type,
-          timestamp: msg.properties.timestamp,
-          headers: {
-            ...(msg.properties.headers ?? {}),
-            [RETRY_COUNT_HEADER]: decision.nextRetryCount,
-          },
-        });
-        if (published) {
-          channel.ack(msg);
-        } else {
-          // Broker buffer is full; requeue original safely instead of losing it.
-          channel.nack(msg, false, true);
+        try {
+          await this.publishRetryWithConfirm(
+            channel,
+            queueName,
+            msg,
+            decision.nextRetryCount,
+          );
+        } catch (retryError) {
+          const retryMsg =
+            retryError instanceof Error
+              ? retryError.message
+              : String(retryError);
+          this.logger.error(
+            `Confirmed retry publish failed on ${queueName}; leaving original message unacknowledged and recycling channel for safe requeue: ${redactSensitiveText(retryMsg)}`,
+          );
+          const targetConnection = connection ?? this.connection;
+          if (targetConnection) {
+            this.handleDisconnect(
+              `Retry publish confirmation failed on ${queueName}`,
+              targetConnection,
+              channel,
+            );
+          }
+          return;
         }
+
+        if (this.isShuttingDown || this.channel !== channel) {
+          this.logger.warn(
+            `Retry message confirmed on ${queueName}, but original consumer channel closed before ACK; redelivery will be handled idempotently.`,
+          );
+          return;
+        }
+
+        channel.ack(msg);
         return;
       }
 
@@ -404,13 +472,330 @@ export class AudienceMessagingConsumerService
     }
   }
 
+  private scheduleConnect(overrideDelayMs?: number): void {
+    if (
+      this.isShuttingDown ||
+      this.reconnectTimer ||
+      this.isConnecting ||
+      this.channel
+    ) {
+      return;
+    }
+
+    const delayMs =
+      overrideDelayMs ?? computeConsumerReconnectDelayMs(this.reconnectAttempt);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      void this.attemptReconnect();
+    }, delayMs);
+    this.reconnectTimer.unref?.();
+  }
+
+  private async attemptReconnect(): Promise<void> {
+    if (this.isShuttingDown || this.isConnecting || this.channel) {
+      return;
+    }
+
+    try {
+      await this.connectAndConsume();
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : String(error);
+      const nextDelayMs = computeConsumerReconnectDelayMs(this.reconnectAttempt);
+      this.reconnectAttempt += 1;
+      if (!this.isShuttingDown) {
+        this.logger.warn(
+          `Audience RabbitMQ consumer connection failed (retrying in ${nextDelayMs}ms): ${redactSensitiveText(msg)}`,
+        );
+        this.scheduleConnect(nextDelayMs);
+      }
+    }
+  }
+
+  private handleDisconnect(
+    reason: string,
+    sourceConnection: ChannelModel,
+    sourceChannel?: ConfirmChannel,
+  ): void {
+    const matchesChannel =
+      sourceChannel !== undefined && this.channel === sourceChannel;
+    const matchesConnection = this.connection === sourceConnection;
+
+    if (sourceChannel) {
+      this.rejectInFlightRetriesForChannel(
+        sourceChannel,
+        new Error(`RabbitMQ consumer channel unavailable: ${reason}`),
+      );
+    } else {
+      this.rejectAllInFlightRetries(
+        new Error(`RabbitMQ consumer connection unavailable: ${reason}`),
+      );
+    }
+
+    if (sourceChannel && !matchesChannel && !matchesConnection) {
+      return;
+    }
+    if (!sourceChannel && !matchesConnection) {
+      return;
+    }
+
+    const channelToClose = matchesChannel ? this.channel : sourceChannel ?? null;
+    const connectionToClose = matchesConnection ? this.connection : null;
+
+    if (matchesChannel || matchesConnection) {
+      this.channel = null;
+      this.consumerTags = [];
+    }
+    if (matchesConnection) {
+      this.connection = null;
+    }
+
+    if (channelToClose) {
+      void channelToClose.close().catch(() => undefined);
+    }
+    if (connectionToClose) {
+      void connectionToClose.close().catch(() => undefined);
+    }
+
+    if (!this.isShuttingDown) {
+      const delayMs = computeConsumerReconnectDelayMs(this.reconnectAttempt);
+      this.reconnectAttempt += 1;
+      this.logger.warn(
+        `Audience RabbitMQ consumer disconnected (${redactSensitiveText(reason)}); scheduling reconnect in ${delayMs}ms.`,
+      );
+      this.scheduleConnect(delayMs);
+    }
+  }
+
+  private async connectAndConsume(): Promise<void> {
+    if (this.isShuttingDown || this.isConnecting || this.channel) {
+      return;
+    }
+
+    this.isConnecting = true;
+    let connection: ChannelModel | null = null;
+    let channel: ConfirmChannel | null = null;
+
+    try {
+      const rabbitMqUrl = this.configService.get('RABBITMQ_URL', { infer: true });
+      connection = await connect(rabbitMqUrl, { timeout: 5_000 });
+
+      if (this.isShuttingDown) {
+        await connection.close().catch(() => undefined);
+        return;
+      }
+
+      const activeConnection = connection;
+      this.connection = activeConnection;
+
+      activeConnection.on('error', (err) => {
+        this.logger.warn(
+          `RabbitMQ consumer connection error: ${redactSensitiveText(err?.message ?? 'unknown')}`,
+        );
+      });
+      activeConnection.on('close', () => {
+        this.handleDisconnect('connection closed', activeConnection);
+      });
+
+      channel = await activeConnection.createConfirmChannel();
+      if (this.isShuttingDown || this.connection !== activeConnection) {
+        await channel.close().catch(() => undefined);
+        await activeConnection.close().catch(() => undefined);
+        return;
+      }
+
+      const activeChannel = channel;
+      this.channel = activeChannel;
+
+      activeChannel.on('error', (err) => {
+        this.logger.warn(
+          `RabbitMQ consumer channel error: ${redactSensitiveText(err?.message ?? 'unknown')}`,
+        );
+      });
+      activeChannel.on('close', () => {
+        this.handleDisconnect('channel closed', activeConnection, activeChannel);
+      });
+      activeChannel.on('return', (returned: BrokerReturnedMessage) => {
+        const replyCode = returned?.fields?.replyCode ?? 312;
+        const replyText = returned?.fields?.replyText ?? 'NO_ROUTE';
+        this.rejectInFlightRetriesForChannel(
+          activeChannel,
+          new Error(
+            `RabbitMQ returned unroutable retry message (${replyCode} ${replyText})`,
+          ),
+        );
+      });
+
+      await activeChannel.prefetch(CONSUMER_PREFETCH);
+      await this.assertAudienceTopology(activeChannel);
+
+      if (this.isShuttingDown || this.channel !== activeChannel) {
+        await activeChannel.close().catch(() => undefined);
+        await activeConnection.close().catch(() => undefined);
+        return;
+      }
+
+      const orderPaidConsumer = await activeChannel.consume(
+        AUDIENCE_ORDER_PAID_QUEUE,
+        async (msg) => {
+          if (!msg) {
+            this.handleDisconnect(
+              `consumer cancelled on ${AUDIENCE_ORDER_PAID_QUEUE}`,
+              activeConnection,
+              activeChannel,
+            );
+            return;
+          }
+          try {
+            const retryCount = readRetryCount(msg);
+            const decision = await this.processOrderPaidMessage(
+              msg.content,
+              retryCount,
+            );
+            await this.applyDecision(
+              activeChannel,
+              AUDIENCE_ORDER_PAID_QUEUE,
+              msg,
+              decision,
+              activeConnection,
+            );
+          } catch (error) {
+            const msgText =
+              error instanceof Error ? error.message : String(error);
+            this.logger.error(
+              `Unhandled error processing ${AUDIENCE_ORDER_PAID_QUEUE} delivery: ${redactSensitiveText(msgText)}`,
+            );
+            this.handleDisconnect(
+              `unhandled consumer error on ${AUDIENCE_ORDER_PAID_QUEUE}`,
+              activeConnection,
+              activeChannel,
+            );
+          }
+        },
+        { noAck: false },
+      );
+
+      const deliveryResultConsumer = await activeChannel.consume(
+        AUDIENCE_CAMPAIGN_DELIVERY_RESULT_QUEUE,
+        async (msg) => {
+          if (!msg) {
+            this.handleDisconnect(
+              `consumer cancelled on ${AUDIENCE_CAMPAIGN_DELIVERY_RESULT_QUEUE}`,
+              activeConnection,
+              activeChannel,
+            );
+            return;
+          }
+          try {
+            const retryCount = readRetryCount(msg);
+            const decision = await this.processCampaignDeliveryResultMessage(
+              msg.content,
+              retryCount,
+            );
+            await this.applyDecision(
+              activeChannel,
+              AUDIENCE_CAMPAIGN_DELIVERY_RESULT_QUEUE,
+              msg,
+              decision,
+              activeConnection,
+            );
+          } catch (error) {
+            const msgText =
+              error instanceof Error ? error.message : String(error);
+            this.logger.error(
+              `Unhandled error processing ${AUDIENCE_CAMPAIGN_DELIVERY_RESULT_QUEUE} delivery: ${redactSensitiveText(msgText)}`,
+            );
+            this.handleDisconnect(
+              `unhandled consumer error on ${AUDIENCE_CAMPAIGN_DELIVERY_RESULT_QUEUE}`,
+              activeConnection,
+              activeChannel,
+            );
+          }
+        },
+        { noAck: false },
+      );
+
+      if (this.isShuttingDown || this.channel !== activeChannel) {
+        await activeChannel.close().catch(() => undefined);
+        await activeConnection.close().catch(() => undefined);
+        return;
+      }
+
+      this.consumerTags = [
+        orderPaidConsumer.consumerTag,
+        deliveryResultConsumer.consumerTag,
+      ];
+      this.reconnectAttempt = 0;
+
+      this.logger.log(
+        `Audience RabbitMQ consumer attached to ${AUDIENCE_ORDER_PAID_QUEUE} and ${AUDIENCE_CAMPAIGN_DELIVERY_RESULT_QUEUE}.`,
+      );
+    } catch (error) {
+      if (channel && this.channel === channel) {
+        this.channel = null;
+      }
+      if (connection && this.connection === connection) {
+        this.connection = null;
+      }
+      this.consumerTags = [];
+
+      if (channel) {
+        this.rejectInFlightRetriesForChannel(
+          channel,
+          error instanceof Error
+            ? error
+            : new Error('RabbitMQ consumer setup failed'),
+        );
+        await channel.close().catch(() => undefined);
+      }
+      if (connection) {
+        await connection.close().catch(() => undefined);
+      }
+      throw error;
+    } finally {
+      this.isConnecting = false;
+    }
+  }
+
+  private rejectInFlightRetriesForChannel(
+    channel: ConfirmChannel,
+    error: Error,
+  ): void {
+    for (const [seq, entry] of this.inFlightRetries.entries()) {
+      if (entry.channel !== channel) {
+        continue;
+      }
+      if (!entry.settled) {
+        entry.settled = true;
+        clearTimeout(entry.timer);
+        entry.reject(error);
+      }
+      this.inFlightRetries.delete(seq);
+    }
+  }
+
+  private rejectAllInFlightRetries(error: Error): void {
+    for (const [seq, entry] of this.inFlightRetries.entries()) {
+      if (!entry.settled) {
+        entry.settled = true;
+        clearTimeout(entry.timer);
+        entry.reject(error);
+      }
+      this.inFlightRetries.delete(seq);
+    }
+  }
+
   private async closeHandles(): Promise<void> {
     const channel = this.channel;
     const connection = this.connection;
+    const tags = this.consumerTags;
     this.channel = null;
     this.connection = null;
+    this.consumerTags = [];
 
     if (channel) {
+      for (const tag of tags) {
+        await channel.cancel(tag).catch(() => undefined);
+      }
       await channel.close().catch(() => undefined);
     }
     if (connection) {

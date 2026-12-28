@@ -84,11 +84,20 @@ export class SegmentsService {
       );
     }
 
+    const trimmedName = dto.name.trim();
+    if (trimmedName.length === 0) {
+      throw new AppException(
+        ERROR_CODES.VALIDATION_ERROR,
+        'Segment name must not be empty or whitespace-only',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
     try {
       const created = await this.prisma.segment.create({
         data: {
           tenantId,
-          name: dto.name.trim(),
+          name: trimmedName,
           description: dto.description?.trim() ?? null,
           rulesJson: validatedRules.data as Prisma.InputJsonValue,
         },
@@ -125,7 +134,15 @@ export class SegmentsService {
 
     const data: Prisma.SegmentUpdateInput = {};
     if (dto.name !== undefined) {
-      data.name = dto.name.trim();
+      const trimmedName = dto.name.trim();
+      if (trimmedName.length === 0) {
+        throw new AppException(
+          ERROR_CODES.VALIDATION_ERROR,
+          'Segment name must not be empty or whitespace-only',
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+      data.name = trimmedName;
     }
     if (dto.description !== undefined) {
       data.description = dto.description === null ? null : dto.description.trim();
@@ -200,15 +217,11 @@ export class SegmentsService {
   }
 
   /**
-   * Evaluates a validated tenant segment strictly inside the provided transaction.
+   * Builds the tenant-isolated SQL predicate matching validated segment rules.
    * All criteria are combined with AND; eventCategories uses OR; minPurchaseCount
    * and minTotalSpent evaluate against the customer's total Tenant profile stats.
    */
-  async evaluateEligibleUserIdsTx(
-    tx: Prisma.TransactionClient,
-    tenantId: string,
-    rules: SegmentRules,
-  ): Promise<string[]> {
+  buildSegmentWhereSql(tenantId: string, rules: SegmentRules): Prisma.Sql {
     const conditions: Prisma.Sql[] = [
       Prisma.sql`ap."tenant_id" = ${tenantId}::uuid`,
     ];
@@ -234,10 +247,79 @@ export class SegmentsService {
       )`);
     }
 
+    return Prisma.join(conditions, ' AND ');
+  }
+
+  /**
+   * Checks whether at least one tenant customer matches the segment rules without
+   * loading all eligible user IDs into application memory.
+   */
+  async hasEligibleProfilesTx(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    rules: SegmentRules,
+  ): Promise<boolean> {
+    const whereSql = this.buildSegmentWhereSql(tenantId, rules);
+    const rows = await tx.$queryRaw<Array<{ exists_flag: number }>>(Prisma.sql`
+      SELECT 1 AS exists_flag
+      FROM "audience_profiles" ap
+      WHERE ${whereSql}
+      LIMIT 1
+    `);
+    return rows.length > 0;
+  }
+
+  /**
+   * Atomically snapshots all eligible campaign recipients directly inside PostgreSQL
+   * using INSERT ... SELECT with gen_random_uuid() for stable request_message_id values.
+   * Avoids loading large recipient lists into Node.js memory and avoids parameter limits.
+   */
+  async snapshotCampaignRecipientsTx(
+    tx: Prisma.TransactionClient,
+    campaignId: string,
+    tenantId: string,
+    rules: SegmentRules,
+    now: Date,
+  ): Promise<number> {
+    const whereSql = this.buildSegmentWhereSql(tenantId, rules);
+    const inserted = await tx.$executeRaw(Prisma.sql`
+      INSERT INTO "campaign_recipients" (
+        "campaign_id",
+        "user_id",
+        "status",
+        "created_at",
+        "request_message_id",
+        "request_publish_attempts",
+        "request_next_publish_at"
+      )
+      SELECT
+        ${campaignId}::uuid,
+        ap."user_id",
+        'PENDING'::"CampaignRecipientStatus",
+        ${now}::timestamptz,
+        gen_random_uuid(),
+        0,
+        ${now}::timestamptz
+      FROM "audience_profiles" ap
+      WHERE ${whereSql}
+      ORDER BY ap."user_id" ASC
+    `);
+    return Number(inserted);
+  }
+
+  /**
+   * Evaluates a validated tenant segment strictly inside the provided transaction.
+   */
+  async evaluateEligibleUserIdsTx(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    rules: SegmentRules,
+  ): Promise<string[]> {
+    const whereSql = this.buildSegmentWhereSql(tenantId, rules);
     const rows = await tx.$queryRaw<Array<{ user_id: string }>>(Prisma.sql`
       SELECT ap."user_id"
       FROM "audience_profiles" ap
-      WHERE ${Prisma.join(conditions, ' AND ')}
+      WHERE ${whereSql}
       ORDER BY ap."user_id" ASC
     `);
 

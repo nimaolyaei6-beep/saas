@@ -1,4 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { Transform } from 'class-transformer';
 import {
   IsNotEmpty,
   IsObject,
@@ -7,8 +8,12 @@ import {
   MaxLength,
 } from 'class-validator';
 
+const trimIfString = ({ value }: { value: unknown }): unknown =>
+  typeof value === 'string' ? value.trim() : value;
+
 export class CreateSegmentDto {
   @ApiProperty({ example: 'High-Value Theater Fans', maxLength: 150 })
+  @Transform(trimIfString)
   @IsString()
   @IsNotEmpty()
   @MaxLength(150)
@@ -36,6 +41,7 @@ export class CreateSegmentDto {
 export class UpdateSegmentDto {
   @ApiPropertyOptional({ example: 'Updated Segment Name', maxLength: 150 })
   @IsOptional()
+  @Transform(trimIfString)
   @IsString()
   @IsNotEmpty()
   @MaxLength(150)

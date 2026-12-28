@@ -8,7 +8,7 @@
 |---|---|---|
 | اپلیکیشن و پردازش (Runtime) | یک اپلیکیشن NestJS واحد | اپلیکیشن‌های مستقل NestJS با `main.ts` و Process مجزا |
 | بیلد و استقرار (Deploy) | دیپلوی واحد | هر سرویس `Dockerfile`، `package.json` و چرخه دیپلوی مستقل دارد |
-| پایگاه داده | یک دیتابیس مشترک با Foreign Key بین ماژول‌ها | **Database per Service**: `identity_db` برای Identity، `event_db` برای Event Management و `ticketing_db` برای Ticketing |
+| پایگاه داده | یک دیتابیس مشترک با Foreign Key بین ماژول‌ها | **Database per Service**: `identity_db` برای Identity، `event_db` برای Event Management، `ticketing_db` برای Ticketing و `audience_db` برای Audience & Marketing |
 | ارتباط بین سرویس‌ها | فراخوانی مستقیم در حافظه | REST داخلی (`x-internal-service-key` / `Authorization: Bearer`) یا پیام‌های RabbitMQ (`saas.events` با فیلد `data`) |
 | تحمل خطا (Fault Isolation) | خطای یک ماژول کل سیستم را متوقف می‌کند | قطع بودن سرویس Identity یا Event Management باعث Fail-Closed شدن درخواست‌های وابسته (`503`) بدون نشت داده می‌شود |
 
@@ -17,7 +17,7 @@
 1. **Identity & Tenant Service** *(پیاده‌سازی‌شده)* — مالک `identity_db`، پورت `3001` (هاست DB: `5432`)
 2. **Event Management Service** *(پیاده‌سازی‌شده)* — مالک `event_db`، پورت `3002` (هاست DB: `5433`)
 3. **Ticketing Service** *(پیاده‌سازی‌شده)* — مالک `ticketing_db`، پورت `3003` (هاست DB: `5434`)
-4. Audience & Marketing Service *(آینده)* — مالک `audience_db`
+4. **Audience & Marketing Service** *(پیاده‌سازی‌شده)* — مالک `audience_db`، پورت `3004` (هاست DB: `5435`)
 5. Notification Service *(آینده)* — مالک `notification_db`
 
 ---
@@ -45,6 +45,30 @@
 - `payments`: تاریخچه پرداخت‌ها (`order_id` غیر یکتا) با وضعیت‌های `PENDING`/`SUCCESS`/`FAILED` و ستون‌های Outbox جهت انتشار مطمئن `OrderPaid` v1 روی RabbitMQ (`saas.events` → `ticketing.order.paid.v1.queue` با `mandatory: true`).
 
 قفل‌گذاری Ticketing با `SELECT pg_advisory_xact_lock(hashtextextended(sessionId, 2))::text AS locked` به ترتیب صعودی UUID انجام می‌شود.
+
+### ۴. Audience & Marketing Service (`audience_db`)
+شامل دقیقاً ۶ جدول بدون هیچ Foreign Key بین‌سرویسی:
+- `audience_profiles`: تجمیع آمار مشتری به ازای هر Tenant (`UNIQUE(tenant_id, user_id)`) شامل `first_purchase_at`، `last_purchase_at`، `purchase_count` و `total_spent NUMERIC(38, 0)`.
+- `purchase_history`: تاریخچه سفارش‌های موفق دریافت‌شده از `OrderPaid` (`UNIQUE(order_id)`). ستون `event_title` به‌صورت عمدی به‌عنوان snapshot تاریخی عنوان رویداد در لحظه خرید حفظ می‌شود تا در صورت تغییر عنوان رویداد در آینده، سوابق خرید مشتری معتبر باقی بماند.
+- `segments`: سگمنت‌های مشتری مخصوص هر Tenant (`UNIQUE(tenant_id, name)`). در حال حاضر فقط عملیات CRUD پیاده‌سازی شده است و قابلیت **Segment Preview پیاده‌سازی نشده است**.
+- `campaigns`: کمپین‌های بازاریابی Tenant در کانال‌های `IN_APP` و `SMS_MOCK` (صرفاً mock/demo؛ بدون ارسال پیامک واقعی). وضعیت‌های تجمعی: `PROCESSING`، `COMPLETED`، `COMPLETED_WITH_ERRORS`.
+- `campaign_recipients`: snapshot گیرندگان کمپین (`PRIMARY KEY(campaign_id, user_id)`) همراه با ستون‌های Outbox برای انتشار مطمئن `CampaignMessageRequested` v1 (با `request_message_id` پایدار) و ستون‌های idempotency برای نتیجه نهایی `CampaignDeliveryResult` v1 (`SUCCESS` / `FAILED`).
+- `waitlist_entries`: ثبت صرفاً علاقه‌مندی مشتری برای سانس‌های تماماً فروخته‌شده (`PRIMARY KEY(session_id, user_id)`). تخصیص خودکار بلیت، خرید خودکار یا ارسال اعلان خودکار هنگام آزاد شدن صندلی پیاده‌سازی نشده است.
+
+یکپارچه‌سازی‌های سرویس ۴:
+- **REST داخلی با Identity:** بررسی عضویت/نقش (`OWNER`/`MANAGER`)، وضعیت اشتراک و سقف `maxCampaignsPerMonth` (مقدار `0` یعنی صفر کمپین مجاز؛ همراه با advisory lock به ازای `(tenantId, UTC YYYY-MM)`).
+- **REST داخلی با Event Management:** بررسی وضعیت انتشار، برنامه‌ریزی و `salesEligible` سانس در Waitlist و مالکیت Tenant برای مشاهده لیست انتظار.
+- **REST داخلی با Ticketing:** بررسی دقیق موجودی صندلی‌های سانس برای تایید وضعیت تماماً فروخته‌شده (`sold-out`) پیش از ثبت Waitlist.
+- **RabbitMQ (مصرف):** صف‌های ماندگار اختصاصی `audience.order.paid.v1.queue` (کلید `ticketing.order.paid.v1`) و `audience.campaign.delivery-result.v1.queue` (کلید `notification.campaign.delivery-result.v1`) با `ConfirmChannel` برای انتشار مطمئن retry، DLX `audience.dlx` و DLQهای اختصاصی.
+- **RabbitMQ (انتشار):** انتشار `CampaignMessageRequested` v1 (کلید `audience.campaign.message-requested.v1`) با `ConfirmChannel`، `persistent: true` و `mandatory: true` برای سرویس آینده **Notification Service** (سرویس Notification هنوز پیاده‌سازی نشده است).
+
+APIهای REST سرویس ۴ (`/api/v1`):
+- CRM: `GET /tenants/:tenantId/audience/customers`، `/:userId`، `/:userId/purchases`
+- Segments (CRUD فقط — بدون Preview): `GET/POST /tenants/:tenantId/segments`، `PATCH/DELETE /tenants/:tenantId/segments/:segmentId`
+- Campaigns: `GET/POST /tenants/:tenantId/campaigns`، `GET /:campaignId`، `GET /:campaignId/recipients`
+- Waitlist (مشتری): `POST/DELETE /sessions/:sessionId/waitlist`
+- Waitlist (برگزارکننده): `GET /tenants/:tenantId/sessions/:sessionId/waitlist`
+- Health: `GET /health`
 
 ---
 

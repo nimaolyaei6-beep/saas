@@ -71,7 +71,7 @@
 - **فیلدهای `data`:**
   - `campaignId` (UUID)
   - `recipientUserId` (UUID)
-  - `channel` (`EMAIL` | `SMS` | `PUSH` | `IN_APP`)
+  - `channel` (`EMAIL` | `SMS` | `SMS_MOCK` | `PUSH` | `IN_APP`)
   - `title` (string)
   - `message` (string)
 
@@ -85,7 +85,7 @@
 - **فیلدهای `data`:**
   - `campaignId` (UUID)
   - `recipientUserId` (UUID)
-  - `status` (`SENT` | `DELIVERED` | `FAILED`)
+  - `status` (`SENT` | `DELIVERED` | `SUCCESS` | `FAILED` — سرویس Audience فقط وضعیت‌های نهایی `SUCCESS` و `FAILED` را می‌پذیرد)
   - `attemptedAt` (UTC ISO-8601 string)
   - `errorMessage` (string، اختیاری)
 

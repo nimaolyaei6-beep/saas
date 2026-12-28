@@ -1,6 +1,7 @@
 {
   "testEnvironment": "node",
-  "roots": ["<rootDir>/integration"],
+  "rootDir": "..",
+  "roots": ["<rootDir>/test/integration"],
   "testRegex": ".*\\.integration\\.spec\\.ts$",
   "extensionsToTreatAsEsm": [".ts"],
   "moduleNameMapper": {
@@ -11,7 +12,7 @@
       "ts-jest",
       {
         "useESM": true,
-        "tsconfig": "<rootDir>/../tsconfig.json",
+        "tsconfig": "<rootDir>/tsconfig.json",
         "diagnostics": { "ignoreCodes": [151002] }
       }
     ]

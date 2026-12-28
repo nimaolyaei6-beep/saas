@@ -13,7 +13,10 @@ const SESSION_1 = '55555555-5555-4555-8555-555555555555';
 const EVENT_1 = '66666666-6666-4666-8666-666666666666';
 
 function createFakeOrderPaidPrisma() {
-  const historyByOrderId = new Map<string, { id: string; purchasedAt: Date; amount: bigint }>();
+  const historyByOrderId = new Map<
+    string,
+    { id: string; purchasedAt: Date; amount: bigint; eventTitle: string }
+  >();
   const profilesByKey = new Map<
     string,
     {
@@ -31,13 +34,14 @@ function createFakeOrderPaidPrisma() {
       const sql = strings.join('?');
       if (sql.includes('INSERT INTO "purchase_history"')) {
         const orderId = String(values[3]);
+        const eventTitle = String(values[7]);
         const amount = BigInt(String(values[8]));
         const purchasedAt = values[9] as Date;
         if (historyByOrderId.has(orderId)) {
           return [];
         }
         const id = String(values[0]);
-        historyByOrderId.set(orderId, { id, purchasedAt, amount });
+        historyByOrderId.set(orderId, { id, purchasedAt, amount, eventTitle });
         return [{ id }];
       }
       throw new Error(`Unexpected $queryRaw: ${sql}`);
@@ -120,6 +124,7 @@ describe('CustomersService & exact money helpers', () => {
 
     expect(first.inserted).toBe(true);
     expect(historyByOrderId.size).toBe(1);
+    expect(historyByOrderId.get(ORDER_1)?.eventTitle).toBe('Tehran Concert');
     expect(profilesByKey.get(`${TENANT_A}:${USER_1}`)).toEqual({
       tenantId: TENANT_A,
       userId: USER_1,
@@ -135,7 +140,7 @@ describe('CustomersService & exact money helpers', () => {
       userId: USER_1,
       sessionId: SESSION_1,
       eventId: EVENT_1,
-      eventTitle: 'Tehran Concert',
+      eventTitle: 'Renamed Concert',
       eventCategory: 'CONCERT',
       amount: '500000',
       paidAt: '2026-12-25T12:00:00Z',
@@ -143,6 +148,7 @@ describe('CustomersService & exact money helpers', () => {
 
     expect(duplicate.inserted).toBe(false);
     expect(historyByOrderId.size).toBe(1);
+    expect(historyByOrderId.get(ORDER_1)?.eventTitle).toBe('Tehran Concert');
     expect(profilesByKey.get(`${TENANT_A}:${USER_1}`)?.purchaseCount).toBe(1);
     expect(profilesByKey.get(`${TENANT_A}:${USER_1}`)?.totalSpent).toBe(500000n);
     expect(profilesByKey.get(`${TENANT_A}:${USER_1}`)?.lastPurchaseAt).toEqual(

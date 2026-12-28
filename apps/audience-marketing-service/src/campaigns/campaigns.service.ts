@@ -190,6 +190,16 @@ export class CampaignsService {
       );
     }
 
+    const trimmedTitle = dto.title.trim();
+    const trimmedMessage = dto.message.trim();
+    if (trimmedTitle.length === 0 || trimmedMessage.length === 0) {
+      throw new AppException(
+        ERROR_CODES.VALIDATION_ERROR,
+        'Campaign title and message must not be empty or whitespace-only',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
     const tenantId = tenantContext.tenantId;
     const { monthStart, nextMonthStart, monthKey } = getUtcMonthBounds(now);
 
@@ -219,13 +229,13 @@ export class CampaignsService {
         );
       }
 
-      const eligibleUserIds = await this.segmentsService.evaluateEligibleUserIdsTx(
+      const hasEligible = await this.segmentsService.hasEligibleProfilesTx(
         tx,
         tenantId,
         parsedRules.data,
       );
 
-      if (eligibleUserIds.length === 0) {
+      if (!hasEligible) {
         throw new AppException(
           ERROR_CODES.CAMPAIGN_NO_RECIPIENTS,
           'No eligible customers match this segment; campaign was not started and no quota was consumed',
@@ -257,8 +267,8 @@ export class CampaignsService {
           id: campaignId,
           tenantId,
           segmentId: segment.id,
-          title: dto.title.trim(),
-          message: dto.message.trim(),
+          title: trimmedTitle,
+          message: trimmedMessage,
           channel: dto.channel,
           status: CampaignStatus.PROCESSING,
           startedAt: now,
@@ -266,20 +276,26 @@ export class CampaignsService {
         },
       });
 
-      await tx.campaignRecipient.createMany({
-        data: eligibleUserIds.map((userId) => ({
-          campaignId: campaign.id,
-          userId,
-          status: CampaignRecipientStatus.PENDING,
-          requestMessageId: randomUUID(),
-          requestPublishAttempts: 0,
-          requestNextPublishAt: now,
-        })),
-      });
+      const recipientCount =
+        await this.segmentsService.snapshotCampaignRecipientsTx(
+          tx,
+          campaign.id,
+          tenantId,
+          parsedRules.data,
+          now,
+        );
+
+      if (recipientCount === 0) {
+        throw new AppException(
+          ERROR_CODES.CAMPAIGN_NO_RECIPIENTS,
+          'No eligible customers match this segment; campaign was not started and no quota was consumed',
+          HttpStatus.UNPROCESSABLE_ENTITY,
+        );
+      }
 
       return {
         ...mapCampaign(campaign),
-        recipientCount: eligibleUserIds.length,
+        recipientCount,
       };
     });
 

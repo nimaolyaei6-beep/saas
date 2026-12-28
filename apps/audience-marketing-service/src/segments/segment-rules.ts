@@ -2,6 +2,12 @@ import { z } from 'zod';
 import { EVENT_CATEGORIES, type EventCategory } from '../common/constants/event-categories.js';
 
 const NON_NEGATIVE_INT_STRING_REGEX = /^\d+$/;
+export const MAX_PG_NUMERIC_38_0_DIGITS = 38;
+export const MAX_PG_NUMERIC_38_0 = 10n ** BigInt(MAX_PG_NUMERIC_38_0_DIGITS) - 1n;
+
+function normalizeUnsignedIntString(value: string): string {
+  return value.replace(/^0+(?=\d)/, '');
+}
 
 export const segmentRulesSchema = z
   .object({
@@ -22,7 +28,11 @@ export const segmentRulesSchema = z
         NON_NEGATIVE_INT_STRING_REGEX,
         'minTotalSpent must be a non-negative integer decimal string',
       )
-      .transform((value) => BigInt(value).toString(10))
+      .transform(normalizeUnsignedIntString)
+      .refine(
+        (normalized) => normalized.length <= MAX_PG_NUMERIC_38_0_DIGITS,
+        `minTotalSpent must not exceed PostgreSQL numeric(${MAX_PG_NUMERIC_38_0_DIGITS}, 0) maximum (${MAX_PG_NUMERIC_38_0.toString(10)})`,
+      )
       .optional(),
   })
   .strict();
