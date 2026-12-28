@@ -66,14 +66,9 @@ export class TenantAccessGuard implements CanActivate {
       );
     }
 
-    if (tenantContext.subscriptionStatus !== 'ACTIVE') {
-      throw new AppException(
-        ERROR_CODES.SUBSCRIPTION_INACTIVE,
-        'An active tenant subscription is required to perform this operation',
-        HttpStatus.FORBIDDEN,
-      );
-    }
-
+    // Tenant membership/role authorization is intentionally separated from commercial
+    // subscription entitlement checks so authorized OWNER/MANAGER members retain
+    // read access to historical orders and sales summaries after expiration.
     request.tenantContext = tenantContext;
     return true;
   }

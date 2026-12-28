@@ -16,7 +16,14 @@ import {
 } from '../helpers/test-db.js';
 
 /**
- * Genuine PostgreSQL concurrency & constraint integration tests.
+ * PostgreSQL concurrency & constraint integration tests (with stubbed peer Ticketing client).
+ *
+ * NOTE (Test classification): This suite exercises real PostgreSQL locking, exclusion
+ * constraints, advisory locks, and migrations for Event Management. It stubs out
+ * TicketingClientService and therefore does NOT perform real HTTP cross-service
+ * integration testing. For live HTTP multi-service verification, run:
+ *
+ *   npm run test:integration:cross-service
  *
  * Requires an isolated empty test database whose name ends with "_test"
  * (for example: event_db_test) with migrations already applied:
@@ -25,14 +32,33 @@ import {
  *   npm run prisma:migrate:deploy:event
  *
  *   EVENT_DATABASE_URL="postgresql://event_app:PASSWORD@localhost:5433/event_db_test?schema=public" \
- *   npm --workspace=@event-saas/event-management-service run test:integration
+ *   npm run test:integration:event
  */
-describe('Event Management PostgreSQL concurrency & constraints (integration)', () => {
+describe('Event Management PostgreSQL concurrency & constraints (DB integration, stubbed Ticketing)', () => {
   const { prisma, pool } = createEventTestPrismaClient();
   const prismaService = prisma as unknown as PrismaService;
   const ticketingClient = {
-    syncSessionInventory: async () => undefined,
-    closeSessionSales: async () => undefined,
+    syncSessionInventory: async (sessions: Array<{ sessionId: string }>) => ({
+      sessions: sessions.map((s) => ({
+        sessionId: s.sessionId,
+        status: 'SYNCED' as const,
+        inserted: 1,
+        updated: 0,
+        deleted: 0,
+        preserved: 0,
+      })),
+      batchCount: 1,
+    }),
+    assertAllSessionsSynced: () => undefined,
+    closeSessionSales: async (sessions: Array<{ sessionId: string }>) => ({
+      sessionIds: sessions.map((s) => s.sessionId),
+      closedSeatRows: sessions.length,
+      tombstonesInserted: 0,
+      expiredOrders: 0,
+      releasedSeats: 0,
+      failedPendingPayments: 0,
+      batchCount: 1,
+    }),
     retireSessionInventory: async () => undefined,
   } as unknown as TicketingClientService;
   const eventsService = new EventsService(prismaService, ticketingClient);

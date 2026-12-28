@@ -1,6 +1,7 @@
 import { HttpStatus, Injectable } from '@nestjs/common';
 import type { Prisma } from '../../generated/prisma/client.js';
 import { ERROR_CODES } from '../common/constants/error-codes.js';
+import { MAX_SEATS_PER_SESSION } from '../common/constants/inventory-limits.js';
 import { AppException } from '../common/exceptions/app.exception.js';
 import {
   isCheckConstraintError,
@@ -55,6 +56,13 @@ function validateNonEmptyText(value: string, fieldName: string): string {
 function normalizeAndValidateSeats(
   seats: SeatInputDto[],
 ): Array<{ rowLabel: string; seatNumber: number }> {
+  if (seats.length > MAX_SEATS_PER_SESSION) {
+    throw new AppException(
+      ERROR_CODES.INVALID_SEAT_LAYOUT,
+      `A venue cannot have more than ${MAX_SEATS_PER_SESSION} seats (received ${seats.length})`,
+      HttpStatus.BAD_REQUEST,
+    );
+  }
   const seen = new Set<string>();
   const normalized: Array<{ rowLabel: string; seatNumber: number }> = [];
 

@@ -129,24 +129,28 @@ JWT_SECRET="your-test-jwt-secret-min-32-characters-long" \
 INTERNAL_SERVICE_KEY="your-test-internal-service-key-min-32-chars" \
 npm run prisma:migrate:deploy && npm run test:e2e
 
-# تست‌های یکپارچه‌سازی هم‌زمانی PostgreSQL سرویس Event Management (فقط روی دیتابیس _test)
+# تست‌های یکپارچه‌سازی هم‌زمانی PostgreSQL سرویس Event Management (فقط روی دیتابیس _test؛ با Ticketing شبیه‌سازی‌شده)
 EVENT_DATABASE_URL="postgresql://event_app:PASSWORD@localhost:5433/event_db_test?schema=public" \
 npm run prisma:migrate:deploy:event && \
 EVENT_DATABASE_URL="postgresql://event_app:PASSWORD@localhost:5433/event_db_test?schema=public" \
-npm --workspace=@event-saas/event-management-service run test:integration
+npm run test:integration:event
 
-# تست‌های یکپارچه‌سازی هم‌زمانی PostgreSQL سرویس Ticketing (فقط روی دیتابیس _test)
+# تست‌های یکپارچه‌سازی هم‌زمانی PostgreSQL سرویس Ticketing (فقط روی دیتابیس _test؛ با Event Management شبیه‌سازی‌شده)
 TICKETING_DATABASE_URL="postgresql://ticketing_app:PASSWORD@localhost:5434/ticketing_db_test?schema=public" \
 npm run prisma:migrate:deploy:ticketing && \
 TICKETING_DATABASE_URL="postgresql://ticketing_app:PASSWORD@localhost:5434/ticketing_db_test?schema=public" \
 npm run test:integration:ticketing
+
+# تست‌های واقعی یکپارچه‌سازی HTTP بین‌سرویسی (نیازمند اجرای هر سه سرویس و RabbitMQ)
+RUN_CROSS_SERVICE_INTEGRATION=true npm run test:integration:cross-service
 ```
 
 ---
 
 ## ۶. اسناد تکمیلی
 
-- [معماری میکروسرویس و الگوی قفل‌گذاری](./docs/architecture.md)
+- [راهنمای کامل تست و اجرای لوکال (ویندوز / PowerShell)](./docs/local-testing-guide.md)
+- [معماری میکروسرویس، Saga دو‌فازی و الگوی قفل‌گذاری](./docs/architecture.md)
 - [قرارداد پیام‌رسانی RabbitMQ](./docs/rabbitmq-contract.md)
 - [مستندات سرویس Event Management](./apps/event-management-service/README.md)
 - [مستندات سرویس Ticketing](./apps/ticketing-service/README.md)

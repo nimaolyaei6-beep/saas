@@ -15,6 +15,16 @@ import {
   type OrderPaidMessage,
 } from '@event-saas/messaging-contracts';
 import { connect, type ChannelModel, type ConfirmChannel } from 'amqplib';
+
+interface BrokerReturnedMessage {
+  fields?: {
+    replyCode?: number;
+    replyText?: string;
+  };
+  properties?: {
+    messageId?: string;
+  };
+}
 import { Prisma } from '../../generated/prisma/client.js';
 import { redactSensitiveText } from '../common/logger/sanitized-logger.js';
 import { formatBigInt } from '../common/utils/money.util.js';
@@ -26,6 +36,14 @@ export const OUTBOX_PUBLISH_INTERVAL_MS = 5_000;
 export const OUTBOX_LEASE_SECONDS = 60;
 export const OUTBOX_BASE_BACKOFF_MS = 5_000;
 export const OUTBOX_MAX_BACKOFF_MS = 300_000;
+export const ORDER_PAID_CONFIRM_TIMEOUT_MS = 10_000;
+
+/**
+ * Neutral durable retention queue bound to saas.events with the exact OrderPaid v1
+ * routing key so published messages are durably retained even before future
+ * Notification or Audience consumer services are deployed.
+ */
+export const ORDER_PAID_RETENTION_QUEUE = 'ticketing.order.paid.v1.queue';
 
 export function computePublishBackoffMs(attemptCount: number): number {
   const safeAttempts = Math.max(0, Math.min(Math.trunc(attemptCount), 6));
@@ -47,6 +65,14 @@ interface PendingPaymentOutboxRow {
   order_paid_publish_attempts: number;
 }
 
+interface InFlightPublish {
+  returnedReason: string | null;
+  settled: boolean;
+  timer: NodeJS.Timeout;
+  reject: (err: Error) => void;
+  resolve: () => void;
+}
+
 export interface PublishBatchSummary {
   claimed: number;
   published: number;
@@ -58,6 +84,7 @@ export class OrderPaidPublisherService implements OnModuleDestroy {
   private readonly logger = new Logger(OrderPaidPublisherService.name);
   private connection: ChannelModel | null = null;
   private channel: ConfirmChannel | null = null;
+  private readonly inFlightPublishes = new Map<string, InFlightPublish>();
   private isPublishing = false;
   private isShuttingDown = false;
 
@@ -68,7 +95,7 @@ export class OrderPaidPublisherService implements OnModuleDestroy {
 
   async onModuleDestroy(): Promise<void> {
     this.isShuttingDown = true;
-    await this.resetBrokerHandles();
+    await this.resetBrokerHandles(new Error('Publisher shutting down'));
   }
 
   /**
@@ -94,9 +121,11 @@ export class OrderPaidPublisherService implements OnModuleDestroy {
 
   /**
    * Claims due successful payments with unpublished OrderPaid messages using
-   * FOR UPDATE SKIP LOCKED, publishes each envelope with persistent delivery
-   * and ConfirmChannel publisher confirms, and records published_at or bounded
-   * exponential backoff retry state. Never alters Payment SUCCESS or Order PAID.
+   * FOR UPDATE SKIP LOCKED, publishes each envelope with persistent + mandatory
+   * delivery and ConfirmChannel publisher confirms, and records published_at ONLY
+   * after BOTH broker ACK AND confirmation that the message was not returned as
+   * unroutable. On any failure, preserves the stable orderPaidMessageId and
+   * schedules bounded exponential backoff retry.
    */
   async publishPendingBatch(limit = OUTBOX_BATCH_SIZE): Promise<PublishBatchSummary> {
     const claimed = await this.claimDuePayments(limit);
@@ -111,7 +140,7 @@ export class OrderPaidPublisherService implements OnModuleDestroy {
       try {
         const message = this.buildEnvelope(row);
         const channel = await this.ensureConfirmChannel();
-        await this.publishWithConfirm(channel, message);
+        await this.publishMandatoryWithConfirm(channel, message);
 
         await this.prisma.payment.update({
           where: { id: row.payment_id },
@@ -143,7 +172,9 @@ export class OrderPaidPublisherService implements OnModuleDestroy {
           },
         });
 
-        await this.resetBrokerHandles();
+        await this.resetBrokerHandles(
+          error instanceof Error ? error : new Error(sanitizedError),
+        );
       }
     }
 
@@ -180,6 +211,26 @@ export class OrderPaidPublisherService implements OnModuleDestroy {
     };
 
     return orderPaidMessageSchema.parse(envelope) as OrderPaidMessage;
+  }
+
+  /**
+   * Asserts the required durable OrderPaid RabbitMQ topology:
+   * - Exchange: saas.events (durable topic)
+   * - Durable retention queue: ticketing.order.paid.v1.queue
+   * - Binding: routing key ticketing.order.paid.v1
+   */
+  async assertOrderPaidTopology(channel: ConfirmChannel): Promise<void> {
+    await channel.assertExchange(SAAS_EVENTS_EXCHANGE, SAAS_EVENTS_EXCHANGE_TYPE, {
+      durable: true,
+    });
+    await channel.assertQueue(ORDER_PAID_RETENTION_QUEUE, {
+      durable: true,
+    });
+    await channel.bindQueue(
+      ORDER_PAID_RETENTION_QUEUE,
+      SAAS_EVENTS_EXCHANGE,
+      ROUTING_KEYS.ORDER_PAID_V1,
+    );
   }
 
   private async claimDuePayments(limit: number): Promise<PendingPaymentOutboxRow[]> {
@@ -240,10 +291,14 @@ export class OrderPaidPublisherService implements OnModuleDestroy {
       this.logger.warn(
         `RabbitMQ connection error: ${redactSensitiveText(err?.message ?? 'unknown')}`,
       );
+      this.rejectAllInFlight(
+        err instanceof Error ? err : new Error('RabbitMQ connection error'),
+      );
       this.channel = null;
       this.connection = null;
     });
     connection.on('close', () => {
+      this.rejectAllInFlight(new Error('RabbitMQ connection closed before confirmation'));
       this.channel = null;
       this.connection = null;
     });
@@ -253,54 +308,148 @@ export class OrderPaidPublisherService implements OnModuleDestroy {
       this.logger.warn(
         `RabbitMQ confirm channel error: ${redactSensitiveText(err?.message ?? 'unknown')}`,
       );
+      this.rejectAllInFlight(
+        err instanceof Error ? err : new Error('RabbitMQ confirm channel error'),
+      );
       this.channel = null;
     });
     channel.on('close', () => {
+      this.rejectAllInFlight(new Error('RabbitMQ confirm channel closed before confirmation'));
       this.channel = null;
     });
-
-    // Assert only the shared durable topic exchange. Never declare consumer queues.
-    await channel.assertExchange(SAAS_EVENTS_EXCHANGE, SAAS_EVENTS_EXCHANGE_TYPE, {
-      durable: true,
+    channel.on('return', (msg: BrokerReturnedMessage) => {
+      this.handleReturnedMessage(msg);
     });
+
+    await this.assertOrderPaidTopology(channel);
 
     this.connection = connection;
     this.channel = channel;
     return channel;
   }
 
-  private publishWithConfirm(
+  private handleReturnedMessage(msg: BrokerReturnedMessage): void {
+    const messageId = msg?.properties?.messageId;
+    const replyCode = msg?.fields?.replyCode ?? 312;
+    const replyText = msg?.fields?.replyText ?? 'NO_ROUTE';
+    const reason = `OrderPaid message was returned as unroutable by RabbitMQ (${replyCode} ${replyText})`;
+
+    if (typeof messageId === 'string' && messageId.length > 0) {
+      const pending = this.inFlightPublishes.get(messageId);
+      if (pending) {
+        pending.returnedReason = reason;
+        if (!pending.settled) {
+          pending.settled = true;
+          clearTimeout(pending.timer);
+          this.inFlightPublishes.delete(messageId);
+          pending.reject(new Error(`${reason} [messageId=${messageId}]`));
+        }
+      }
+      return;
+    }
+
+    // Defensive fallback if broker returned a message without a correlated messageId.
+    this.rejectAllInFlight(new Error(reason));
+  }
+
+  private publishMandatoryWithConfirm(
     channel: ConfirmChannel,
     message: OrderPaidMessage,
   ): Promise<void> {
     const body = Buffer.from(JSON.stringify(message), 'utf8');
     const timestamp = Math.floor(new Date(message.occurredAt).getTime() / 1000);
+    const messageId = message.messageId;
 
     return new Promise<void>((resolve, reject) => {
-      channel.publish(
-        SAAS_EVENTS_EXCHANGE,
-        ROUTING_KEYS.ORDER_PAID_V1,
-        body,
-        {
-          persistent: true,
-          contentType: 'application/json',
-          contentEncoding: 'utf-8',
-          messageId: message.messageId,
-          type: message.messageType,
-          timestamp,
-        },
-        (err) => {
-          if (err) {
-            reject(err);
-          } else {
-            resolve();
-          }
-        },
-      );
+      const timer = setTimeout(() => {
+        const entry = this.inFlightPublishes.get(messageId);
+        if (entry && !entry.settled) {
+          entry.settled = true;
+          this.inFlightPublishes.delete(messageId);
+          reject(
+            new Error(
+              `Timed out waiting for RabbitMQ publisher confirm (${ORDER_PAID_CONFIRM_TIMEOUT_MS}ms) [messageId=${messageId}]`,
+            ),
+          );
+        }
+      }, ORDER_PAID_CONFIRM_TIMEOUT_MS);
+
+      const entry: InFlightPublish = {
+        returnedReason: null,
+        settled: false,
+        timer,
+        resolve,
+        reject,
+      };
+      this.inFlightPublishes.set(messageId, entry);
+
+      try {
+        channel.publish(
+          SAAS_EVENTS_EXCHANGE,
+          ROUTING_KEYS.ORDER_PAID_V1,
+          body,
+          {
+            persistent: true,
+            mandatory: true,
+            contentType: 'application/json',
+            contentEncoding: 'utf-8',
+            messageId,
+            type: message.messageType,
+            timestamp,
+          },
+          (err) => {
+            if (entry.settled) {
+              return;
+            }
+            entry.settled = true;
+            clearTimeout(entry.timer);
+            this.inFlightPublishes.delete(messageId);
+
+            if (err) {
+              entry.reject(
+                err instanceof Error
+                  ? err
+                  : new Error('RabbitMQ broker NACKed OrderPaid publish'),
+              );
+              return;
+            }
+
+            if (entry.returnedReason) {
+              entry.reject(new Error(`${entry.returnedReason} [messageId=${messageId}]`));
+              return;
+            }
+
+            entry.resolve();
+          },
+        );
+      } catch (syncError) {
+        if (!entry.settled) {
+          entry.settled = true;
+          clearTimeout(entry.timer);
+          this.inFlightPublishes.delete(messageId);
+          entry.reject(
+            syncError instanceof Error ? syncError : new Error(String(syncError)),
+          );
+        }
+      }
     });
   }
 
-  private async resetBrokerHandles(): Promise<void> {
+  private rejectAllInFlight(error: Error): void {
+    for (const [messageId, entry] of this.inFlightPublishes.entries()) {
+      if (!entry.settled) {
+        entry.settled = true;
+        clearTimeout(entry.timer);
+        entry.reject(error);
+      }
+      this.inFlightPublishes.delete(messageId);
+    }
+  }
+
+  private async resetBrokerHandles(reason?: Error): Promise<void> {
+    if (reason) {
+      this.rejectAllInFlight(reason);
+    }
     const channel = this.channel;
     const connection = this.connection;
     this.channel = null;

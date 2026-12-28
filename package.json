@@ -51,6 +51,9 @@
     "prisma:migrate:deploy:ticketing": "npm --workspace=@event-saas/ticketing-service run prisma:migrate:deploy",
     "build:all": "npm run build:contracts && npm run build:identity && npm run build:event && npm run build:ticketing",
     "typecheck:all": "npm run lint && npm run typecheck:event && npm run typecheck:ticketing",
-    "test:all": "npm run test && npm run test:event && npm run test:ticketing"
+    "test:all": "npm run test && npm run test:event && npm run test:ticketing",
+    "test:integration:event": "npm --workspace=@event-saas/event-management-service run test:integration",
+    "test:integration:cross-service": "node --test test/cross-service/cross-service.integration.test.mjs",
+    "test:integration:all": "npm run test:integration:event && npm run test:integration:ticketing && npm run test:integration:cross-service"
   }
 }

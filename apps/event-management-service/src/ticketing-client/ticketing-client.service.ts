@@ -1,6 +1,13 @@
 import { HttpStatus, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { ERROR_CODES } from '../common/constants/error-codes.js';
+import {
+  MAX_SEATS_PER_SESSION,
+  MAX_SESSIONS_PER_CLOSE_BATCH,
+  MAX_SESSIONS_PER_SYNC_BATCH,
+  MAX_TOTAL_SEATS_PER_BATCH,
+  batchBySessionAndSeatLimits,
+} from '../common/constants/inventory-limits.js';
 import { AppException } from '../common/exceptions/app.exception.js';
 import type { AppEnvConfig } from '../config/env.validation.js';
 import { INTERNAL_SERVICE_KEY_HEADER } from '../identity-client/identity-client.service.js';
@@ -19,6 +26,36 @@ export interface TicketingSessionInventoryPayload {
 export interface TicketingCloseSalesSessionPayload {
   sessionId: string;
   seats?: TicketingSeatSnapshot[];
+}
+
+export type SyncSessionInventoryStatus = 'SYNCED' | 'CLOSED_SKIPPED';
+
+export interface SyncSessionInventoryItemResult {
+  sessionId: string;
+  status: SyncSessionInventoryStatus;
+  inserted: number;
+  updated: number;
+  deleted: number;
+  preserved: number;
+}
+
+export interface SyncSessionInventoryResult {
+  sessions: SyncSessionInventoryItemResult[];
+  batchCount: number;
+}
+
+export interface CloseSessionSalesResult {
+  sessionIds: string[];
+  closedSeatRows: number;
+  tombstonesInserted: number;
+  expiredOrders: number;
+  releasedSeats: number;
+  failedPendingPayments: number;
+  batchCount: number;
+}
+
+function isNonNegativeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0;
 }
 
 function createAbortError(): Error {
@@ -61,35 +98,170 @@ export class TicketingClientService {
 
   constructor(private readonly configService: ConfigService<AppEnvConfig, true>) {}
 
+  /**
+   * Synchronizes session seat inventory across Ticketing in deterministic batches
+   * honoring MAX_SESSIONS_PER_SYNC_BATCH (200), MAX_TOTAL_SEATS_PER_BATCH (50,000),
+   * and MAX_SEATS_PER_SESSION (5,000). Strictly validates every per-session result.
+   */
   async syncSessionInventory(
     sessions: TicketingSessionInventoryPayload[],
-  ): Promise<void> {
+  ): Promise<SyncSessionInventoryResult> {
     if (sessions.length === 0) {
-      return;
+      return { sessions: [], batchCount: 0 };
     }
 
-    await this.sendInternalRequest(
-      '/api/v1/internal/sessions/inventory',
-      'PUT',
-      { sessions },
-      'sync-session-inventory',
-    );
+    let batches: TicketingSessionInventoryPayload[][];
+    try {
+      batches = batchBySessionAndSeatLimits(
+        sessions,
+        MAX_SESSIONS_PER_SYNC_BATCH,
+        MAX_TOTAL_SEATS_PER_BATCH,
+        MAX_SEATS_PER_SESSION,
+      );
+    } catch (error) {
+      throw new AppException(
+        ERROR_CODES.INVALID_SEAT_LAYOUT,
+        error instanceof Error ? error.message : 'Inventory payload exceeds supported limits',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const aggregated: SyncSessionInventoryItemResult[] = [];
+    for (let i = 0; i < batches.length; i += 1) {
+      const batch = batches[i];
+      const expectedIds = new Set(batch.map((item) => item.sessionId));
+      const data = await this.sendInternalRequest(
+        '/api/v1/internal/sessions/inventory',
+        'PUT',
+        { sessions: batch },
+        'sync-session-inventory',
+      );
+
+      const batchResults = this.parseAndValidateSyncResponse(data, expectedIds, i + 1);
+      aggregated.push(...batchResults);
+    }
+
+    return {
+      sessions: aggregated,
+      batchCount: batches.length,
+    };
   }
 
+  /**
+   * Ensures every requested session was explicitly returned as SYNCED.
+   * Rejects CLOSED_SKIPPED or missing sessions so Event publication / session
+   * inventory initialization never succeeds against closed or skipped inventory.
+   */
+  assertAllSessionsSynced(
+    expectedSessionIds: readonly string[],
+    result: SyncSessionInventoryResult,
+  ): void {
+    const byId = new Map(result.sessions.map((item) => [item.sessionId, item]));
+    const skippedIds: string[] = [];
+    const missingIds: string[] = [];
+
+    for (const sessionId of expectedSessionIds) {
+      const item = byId.get(sessionId);
+      if (!item) {
+        missingIds.push(sessionId);
+      } else if (item.status !== 'SYNCED') {
+        skippedIds.push(sessionId);
+      }
+    }
+
+    if (missingIds.length > 0) {
+      throw new AppException(
+        ERROR_CODES.TICKETING_SERVICE_UNAVAILABLE,
+        `Ticketing Service did not return sync confirmation for session(s): ${missingIds.join(', ')}`,
+        HttpStatus.SERVICE_UNAVAILABLE,
+        { missingSessionIds: missingIds },
+      );
+    }
+
+    if (skippedIds.length > 0) {
+      throw new AppException(
+        ERROR_CODES.INVENTORY_SYNC_REJECTED,
+        `Ticketing Service skipped closed session(s) during inventory synchronization: ${skippedIds.join(', ')}. Closed sessions cannot be reopened.`,
+        HttpStatus.CONFLICT,
+        { closedSkippedSessionIds: skippedIds },
+      );
+    }
+  }
+
+  /**
+   * Closes session sales in Ticketing in deterministic batches respecting
+   * MAX_SESSIONS_PER_CLOSE_BATCH (200), MAX_TOTAL_SEATS_PER_BATCH (50,000),
+   * and MAX_SEATS_PER_SESSION (5,000).
+   */
   async closeSessionSales(
     sessions: TicketingCloseSalesSessionPayload[],
     reason: string,
-  ): Promise<void> {
+  ): Promise<CloseSessionSalesResult> {
     if (sessions.length === 0) {
-      return;
+      return {
+        sessionIds: [],
+        closedSeatRows: 0,
+        tombstonesInserted: 0,
+        expiredOrders: 0,
+        releasedSeats: 0,
+        failedPendingPayments: 0,
+        batchCount: 0,
+      };
     }
 
-    await this.sendInternalRequest(
-      '/api/v1/internal/sessions/close-sales',
-      'POST',
-      { sessions, reason },
-      'close-session-sales',
-    );
+    let batches: TicketingCloseSalesSessionPayload[][];
+    try {
+      batches = batchBySessionAndSeatLimits(
+        sessions,
+        MAX_SESSIONS_PER_CLOSE_BATCH,
+        MAX_TOTAL_SEATS_PER_BATCH,
+        MAX_SEATS_PER_SESSION,
+      );
+    } catch (error) {
+      throw new AppException(
+        ERROR_CODES.INVALID_SEAT_LAYOUT,
+        error instanceof Error ? error.message : 'Sales closure payload exceeds supported limits',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const closedIds = new Set<string>();
+    let closedSeatRows = 0;
+    let tombstonesInserted = 0;
+    let expiredOrders = 0;
+    let releasedSeats = 0;
+    let failedPendingPayments = 0;
+
+    for (let i = 0; i < batches.length; i += 1) {
+      const batch = batches[i];
+      const expectedIds = new Set(batch.map((item) => item.sessionId));
+      const data = await this.sendInternalRequest(
+        '/api/v1/internal/sessions/close-sales',
+        'POST',
+        { sessions: batch, reason },
+        'close-session-sales',
+      );
+
+      const batchResult = this.parseAndValidateCloseResponse(data, expectedIds, i + 1);
+      for (const id of batchResult.sessionIds) {
+        closedIds.add(id);
+      }
+      closedSeatRows += batchResult.closedSeatRows;
+      tombstonesInserted += batchResult.tombstonesInserted;
+      expiredOrders += batchResult.expiredOrders;
+      releasedSeats += batchResult.releasedSeats;
+      failedPendingPayments += batchResult.failedPendingPayments;
+    }
+
+    return {
+      sessionIds: [...closedIds],
+      closedSeatRows,
+      tombstonesInserted,
+      expiredOrders,
+      releasedSeats,
+      failedPendingPayments,
+      batchCount: batches.length,
+    };
   }
 
   async retireSessionInventory(
@@ -97,12 +269,148 @@ export class TicketingClientService {
     seats: TicketingSeatSnapshot[],
     reason: string,
   ): Promise<void> {
-    await this.sendInternalRequest(
+    if (seats.length > MAX_SEATS_PER_SESSION) {
+      throw new AppException(
+        ERROR_CODES.INVALID_SEAT_LAYOUT,
+        `Session ${sessionId} has ${seats.length} seats, exceeding the maximum limit of ${MAX_SEATS_PER_SESSION}.`,
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const data = await this.sendInternalRequest(
       `/api/v1/internal/sessions/${encodeURIComponent(sessionId)}/retire-inventory`,
       'POST',
       { seats, reason },
       'retire-session-inventory',
     );
+    this.parseAndValidateCloseResponse(data, new Set([sessionId]), 1);
+  }
+
+  private parseAndValidateSyncResponse(
+    data: Record<string, unknown>,
+    expectedIds: Set<string>,
+    batchNumber: number,
+  ): SyncSessionInventoryItemResult[] {
+    const rawSessions = data.sessions;
+    if (!Array.isArray(rawSessions)) {
+      this.logger.error(
+        `Ticketing sync-session-inventory batch ${batchNumber} returned non-array sessions payload.`,
+      );
+      throw new AppException(
+        ERROR_CODES.TICKETING_SERVICE_UNAVAILABLE,
+        'Received malformed inventory sync result from Ticketing Service',
+        HttpStatus.SERVICE_UNAVAILABLE,
+      );
+    }
+
+    const seen = new Set<string>();
+    const validated: SyncSessionInventoryItemResult[] = [];
+
+    for (const entry of rawSessions) {
+      if (typeof entry !== 'object' || entry === null) {
+        throw new AppException(
+          ERROR_CODES.TICKETING_SERVICE_UNAVAILABLE,
+          'Received malformed session entry in Ticketing inventory sync result',
+          HttpStatus.SERVICE_UNAVAILABLE,
+        );
+      }
+
+      const item = entry as Record<string, unknown>;
+      const sessionId = item.sessionId;
+      const status = item.status;
+
+      if (
+        typeof sessionId !== 'string' ||
+        !expectedIds.has(sessionId) ||
+        seen.has(sessionId) ||
+        (status !== 'SYNCED' && status !== 'CLOSED_SKIPPED') ||
+        !isNonNegativeInt(item.inserted) ||
+        !isNonNegativeInt(item.updated) ||
+        !isNonNegativeInt(item.deleted) ||
+        !isNonNegativeInt(item.preserved)
+      ) {
+        this.logger.error(
+          `Ticketing sync-session-inventory batch ${batchNumber} returned invalid item payload.`,
+        );
+        throw new AppException(
+          ERROR_CODES.TICKETING_SERVICE_UNAVAILABLE,
+          'Received invalid session sync result from Ticketing Service',
+          HttpStatus.SERVICE_UNAVAILABLE,
+        );
+      }
+
+      seen.add(sessionId);
+      validated.push({
+        sessionId,
+        status,
+        inserted: item.inserted,
+        updated: item.updated,
+        deleted: item.deleted,
+        preserved: item.preserved,
+      });
+    }
+
+    if (seen.size !== expectedIds.size) {
+      this.logger.error(
+        `Ticketing sync-session-inventory batch ${batchNumber} omitted one or more expected session IDs.`,
+      );
+      throw new AppException(
+        ERROR_CODES.TICKETING_SERVICE_UNAVAILABLE,
+        'Ticketing Service returned an incomplete inventory sync result',
+        HttpStatus.SERVICE_UNAVAILABLE,
+      );
+    }
+
+    return validated;
+  }
+
+  private parseAndValidateCloseResponse(
+    data: Record<string, unknown>,
+    expectedIds: Set<string>,
+    batchNumber: number,
+  ): Omit<CloseSessionSalesResult, 'batchCount'> {
+    const rawIds = data.sessionIds;
+    if (
+      !Array.isArray(rawIds) ||
+      rawIds.some((id) => typeof id !== 'string') ||
+      !isNonNegativeInt(data.closedSeatRows) ||
+      !isNonNegativeInt(data.tombstonesInserted) ||
+      !isNonNegativeInt(data.expiredOrders) ||
+      !isNonNegativeInt(data.releasedSeats) ||
+      !isNonNegativeInt(data.failedPendingPayments)
+    ) {
+      this.logger.error(
+        `Ticketing close-session-sales batch ${batchNumber} returned invalid payload.`,
+      );
+      throw new AppException(
+        ERROR_CODES.TICKETING_SERVICE_UNAVAILABLE,
+        'Received invalid sales closure result from Ticketing Service',
+        HttpStatus.SERVICE_UNAVAILABLE,
+      );
+    }
+
+    const returnedSet = new Set(rawIds as string[]);
+    for (const expectedId of expectedIds) {
+      if (!returnedSet.has(expectedId)) {
+        this.logger.error(
+          `Ticketing close-session-sales batch ${batchNumber} omitted expected sessionId.`,
+        );
+        throw new AppException(
+          ERROR_CODES.TICKETING_SERVICE_UNAVAILABLE,
+          'Ticketing Service returned an incomplete sales closure result',
+          HttpStatus.SERVICE_UNAVAILABLE,
+        );
+      }
+    }
+
+    return {
+      sessionIds: [...returnedSet],
+      closedSeatRows: data.closedSeatRows,
+      tombstonesInserted: data.tombstonesInserted,
+      expiredOrders: data.expiredOrders,
+      releasedSeats: data.releasedSeats,
+      failedPendingPayments: data.failedPendingPayments,
+    };
   }
 
   private async sendInternalRequest(

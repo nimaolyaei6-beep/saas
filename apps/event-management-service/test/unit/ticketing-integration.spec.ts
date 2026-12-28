@@ -93,17 +93,115 @@ describe('Event Management ↔ Ticketing integration', () => {
     });
   });
 
-  it('retires uncommitted session inventory if PUBLISHED createSession fails after sync was sent', async () => {
+  it('batches syncSessionInventory across >200 sessions and >50,000 total seats and rejects CLOSED_SKIPPED or omitted items', async () => {
+    const client = new TicketingClientService(makeConfig());
+
+    // 1. 205 sessions with 1 seat each -> 2 batches (200 + 5)
+    const manySessions = Array.from({ length: 205 }, (_, i) => ({
+      sessionId: `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`,
+      seats: [{ seatId: SEAT_ID, rowLabel: 'A', seatNumber: 1 }],
+    }));
+
+    const fetchSpy = jest.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const parsed = JSON.parse(String(init?.body ?? '{}')) as {
+        sessions: Array<{ sessionId: string }>;
+      };
+      return new Response(
+        JSON.stringify({
+          success: true,
+          data: {
+            sessions: parsed.sessions.map((s) => ({
+              sessionId: s.sessionId,
+              status: 'SYNCED',
+              inserted: 1,
+              updated: 0,
+              deleted: 0,
+              preserved: 0,
+            })),
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    });
+
+    const batchRes = await client.syncSessionInventory(manySessions);
+    expect(batchRes.batchCount).toBe(2);
+    expect(batchRes.sessions).toHaveLength(205);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(() =>
+      client.assertAllSessionsSynced(
+        manySessions.map((s) => s.sessionId),
+        batchRes,
+      ),
+    ).not.toThrow();
+
+    // 2. 12 sessions × 5,000 seats = 60,000 seats -> 2 batches (10×5,000 + 2×5,000)
+    fetchSpy.mockClear();
+    const heavySessions = Array.from({ length: 12 }, (_, i) => ({
+      sessionId: `10000000-0000-4000-8000-${String(i).padStart(12, '0')}`,
+      seats: Array.from({ length: 5_000 }, (_, seatIdx) => ({
+        seatId: SEAT_ID,
+        rowLabel: 'A',
+        seatNumber: seatIdx + 1,
+      })),
+    }));
+    const heavyRes = await client.syncSessionInventory(heavySessions);
+    expect(heavyRes.batchCount).toBe(2);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+
+    // 3. Reject CLOSED_SKIPPED explicitly with 409 INVENTORY_SYNC_REJECTED
+    expect(() =>
+      client.assertAllSessionsSynced([SESSION_ID], {
+        sessions: [
+          {
+            sessionId: SESSION_ID,
+            status: 'CLOSED_SKIPPED',
+            inserted: 0,
+            updated: 0,
+            deleted: 0,
+            preserved: 1,
+          },
+        ],
+        batchCount: 1,
+      }),
+    ).toThrow(
+      expect.objectContaining({
+        status: HttpStatus.CONFLICT,
+        code: ERROR_CODES.INVENTORY_SYNC_REJECTED,
+      }),
+    );
+
+    // 4. Reject missing session entry with 503
+    jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({ success: true, data: { sessions: [] } }), { status: 200 }),
+    );
+    await expect(
+      client.syncSessionInventory([
+        { sessionId: SESSION_ID, seats: [{ seatId: SEAT_ID, rowLabel: 'A', seatNumber: 1 }] },
+      ]),
+    ).rejects.toMatchObject({
+      status: HttpStatus.SERVICE_UNAVAILABLE,
+      code: ERROR_CODES.TICKETING_SERVICE_UNAVAILABLE,
+    });
+  });
+
+  it('persists INIT_INVENTORY on PUBLISHED createSession, runs Ticketing sync outside tx, and records failure for reconciliation', async () => {
+    const recordFailureUpdate = jest.fn(async () => ({}));
     const ticketingClient = {
-      syncSessionInventory: jest.fn(async () => undefined),
-      closeSessionSales: jest.fn(async () => undefined),
-      retireSessionInventory: jest.fn(async () => undefined),
+      syncSessionInventory: jest.fn(async () => {
+        throw new Error('Ticketing temporarily unreachable');
+      }),
+      assertAllSessionsSynced: jest.fn(),
+      closeSessionSales: jest.fn(),
+      retireSessionInventory: jest.fn(),
     } as unknown as TicketingClientService;
 
-    const tx = {
+    const tx1 = {
       $queryRaw: jest
         .fn<() => Promise<unknown>>()
-        .mockResolvedValueOnce([{ id: EVENT_ID, tenant_id: TENANT_ID, status: 'PUBLISHED' }])
+        .mockResolvedValueOnce([
+          { id: EVENT_ID, tenant_id: TENANT_ID, status: 'PUBLISHED', pending_operation: null },
+        ])
         .mockResolvedValueOnce([
           { id: VENUE_ID, tenant_id: TENANT_ID, is_catalog: false, is_active: true },
         ])
@@ -113,28 +211,30 @@ describe('Event Management ↔ Ticketing integration', () => {
         findMany: jest.fn(async () => [{ id: SEAT_ID, rowLabel: 'A', seatNumber: 1 }]),
       },
       session: {
-        create: jest.fn(async () => ({
-          id: SESSION_ID,
+        create: jest.fn(async ({ data }: { data: Record<string, unknown> }) => ({
+          id: data.id,
           eventId: EVENT_ID,
           venueId: VENUE_ID,
           timeSlotId: SLOT_ID,
           sessionDate: new Date('2026-12-30T00:00:00.000Z'),
           ticketPrice: 50000n,
           status: 'SCHEDULED',
+          pendingOperation: data.pendingOperation ?? null,
           createdAt: new Date(),
           updatedAt: new Date(),
         })),
       },
     };
-
+    const tx2 = {
+      $queryRaw: jest.fn(async () => [
+        { pending_operation: 'INIT_INVENTORY', pending_operation_attempts: 0 },
+      ]),
+      session: { update: recordFailureUpdate },
+    };
+    let idx = 0;
+    const txs = [tx1, tx2];
     const prisma = {
-      $transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) => {
-        await cb(tx);
-        throw new Error('simulated commit failure');
-      }),
-      session: {
-        findUnique: jest.fn(async () => null),
-      },
+      $transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) => cb(txs[idx++])),
     } as unknown as PrismaService;
 
     await expect(
@@ -144,17 +244,23 @@ describe('Event Management ↔ Ticketing integration', () => {
         sessionDate: '2026-12-30',
         ticketPrice: '50000',
       }),
-    ).rejects.toThrow('simulated commit failure');
+    ).rejects.toThrow('Ticketing temporarily unreachable');
 
+    expect(tx1.session.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ pendingOperation: 'INIT_INVENTORY' }),
+      }),
+    );
     expect(ticketingClient.syncSessionInventory).toHaveBeenCalledTimes(1);
-    expect(ticketingClient.retireSessionInventory).toHaveBeenCalledWith(
-      expect.any(String),
-      [{ seatId: SEAT_ID, rowLabel: 'A', seatNumber: 1 }],
-      'SESSION_NOT_COMMITTED',
+    expect(recordFailureUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ pendingOperationAttempts: 1 }),
+      }),
     );
   });
 
-  it('returns only PUBLISHED events and SCHEDULED sessions on public catalog reads', async () => {
+  it('returns only PUBLISHED events and SCHEDULED sessions with no pending op on public catalog reads', async () => {
+    const findMany = jest.fn();
     const prisma = {
       $transaction: jest.fn(async () => [
         [
@@ -165,6 +271,8 @@ describe('Event Management ↔ Ticketing integration', () => {
             description: 'Live concert',
             category: 'CONCERT',
             status: 'PUBLISHED',
+            pendingOperation: null,
+            pendingOperationLastError: null,
             createdAt: new Date(),
             updatedAt: new Date(),
             sessions: [{ sessionDate: new Date('2026-12-31T00:00:00.000Z') }],
@@ -173,7 +281,7 @@ describe('Event Management ↔ Ticketing integration', () => {
         1,
       ]),
       event: {
-        findMany: jest.fn(),
+        findMany,
         count: jest.fn(),
         findFirst: jest.fn(async () => null),
       },
@@ -181,6 +289,7 @@ describe('Event Management ↔ Ticketing integration', () => {
 
     const service = new EventsService(prisma, {
       syncSessionInventory: jest.fn(),
+      assertAllSessionsSynced: jest.fn(),
       closeSessionSales: jest.fn(),
       retireSessionInventory: jest.fn(),
     } as unknown as TicketingClientService);
@@ -189,6 +298,11 @@ describe('Event Management ↔ Ticketing integration', () => {
     expect(list.total).toBe(1);
     expect(list.items[0].status).toBe('PUBLISHED');
     expect(list.items[0].startsAtDate).toBe('2026-12-31');
+    expect(findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ status: 'PUBLISHED', pendingOperation: null }),
+      }),
+    );
 
     await expect(service.getPublishedEvent(EVENT_ID)).rejects.toMatchObject({
       status: HttpStatus.NOT_FOUND,
@@ -196,7 +310,7 @@ describe('Event Management ↔ Ticketing integration', () => {
     });
   });
 
-  it('returns read-only ticketing context with string ticketPrice and rejects missing session with 404', async () => {
+  it('returns read-only ticketing context with pending op flags, salesEligible, and rejects missing session with 404', async () => {
     const prisma = {
       session: {
         findUnique: jest
@@ -206,12 +320,35 @@ describe('Event Management ↔ Ticketing integration', () => {
             sessionDate: new Date('2026-12-31T00:00:00.000Z'),
             ticketPrice: 9007199254740993n,
             status: 'SCHEDULED',
+            pendingOperation: null,
             event: {
               id: EVENT_ID,
               tenantId: TENANT_ID,
               title: 'Gala Night',
               category: 'CONCERT',
               status: 'PUBLISHED',
+              pendingOperation: null,
+            },
+            venue: { id: VENUE_ID, name: 'Main Hall' },
+            timeSlot: {
+              id: SLOT_ID,
+              startsAt: new Date('1970-01-01T18:30:00.000Z'),
+              endsAt: new Date('1970-01-01T20:30:00.000Z'),
+            },
+          })
+          .mockResolvedValueOnce({
+            id: SESSION_ID,
+            sessionDate: new Date('2026-12-31T00:00:00.000Z'),
+            ticketPrice: 50000n,
+            status: 'SCHEDULED',
+            pendingOperation: 'CANCEL',
+            event: {
+              id: EVENT_ID,
+              tenantId: TENANT_ID,
+              title: 'Gala Night',
+              category: 'CONCERT',
+              status: 'PUBLISHED',
+              pendingOperation: null,
             },
             venue: { id: VENUE_ID, name: 'Main Hall' },
             timeSlot: {
@@ -226,6 +363,7 @@ describe('Event Management ↔ Ticketing integration', () => {
 
     const service = new SessionsService(prisma, {
       syncSessionInventory: jest.fn(),
+      assertAllSessionsSynced: jest.fn(),
       closeSessionSales: jest.fn(),
       retireSessionInventory: jest.fn(),
     } as unknown as TicketingClientService);
@@ -240,6 +378,9 @@ describe('Event Management ↔ Ticketing integration', () => {
       ticketPrice: '9007199254740993',
       eventStatus: 'PUBLISHED',
       sessionStatus: 'SCHEDULED',
+      eventPendingOperation: null,
+      sessionPendingOperation: null,
+      salesEligible: true,
       venueId: VENUE_ID,
       venueName: 'Main Hall',
       timeSlotId: SLOT_ID,
@@ -247,6 +388,10 @@ describe('Event Management ↔ Ticketing integration', () => {
       startTime: '18:30',
       endTime: '20:30',
     });
+
+    const pendingCtx = await service.getTicketingContext(SESSION_ID);
+    expect(pendingCtx.sessionPendingOperation).toBe('CANCEL');
+    expect(pendingCtx.salesEligible).toBe(false);
 
     await expect(service.getTicketingContext(SESSION_ID)).rejects.toMatchObject({
       status: HttpStatus.NOT_FOUND,

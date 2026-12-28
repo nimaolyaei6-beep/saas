@@ -15,6 +15,20 @@ import {
   ValidateNested,
 } from 'class-validator';
 
+/**
+ * Shared inventory, batching, and JSON body limits aligned with Event Management.
+ *
+ * Worst-case serialized JSON size calculations:
+ * - Single SeatSnapshotDto: ~170 bytes worst case (20 UTF-8 chars max in rowLabel).
+ * - Single batch (<= 200 sessions AND <= 50,000 total seats): ~8.51 MB worst case.
+ * - Explicit finite body-parser limit: 10mb (safe headroom over 8.51 MB).
+ */
+export const MAX_SEATS_PER_SESSION = 5_000;
+export const MAX_SESSIONS_PER_SYNC_BATCH = 200;
+export const MAX_SESSIONS_PER_CLOSE_BATCH = 200;
+export const MAX_TOTAL_SEATS_PER_BATCH = 50_000;
+export const TICKETING_JSON_BODY_LIMIT = '10mb';
+
 export class SeatSnapshotDto {
   @ApiProperty({ format: 'uuid' })
   @IsUUID('4')
@@ -39,10 +53,10 @@ export class SessionInventoryItemDto {
   @IsUUID('4')
   sessionId!: string;
 
-  @ApiProperty({ type: [SeatSnapshotDto] })
+  @ApiProperty({ type: [SeatSnapshotDto], maxItems: MAX_SEATS_PER_SESSION })
   @IsArray()
   @ArrayMinSize(1)
-  @ArrayMaxSize(5000)
+  @ArrayMaxSize(MAX_SEATS_PER_SESSION)
   @ArrayUnique((seat: SeatSnapshotDto) => seat?.seatId)
   @ValidateNested({ each: true })
   @Type(() => SeatSnapshotDto)
@@ -50,10 +64,10 @@ export class SessionInventoryItemDto {
 }
 
 export class SyncInventoryDto {
-  @ApiProperty({ type: [SessionInventoryItemDto] })
+  @ApiProperty({ type: [SessionInventoryItemDto], maxItems: MAX_SESSIONS_PER_SYNC_BATCH })
   @IsArray()
   @ArrayMinSize(1)
-  @ArrayMaxSize(200)
+  @ArrayMaxSize(MAX_SESSIONS_PER_SYNC_BATCH)
   @ArrayUnique((item: SessionInventoryItemDto) => item?.sessionId)
   @ValidateNested({ each: true })
   @Type(() => SessionInventoryItemDto)
@@ -65,10 +79,10 @@ export class CloseSalesSessionItemDto {
   @IsUUID('4')
   sessionId!: string;
 
-  @ApiPropertyOptional({ type: [SeatSnapshotDto] })
+  @ApiPropertyOptional({ type: [SeatSnapshotDto], maxItems: MAX_SEATS_PER_SESSION })
   @IsOptional()
   @IsArray()
-  @ArrayMaxSize(5000)
+  @ArrayMaxSize(MAX_SEATS_PER_SESSION)
   @ArrayUnique((seat: SeatSnapshotDto) => seat?.seatId)
   @ValidateNested({ each: true })
   @Type(() => SeatSnapshotDto)
@@ -76,10 +90,10 @@ export class CloseSalesSessionItemDto {
 }
 
 export class CloseSalesDto {
-  @ApiProperty({ type: [CloseSalesSessionItemDto] })
+  @ApiProperty({ type: [CloseSalesSessionItemDto], maxItems: MAX_SESSIONS_PER_CLOSE_BATCH })
   @IsArray()
   @ArrayMinSize(1)
-  @ArrayMaxSize(200)
+  @ArrayMaxSize(MAX_SESSIONS_PER_CLOSE_BATCH)
   @ArrayUnique((item: CloseSalesSessionItemDto) => item?.sessionId)
   @ValidateNested({ each: true })
   @Type(() => CloseSalesSessionItemDto)
@@ -95,10 +109,10 @@ export class CloseSalesDto {
 }
 
 export class RetireInventoryDto {
-  @ApiPropertyOptional({ type: [SeatSnapshotDto] })
+  @ApiPropertyOptional({ type: [SeatSnapshotDto], maxItems: MAX_SEATS_PER_SESSION })
   @IsOptional()
   @IsArray()
-  @ArrayMaxSize(5000)
+  @ArrayMaxSize(MAX_SEATS_PER_SESSION)
   @ArrayUnique((seat: SeatSnapshotDto) => seat?.seatId)
   @ValidateNested({ each: true })
   @Type(() => SeatSnapshotDto)

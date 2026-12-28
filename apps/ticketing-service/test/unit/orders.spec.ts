@@ -23,6 +23,9 @@ function makeEventClient(overrides: Record<string, unknown> = {}) {
       ticketPrice: '9007199254740993',
       eventStatus: 'PUBLISHED',
       sessionStatus: 'SCHEDULED',
+      eventPendingOperation: null,
+      sessionPendingOperation: null,
+      salesEligible: true,
       venueId: '77777777-7777-4777-8777-777777777777',
       venueName: 'Blue Note',
       timeSlotId: '88888888-8888-4888-8888-888888888888',
@@ -159,5 +162,19 @@ describe('OrdersService', () => {
       status: HttpStatus.NOT_FOUND,
       code: ERROR_CODES.SESSION_NOT_FOUND,
     });
+  });
+
+  it('fails closed when Event or Session has a pending lifecycle operation', async () => {
+    const prismaNoTx = { $transaction: jest.fn() } as unknown as PrismaService;
+    await expect(
+      new OrdersService(
+        prismaNoTx,
+        makeEventClient({ eventPendingOperation: 'CANCEL', salesEligible: false }),
+      ).createOrder(USER_ID, { sessionId: SESSION_ID, seatIds: [SEAT_1] }),
+    ).rejects.toMatchObject({
+      status: HttpStatus.CONFLICT,
+      code: ERROR_CODES.SESSION_NOT_SALEABLE,
+    });
+    expect(prismaNoTx.$transaction).not.toHaveBeenCalled();
   });
 });

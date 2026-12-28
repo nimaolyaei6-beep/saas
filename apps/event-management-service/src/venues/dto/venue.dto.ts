@@ -1,6 +1,7 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import {
+  ArrayMaxSize,
   ArrayUnique,
   IsArray,
   IsBoolean,
@@ -13,6 +14,7 @@ import {
   Min,
   ValidateNested,
 } from 'class-validator';
+import { MAX_SEATS_PER_SESSION } from '../../common/constants/inventory-limits.js';
 import { IsOptionalNotNull } from '../../common/decorators/is-optional-not-null.decorator.js';
 
 export const MAX_PG_INTEGER = 2_147_483_647;
@@ -92,8 +94,15 @@ export class SeatInputDto {
 }
 
 export class ReplaceSeatsDto {
-  @ApiProperty({ type: [SeatInputDto] })
+  @ApiProperty({
+    type: [SeatInputDto],
+    maxItems: MAX_SEATS_PER_SESSION,
+    description: `Maximum ${MAX_SEATS_PER_SESSION} physical seats per venue to match Ticketing inventory limits.`,
+  })
   @IsArray()
+  @ArrayMaxSize(MAX_SEATS_PER_SESSION, {
+    message: `A venue cannot have more than ${MAX_SEATS_PER_SESSION} seats`,
+  })
   @ValidateNested({ each: true })
   @Type(() => SeatInputDto)
   @ArrayUnique((seat: SeatInputDto) =>

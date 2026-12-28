@@ -45,5 +45,17 @@ describe('AllExceptionsFilter & log sanitization', () => {
 
     filter.catch({ code: '23514', message: 'violates check constraint' }, host);
     expect(statusMock).toHaveBeenLastCalledWith(HttpStatus.BAD_REQUEST);
+
+    filter.catch(
+      { type: 'entity.too.large', status: 413, message: 'request entity too large' },
+      host,
+    );
+    expect(statusMock).toHaveBeenLastCalledWith(HttpStatus.PAYLOAD_TOO_LARGE);
+    expect(jsonMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        success: false,
+        error: expect.objectContaining({ code: ERROR_CODES.PAYLOAD_TOO_LARGE }),
+      }),
+    );
   });
 });

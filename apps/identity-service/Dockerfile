@@ -56,5 +56,6 @@ EXPOSE 3001
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
   CMD node -e "fetch('http://127.0.0.1:' + (process.env.IDENTITY_PORT || 3001) + '/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
 
-# Run production migrations with local pinned Prisma CLI, then start the HTTP server
-CMD ["sh", "-c", "npm run prisma:migrate:deploy && node dist/src/main.js"]
+# Build IDENTITY_DATABASE_URL safely with URL-encoded credentials when not explicitly provided,
+# run production migrations, then start the HTTP server.
+CMD ["node", "--input-type=module", "-e", "import { spawn } from 'node:child_process'; const env = { ...process.env }; if (!env.IDENTITY_DATABASE_URL && env.POSTGRES_HOST && env.POSTGRES_USER && env.POSTGRES_PASSWORD && env.POSTGRES_DB) { const u = encodeURIComponent(env.POSTGRES_USER); const p = encodeURIComponent(env.POSTGRES_PASSWORD); const h = env.POSTGRES_HOST; const port = env.POSTGRES_PORT || '5432'; const db = encodeURIComponent(env.POSTGRES_DB); env.IDENTITY_DATABASE_URL = `postgresql://${u}:${p}@${h}:${port}/${db}?schema=public`; } const m = spawn('npm', ['run', 'prisma:migrate:deploy'], { stdio: 'inherit', env }); m.on('exit', (code) => { if (code !== 0) process.exit(code ?? 1); const s = spawn('node', ['dist/src/main.js'], { stdio: 'inherit', env }); s.on('exit', (c) => process.exit(c ?? 0)); for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => s.kill(sig)); });"]

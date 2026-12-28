@@ -12,10 +12,59 @@ const VENUE_ID = '33333333-3333-4333-8333-333333333333';
 const SESSION_ID = '55555555-5555-4555-8555-555555555555';
 const SEAT_ID = '66666666-6666-4666-8666-666666666666';
 
-function makeMockTicketingClient() {
+function makeSyncResult(
+  sessionIds: string[] = [SESSION_ID],
+  status: 'SYNCED' | 'CLOSED_SKIPPED' = 'SYNCED',
+) {
   return {
-    syncSessionInventory: jest.fn(async () => undefined),
-    closeSessionSales: jest.fn(async () => undefined),
+    sessions: sessionIds.map((sessionId) => ({
+      sessionId,
+      status,
+      inserted: status === 'SYNCED' ? 1 : 0,
+      updated: 0,
+      deleted: 0,
+      preserved: status === 'CLOSED_SKIPPED' ? 1 : 0,
+    })),
+    batchCount: 1,
+  };
+}
+
+function makeCloseResult(sessionIds: string[] = [SESSION_ID]) {
+  return {
+    sessionIds,
+    closedSeatRows: sessionIds.length,
+    tombstonesInserted: 0,
+    expiredOrders: 0,
+    releasedSeats: 0,
+    failedPendingPayments: 0,
+    batchCount: 1,
+  };
+}
+
+function makeMockTicketingClient() {
+  const syncSessionInventory = jest.fn(async (sessions: Array<{ sessionId: string }>) =>
+    makeSyncResult(sessions.map((s) => s.sessionId)),
+  );
+  const assertAllSessionsSynced = jest.fn(
+    (expectedIds: readonly string[], res: { sessions: Array<{ sessionId: string; status: string }> }) => {
+      const byId = new Map(res.sessions.map((s) => [s.sessionId, s]));
+      for (const id of expectedIds) {
+        const entry = byId.get(id);
+        if (!entry || entry.status !== 'SYNCED') {
+          const err = new Error('CLOSED_SKIPPED') as Error & { status?: number; code?: string };
+          err.status = HttpStatus.CONFLICT;
+          err.code = ERROR_CODES.INVENTORY_SYNC_REJECTED;
+          throw err;
+        }
+      }
+    },
+  );
+  return {
+    syncSessionInventory,
+    assertAllSessionsSynced,
+    closeSessionSales: jest.fn(async (sessions: Array<{ sessionId: string }>) =>
+      makeCloseResult(sessions.map((s) => s.sessionId)),
+    ),
     retireSessionInventory: jest.fn(async () => undefined),
   } as unknown as TicketingClientService;
 }
@@ -42,6 +91,8 @@ function makeEventRow(overrides: Record<string, unknown> = {}) {
     description: null,
     category: 'CONCERT',
     status: 'DRAFT',
+    pendingOperation: null,
+    pendingOperationLastError: null,
     createdAt: new Date(),
     updatedAt: new Date(),
     sessions: [],
@@ -49,8 +100,20 @@ function makeEventRow(overrides: Record<string, unknown> = {}) {
   };
 }
 
-function makeLockedEventRow(status: string = 'DRAFT') {
-  return [{ id: EVENT_ID, tenant_id: TENANT_ID, status }];
+function makeLockedEventRow(
+  status: string = 'DRAFT',
+  pendingOperation: string | null = null,
+  pendingOperationAttempts = 0,
+) {
+  return [
+    {
+      id: EVENT_ID,
+      tenant_id: TENANT_ID,
+      status,
+      pending_operation: pendingOperation,
+      pending_operation_attempts: pendingOperationAttempts,
+    },
+  ];
 }
 
 function makeMockPrisma(tx: Record<string, unknown> = {}, top: Record<string, unknown> = {}) {
@@ -64,6 +127,17 @@ function makeMockPrisma(tx: Record<string, unknown> = {}, top: Record<string, un
   } as unknown as PrismaService;
 }
 
+function makeSequentialPrisma(txs: Array<Record<string, unknown>>) {
+  let idx = 0;
+  return {
+    $transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) => {
+      const tx = txs[idx] ?? txs[txs.length - 1];
+      idx += 1;
+      return cb(tx);
+    }),
+  } as unknown as PrismaService;
+}
+
 describe('EventsService', () => {
   it('creates DRAFT events without checking quota and rejects invalid category', async () => {
     const service = new EventsService(makeMockPrisma(), makeMockTicketingClient());
@@ -72,6 +146,7 @@ describe('EventsService', () => {
       category: 'CONCERT',
     });
     expect(created.status).toBe('DRAFT');
+    expect(created.pendingOperation).toBeNull();
 
     await expect(
       service.createEvent(TENANT_ID, {
@@ -124,15 +199,16 @@ describe('EventsService', () => {
     });
   });
 
-  it('enforces maxActiveEvents with tenant advisory lock ($queryRaw) and syncs Ticketing before publishing', async () => {
+  it('enforces maxActiveEvents (counting pending PUBLISH events) and runs two-phase publish saga with zero HTTP inside open tx', async () => {
     const ticketingAtLimit = makeMockTicketingClient();
+    const countMock = jest.fn(async () => 2);
     const txAtLimit = {
       $queryRaw: jest
         .fn<() => Promise<unknown>>()
         .mockResolvedValueOnce([{ locked: '' }])
         .mockResolvedValueOnce(makeLockedEventRow('DRAFT')),
       session: { findMany: jest.fn(async () => [{ id: SESSION_ID, venueId: VENUE_ID }]) },
-      event: { count: jest.fn(async () => 2), update: jest.fn() },
+      event: { count: countMock, update: jest.fn() },
     };
     await expect(
       new EventsService(makeMockPrisma(txAtLimit), ticketingAtLimit).publishEvent(
@@ -144,18 +220,35 @@ describe('EventsService', () => {
       status: HttpStatus.CONFLICT,
       code: ERROR_CODES.ACTIVE_EVENT_LIMIT_REACHED,
     });
-    expect(txAtLimit.$queryRaw).toHaveBeenCalledTimes(2);
+    expect(countMock).toHaveBeenCalledWith({
+      where: {
+        tenantId: TENANT_ID,
+        id: { not: EVENT_ID },
+        OR: [
+          { status: 'PUBLISHED' },
+          { status: 'DRAFT', pendingOperation: 'PUBLISH' },
+        ],
+      },
+    });
     expect(ticketingAtLimit.syncSessionInventory).not.toHaveBeenCalled();
 
     const callOrder: string[] = [];
+    let insideTx = false;
     const ticketingBelowLimit = {
-      syncSessionInventory: jest.fn(async () => {
+      syncSessionInventory: jest.fn(async (sessions: Array<{ sessionId: string }>) => {
+        expect(insideTx).toBe(false);
         callOrder.push('sync');
+        return makeSyncResult(sessions.map((s) => s.sessionId));
       }),
-      closeSessionSales: jest.fn(async () => undefined),
-      retireSessionInventory: jest.fn(async () => undefined),
+      assertAllSessionsSynced: jest.fn(() => {
+        expect(insideTx).toBe(false);
+        callOrder.push('assertSynced');
+      }),
+      closeSessionSales: jest.fn(),
+      retireSessionInventory: jest.fn(),
     } as unknown as TicketingClientService;
-    const txBelowLimit = {
+
+    const tx1 = {
       $queryRaw: jest
         .fn<() => Promise<unknown>>()
         .mockResolvedValueOnce([{ locked: '' }])
@@ -169,7 +262,19 @@ describe('EventsService', () => {
       event: {
         count: jest.fn(async () => 1),
         update: jest.fn(async () => {
-          callOrder.push('event.update');
+          callOrder.push('tx1.markPendingPublish');
+          return makeEventRow({ pendingOperation: 'PUBLISH' });
+        }),
+      },
+    };
+    const tx2 = {
+      $queryRaw: jest
+        .fn<() => Promise<unknown>>()
+        .mockResolvedValueOnce([{ locked: '' }])
+        .mockResolvedValueOnce(makeLockedEventRow('DRAFT', 'PUBLISH')),
+      event: {
+        update: jest.fn(async () => {
+          callOrder.push('tx2.finalizePublished');
           return makeEventRow({
             status: 'PUBLISHED',
             sessions: [{ sessionDate: new Date('2026-12-30') }],
@@ -177,17 +282,84 @@ describe('EventsService', () => {
         }),
       },
     };
-    const published = await new EventsService(
-      makeMockPrisma(txBelowLimit),
-      ticketingBelowLimit,
-    ).publishEvent(TENANT_ID, EVENT_ID, activeContext);
+    let txIdx = 0;
+    const txs = [tx1, tx2];
+    const prisma = {
+      $transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) => {
+        insideTx = true;
+        try {
+          return await cb(txs[txIdx++]);
+        } finally {
+          insideTx = false;
+        }
+      }),
+    } as unknown as PrismaService;
+
+    const published = await new EventsService(prisma, ticketingBelowLimit).publishEvent(
+      TENANT_ID,
+      EVENT_ID,
+      activeContext,
+    );
     expect(published.status).toBe('PUBLISHED');
-    expect(callOrder).toEqual(['sync', 'event.update']);
-    expect(txBelowLimit.$queryRaw).toHaveBeenCalledTimes(2);
     expect(published.startsAtDate).toBe('2026-12-30');
+    expect(callOrder).toEqual([
+      'tx1.markPendingPublish',
+      'sync',
+      'assertSynced',
+      'tx2.finalizePublished',
+    ]);
   });
 
-  it('locks Event row on updateEvent and rejects editing non-DRAFT events', async () => {
+  it('keeps Event DRAFT with recorded failure when Ticketing returns CLOSED_SKIPPED during publish', async () => {
+    const ticketing = makeMockTicketingClient();
+    (ticketing.syncSessionInventory as jest.Mock<() => Promise<unknown>>).mockResolvedValueOnce(
+      makeSyncResult([SESSION_ID], 'CLOSED_SKIPPED'),
+    );
+
+    const tx1 = {
+      $queryRaw: jest
+        .fn<() => Promise<unknown>>()
+        .mockResolvedValueOnce([{ locked: '' }])
+        .mockResolvedValueOnce(makeLockedEventRow('DRAFT')),
+      session: { findMany: jest.fn(async () => [{ id: SESSION_ID, venueId: VENUE_ID }]) },
+      seat: {
+        findMany: jest.fn(async () => [
+          { id: SEAT_ID, venueId: VENUE_ID, rowLabel: 'A', seatNumber: 1 },
+        ]),
+      },
+      event: {
+        count: jest.fn(async () => 0),
+        update: jest.fn(async () => makeEventRow({ pendingOperation: 'PUBLISH' })),
+      },
+    };
+    const recordFailureUpdate = jest.fn(async () => makeEventRow());
+    const txRecordFailure = {
+      $queryRaw: jest.fn(async () => [
+        { pending_operation: 'PUBLISH', pending_operation_attempts: 0 },
+      ]),
+      event: { update: recordFailureUpdate },
+    };
+
+    await expect(
+      new EventsService(makeSequentialPrisma([tx1, txRecordFailure]), ticketing).publishEvent(
+        TENANT_ID,
+        EVENT_ID,
+        activeContext,
+      ),
+    ).rejects.toMatchObject({
+      status: HttpStatus.CONFLICT,
+      code: ERROR_CODES.INVENTORY_SYNC_REJECTED,
+    });
+    expect(recordFailureUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          pendingOperationAttempts: 1,
+        }),
+      }),
+    );
+  });
+
+  it('locks Event row on updateEvent and rejects editing non-DRAFT or pending events', async () => {
     const txPublished = {
       $queryRaw: jest.fn(async () => makeLockedEventRow('PUBLISHED')),
       event: { update: jest.fn() },
@@ -203,19 +375,39 @@ describe('EventsService', () => {
       status: HttpStatus.CONFLICT,
       code: ERROR_CODES.EVENT_NOT_EDITABLE,
     });
-    expect(txPublished.$queryRaw).toHaveBeenCalledTimes(1);
+
+    const txPending = {
+      $queryRaw: jest.fn(async () => makeLockedEventRow('DRAFT', 'PUBLISH')),
+      event: { update: jest.fn() },
+    };
+    await expect(
+      new EventsService(
+        makeMockPrisma(txPending),
+        makeMockTicketingClient(),
+      ).updateEvent(TENANT_ID, EVENT_ID, {
+        title: 'Blocked Title',
+      }),
+    ).rejects.toMatchObject({
+      status: HttpStatus.CONFLICT,
+      code: ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
+    });
   });
 
-  it('cancels remaining SCHEDULED sessions after closing Ticketing sales and sets PUBLISHED event to CANCELLED', async () => {
+  it('runs two-phase cancelEvent saga closing Ticketing outside tx before marking PUBLISHED event CANCELLED', async () => {
     const callOrder: string[] = [];
+    let insideTx = false;
     const ticketingClient = {
-      syncSessionInventory: jest.fn(async () => undefined),
-      closeSessionSales: jest.fn(async () => {
+      syncSessionInventory: jest.fn(),
+      assertAllSessionsSynced: jest.fn(),
+      closeSessionSales: jest.fn(async (sessions: Array<{ sessionId: string }>) => {
+        expect(insideTx).toBe(false);
         callOrder.push('closeSales');
+        return makeCloseResult(sessions.map((s) => s.sessionId));
       }),
-      retireSessionInventory: jest.fn(async () => undefined),
+      retireSessionInventory: jest.fn(),
     } as unknown as TicketingClientService;
-    const tx = {
+
+    const tx1 = {
       $queryRaw: jest.fn(async () => makeLockedEventRow('PUBLISHED')),
       seat: {
         findMany: jest.fn(async () => [
@@ -223,14 +415,85 @@ describe('EventsService', () => {
         ]),
       },
       session: {
-        findMany: jest
-          .fn<() => Promise<unknown>>()
-          .mockResolvedValueOnce([{ id: SESSION_ID, venueId: VENUE_ID }])
-          .mockResolvedValueOnce([{ status: 'CANCELLED' }, { status: 'CANCELLED' }]),
+        findMany: jest.fn(async () => [
+          { id: SESSION_ID, venueId: VENUE_ID, pendingOperation: null },
+        ]),
+      },
+      event: {
+        update: jest.fn(async () => {
+          callOrder.push('tx1.markPendingCancel');
+          return makeEventRow({ status: 'PUBLISHED', pendingOperation: 'CANCEL' });
+        }),
+      },
+    };
+    const tx2 = {
+      $queryRaw: jest.fn(async () => makeLockedEventRow('PUBLISHED', 'CANCEL')),
+      session: {
         updateMany: jest.fn(async () => {
-          callOrder.push('session.updateMany');
+          callOrder.push('tx2.session.updateMany');
           return { count: 2 };
         }),
+        findMany: jest.fn(async () => [{ status: 'CANCELLED' }, { status: 'CANCELLED' }]),
+      },
+      event: {
+        update: jest.fn(async ({ data }: { data: { status: string } }) => {
+          callOrder.push('tx2.event.update');
+          return makeEventRow({ status: data.status });
+        }),
+      },
+    };
+    let txIdx = 0;
+    const txs = [tx1, tx2];
+    const prisma = {
+      $transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) => {
+        insideTx = true;
+        try {
+          return await cb(txs[txIdx++]);
+        } finally {
+          insideTx = false;
+        }
+      }),
+    } as unknown as PrismaService;
+
+    const result = await new EventsService(prisma, ticketingClient).cancelEvent(
+      TENANT_ID,
+      EVENT_ID,
+    );
+    expect(result.status).toBe('CANCELLED');
+    expect(callOrder).toEqual([
+      'tx1.markPendingCancel',
+      'closeSales',
+      'tx2.session.updateMany',
+      'tx2.event.update',
+    ]);
+    expect(tx2.session.updateMany).toHaveBeenCalledWith({
+      where: { eventId: EVENT_ID, status: 'SCHEDULED' },
+      data: expect.objectContaining({ status: 'CANCELLED', pendingOperation: null }),
+    });
+  });
+
+  it('closes Ticketing safely when cancelling a DRAFT event that has a pending PUBLISH saga', async () => {
+    const ticketingClient = makeMockTicketingClient();
+    const tx1 = {
+      $queryRaw: jest.fn(async () => makeLockedEventRow('DRAFT', 'PUBLISH')),
+      seat: {
+        findMany: jest.fn(async () => [
+          { id: SEAT_ID, venueId: VENUE_ID, rowLabel: 'A', seatNumber: 1 },
+        ]),
+      },
+      session: {
+        findMany: jest.fn(async () => [
+          { id: SESSION_ID, venueId: VENUE_ID, pendingOperation: null },
+        ]),
+      },
+      event: {
+        update: jest.fn(async () => makeEventRow({ status: 'DRAFT', pendingOperation: 'CANCEL' })),
+      },
+    };
+    const tx2 = {
+      $queryRaw: jest.fn(async () => makeLockedEventRow('DRAFT', 'CANCEL')),
+      session: {
+        updateMany: jest.fn(async () => ({ count: 1 })),
       },
       event: {
         update: jest.fn(async ({ data }: { data: { status: string } }) =>
@@ -238,24 +501,18 @@ describe('EventsService', () => {
         ),
       },
     };
+
     const result = await new EventsService(
-      makeMockPrisma(tx),
+      makeSequentialPrisma([tx1, tx2]),
       ticketingClient,
     ).cancelEvent(TENANT_ID, EVENT_ID);
     expect(result.status).toBe('CANCELLED');
-    expect(callOrder).toEqual(['closeSales', 'session.updateMany']);
-    expect(tx.session.updateMany).toHaveBeenCalledWith({
-      where: { eventId: EVENT_ID, status: 'SCHEDULED' },
-      data: { status: 'CANCELLED' },
-    });
-    expect(tx.event.update).toHaveBeenCalledWith(
-      expect.objectContaining({ data: { status: 'CANCELLED' } }),
-    );
+    expect(ticketingClient.closeSessionSales).toHaveBeenCalledTimes(1);
   });
 
   it('preserves COMPLETED sessions and reconciles PUBLISHED event to COMPLETED when cancelling remaining SCHEDULED sessions', async () => {
     const ticketingClient = makeMockTicketingClient();
-    const tx = {
+    const tx1 = {
       $queryRaw: jest.fn(async () => makeLockedEventRow('PUBLISHED')),
       seat: {
         findMany: jest.fn(async () => [
@@ -263,15 +520,23 @@ describe('EventsService', () => {
         ]),
       },
       session: {
+        findMany: jest.fn(async () => [
+          { id: SESSION_ID, venueId: VENUE_ID, pendingOperation: null },
+        ]),
+      },
+      event: {
+        update: jest.fn(async () => makeEventRow({ status: 'PUBLISHED', pendingOperation: 'CANCEL' })),
+      },
+    };
+    const tx2 = {
+      $queryRaw: jest.fn(async () => makeLockedEventRow('PUBLISHED', 'CANCEL')),
+      session: {
         updateMany: jest.fn(async () => ({ count: 1 })),
-        findMany: jest
-          .fn<() => Promise<unknown>>()
-          .mockResolvedValueOnce([{ id: SESSION_ID, venueId: VENUE_ID }])
-          .mockResolvedValueOnce([
-            { status: 'COMPLETED' },
-            { status: 'CANCELLED' },
-            { status: 'CANCELLED' },
-          ]),
+        findMany: jest.fn(async () => [
+          { status: 'COMPLETED' },
+          { status: 'CANCELLED' },
+          { status: 'CANCELLED' },
+        ]),
       },
       event: {
         update: jest.fn(async ({ data }: { data: { status: string } }) =>
@@ -280,14 +545,71 @@ describe('EventsService', () => {
       },
     };
     const result = await new EventsService(
-      makeMockPrisma(tx),
+      makeSequentialPrisma([tx1, tx2]),
       ticketingClient,
     ).cancelEvent(TENANT_ID, EVENT_ID);
     expect(result.status).toBe('COMPLETED');
     expect(ticketingClient.closeSessionSales).toHaveBeenCalledTimes(1);
-    expect(tx.event.update).toHaveBeenCalledWith(
-      expect.objectContaining({ data: { status: 'COMPLETED' } }),
-    );
+  });
+
+  it('makes completeEvent idempotent when already legitimately COMPLETED and rejects DRAFT/CANCELLED/pending', async () => {
+    const txAlreadyCompleted = {
+      $queryRaw: jest.fn(async () => makeLockedEventRow('COMPLETED')),
+      session: {
+        findMany: jest.fn(async () => [{ status: 'COMPLETED' }, { status: 'CANCELLED' }]),
+      },
+      event: {
+        findUniqueOrThrow: jest.fn(async () => makeEventRow({ status: 'COMPLETED' })),
+        update: jest.fn(),
+      },
+    };
+    const idempotent = await new EventsService(
+      makeMockPrisma(txAlreadyCompleted),
+      makeMockTicketingClient(),
+    ).completeEvent(TENANT_ID, EVENT_ID);
+    expect(idempotent.status).toBe('COMPLETED');
+    expect(txAlreadyCompleted.event.update).not.toHaveBeenCalled();
+
+    const txInconsistent = {
+      $queryRaw: jest.fn(async () => makeLockedEventRow('COMPLETED')),
+      session: { findMany: jest.fn(async () => [{ status: 'SCHEDULED' }]) },
+    };
+    await expect(
+      new EventsService(
+        makeMockPrisma(txInconsistent),
+        makeMockTicketingClient(),
+      ).completeEvent(TENANT_ID, EVENT_ID),
+    ).rejects.toMatchObject({
+      status: HttpStatus.CONFLICT,
+      code: ERROR_CODES.INVALID_EVENT_STATE_TRANSITION,
+    });
+
+    const txDraft = {
+      $queryRaw: jest.fn(async () => makeLockedEventRow('DRAFT')),
+      session: { findMany: jest.fn(async () => [{ status: 'COMPLETED' }]) },
+    };
+    await expect(
+      new EventsService(makeMockPrisma(txDraft), makeMockTicketingClient()).completeEvent(
+        TENANT_ID,
+        EVENT_ID,
+      ),
+    ).rejects.toMatchObject({
+      status: HttpStatus.CONFLICT,
+      code: ERROR_CODES.INVALID_EVENT_STATE_TRANSITION,
+    });
+
+    const txPending = {
+      $queryRaw: jest.fn(async () => makeLockedEventRow('PUBLISHED', 'CANCEL')),
+    };
+    await expect(
+      new EventsService(makeMockPrisma(txPending), makeMockTicketingClient()).completeEvent(
+        TENANT_ID,
+        EVENT_ID,
+      ),
+    ).rejects.toMatchObject({
+      status: HttpStatus.CONFLICT,
+      code: ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
+    });
   });
 
   it('rejects completing when SCHEDULED sessions remain or no session is COMPLETED', async () => {
@@ -320,7 +642,7 @@ describe('EventsService', () => {
     });
   });
 
-  it('rejects cross-tenant access and deleting draft with sessions', async () => {
+  it('rejects cross-tenant access and deleting draft with sessions or pending op', async () => {
     const service = new EventsService(makeMockPrisma({}), makeMockTicketingClient());
     await expect(service.getEvent(TENANT_ID, EVENT_ID)).rejects.toMatchObject({
       status: HttpStatus.NOT_FOUND,
@@ -340,6 +662,19 @@ describe('EventsService', () => {
     ).rejects.toMatchObject({
       status: HttpStatus.CONFLICT,
       code: ERROR_CODES.EVENT_HAS_SESSIONS,
+    });
+
+    const txPending = {
+      $queryRaw: jest.fn(async () => makeLockedEventRow('DRAFT', 'PUBLISH')),
+    };
+    await expect(
+      new EventsService(
+        makeMockPrisma(txPending),
+        makeMockTicketingClient(),
+      ).deleteEvent(TENANT_ID, EVENT_ID),
+    ).rejects.toMatchObject({
+      status: HttpStatus.CONFLICT,
+      code: ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
     });
   });
 });

@@ -3,15 +3,18 @@ import { Logger, RequestMethod, ValidationPipe } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { NestFactory } from '@nestjs/core';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
+import express from 'express';
 import helmet from 'helmet';
 import { AppModule } from './app.module.js';
 import type { AppEnvConfig } from './config/env.validation.js';
 import { INTERNAL_SERVICE_KEY_HEADER } from './identity-client/identity-client.service.js';
+import { TICKETING_JSON_BODY_LIMIT } from './session-seats/dto/session-seat.dto.js';
 
 async function bootstrap(): Promise<void> {
   const logger = new Logger('Bootstrap');
   const app = await NestFactory.create(AppModule, {
     bufferLogs: true,
+    bodyParser: false,
   });
 
   app.enableShutdownHooks();
@@ -22,6 +25,8 @@ async function bootstrap(): Promise<void> {
   const swaggerEnabled = configService.get('SWAGGER_ENABLED', { infer: true });
 
   app.use(helmet());
+  app.use(express.json({ limit: TICKETING_JSON_BODY_LIMIT }));
+  app.use(express.urlencoded({ extended: true, limit: TICKETING_JSON_BODY_LIMIT }));
 
   app.enableCors({
     origin: corsOrigins.length > 0 ? corsOrigins : false,

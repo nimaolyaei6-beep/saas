@@ -18,7 +18,18 @@ import {
 const hasTestDb = Boolean(process.env.TICKETING_DATABASE_URL?.trim());
 const describeIfDb = hasTestDb ? describe : describe.skip;
 
-describeIfDb('Ticketing PostgreSQL concurrency & integrity integration', () => {
+/**
+ * PostgreSQL concurrency & integrity integration tests (with mocked peer Event Management client).
+ *
+ * NOTE (Test classification): This suite exercises real PostgreSQL row locking,
+ * reservation expiration, payment state transitions, and tombstone protection inside
+ * Ticketing Service. It mocks EventManagementClientService and therefore does NOT
+ * perform real HTTP cross-service integration testing. For live HTTP multi-service
+ * verification, run:
+ *
+ *   npm run test:integration:cross-service
+ */
+describeIfDb('Ticketing PostgreSQL concurrency & integrity (DB integration, mocked Event Management)', () => {
   const { prisma, pool } = createTicketingTestPrismaClient();
   const prismaService = prisma as unknown as PrismaService;
 
@@ -39,6 +50,9 @@ describeIfDb('Ticketing PostgreSQL concurrency & integrity integration', () => {
       ticketPrice: '9007199254740993',
       eventStatus: 'PUBLISHED',
       sessionStatus: 'SCHEDULED',
+      eventPendingOperation: null,
+      sessionPendingOperation: null,
+      salesEligible: true,
       venueId: randomUUID(),
       venueName: 'Main Hall',
       timeSlotId: randomUUID(),

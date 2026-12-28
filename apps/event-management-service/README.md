@@ -18,10 +18,12 @@ Event Management integrates with the implemented **Ticketing Service** (`TICKETI
 
 - **Owned by Event Management:** `venues`, `seats`, `events`, `time_slots`, `sessions`, public published event catalog APIs (`/api/v1/public/events*`), and read-only internal context API (`GET /api/v1/internal/sessions/:sessionId/ticketing-context`).
 - **Owned by Ticketing Service:** `session_seats` (`AVAILABLE | RESERVED | SOLD`, `reserved_order_id`, `sales_closed`), `orders` (`PENDING_PAYMENT | PAID | PAYMENT_FAILED | EXPIRED`), `order_items`, and `payments` (`PENDING | SUCCESS | FAILED`, plus `OrderPaid` outbox columns).
-- **Lifecycle synchronization:**
-  - `publishEvent` and `createSession` on a `PUBLISHED` event sync seat snapshots to Ticketing before committing (`retire-inventory` runs if a `PUBLISHED` session create fails after sync was sent).
-  - `cancelEvent`, `cancelSession`, and `completeSession` call `close-sales` before updating status locally.
-  - `deleteSession` (DRAFT only) calls `retire-inventory` after commit.
+- **Lifecycle synchronization (two-phase durable sagas, ZERO HTTP inside open Prisma transactions):**
+  - `events` and `sessions` store technical sync metadata (`pending_operation`, `pending_operation_at`, `pending_operation_attempts`, `pending_operation_next_retry_at`, `pending_operation_last_error`) — no extra tables or Outbox table added.
+  - `publishEvent` and `createSession` on a `PUBLISHED` event persist `PUBLISH` / `INIT_INVENTORY` with a lease, call batched Ticketing `syncSessionInventory` outside the transaction, reject `CLOSED_SKIPPED` or omitted items (`409 INVENTORY_SYNC_REJECTED`), and finalize only after every session confirms `SYNCED`.
+  - `cancelEvent`, `cancelSession`, and `completeSession` persist `CANCEL` / `COMPLETE` first (causing Ticketing to fail closed via `salesEligible: false`), call batched Ticketing `close-sales` outside the transaction, and finalize only after Ticketing confirms.
+  - `LifecycleReconciliationService` retries due pending operations automatically with bounded exponential backoff.
+  - Limits: `5,000` seats/session, `200` sessions/batch, `50,000` total seats/batch, `2mb` Express JSON/urlencoded limit (`413 PAYLOAD_TOO_LARGE`).
 
 ## Identity & Access Control
 
@@ -29,7 +31,7 @@ Event Management integrates with the implemented **Ticketing Service** (`TICKETI
 - Platform-wide admin routes (`/api/v1/admin/*`) verify the caller's current account status (`ACTIVE`) and current `systemRole === PLATFORM_ADMIN` **live** against Identity's `GET /api/v1/auth/me` endpoint (forwarding the Bearer token, no caching, never logging tokens, failing closed with `503` on outage or malformed responses).
 - Tenant-scoped routes (`/api/v1/tenants/:tenantId/*`) call Identity's internal API:
   `POST /api/v1/internal/tenants/:tenantId/context` with `x-internal-service-key` and `{ userId }`.
-- Access requires `tenantStatus === ACTIVE`, `isMember === true`, `memberRole` in `['OWNER', 'MANAGER']`, and `subscriptionStatus === ACTIVE` (explicitly checked even if numeric plan limits are returned).
+- `TenantAccessGuard` validates authorization (`tenantStatus === ACTIVE`, `isMember === true`, `memberRole` in `['OWNER', 'MANAGER']`). Commercial subscription entitlement (`subscriptionStatus === ACTIVE` and dynamic `maxActiveEvents`) is enforced separately inside `EventsService.publishEvent`, so expired tenants can still read, edit drafts, cancel, and close existing events.
 - Any Identity timeout, outage, non-2xx, or malformed response fails closed with `503 SERVICE_UNAVAILABLE`.
 
 ## Concurrency & Lifecycle Guarantees

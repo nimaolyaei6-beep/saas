@@ -27,6 +27,18 @@ export const UPSTREAM_SESSION_STATUSES = [
 ] as const;
 export type UpstreamSessionStatus = (typeof UPSTREAM_SESSION_STATUSES)[number];
 
+export const UPSTREAM_EVENT_PENDING_OPERATIONS = ['PUBLISH', 'CANCEL'] as const;
+export type UpstreamEventPendingOperation =
+  (typeof UPSTREAM_EVENT_PENDING_OPERATIONS)[number];
+
+export const UPSTREAM_SESSION_PENDING_OPERATIONS = [
+  'INIT_INVENTORY',
+  'CANCEL',
+  'COMPLETE',
+] as const;
+export type UpstreamSessionPendingOperation =
+  (typeof UPSTREAM_SESSION_PENDING_OPERATIONS)[number];
+
 export interface SessionTicketingContext {
   sessionId: string;
   eventId: string;
@@ -36,6 +48,9 @@ export interface SessionTicketingContext {
   ticketPrice: string;
   eventStatus: UpstreamEventStatus;
   sessionStatus: UpstreamSessionStatus;
+  eventPendingOperation: UpstreamEventPendingOperation | null;
+  sessionPendingOperation: UpstreamSessionPendingOperation | null;
+  salesEligible: boolean;
   venueId: string;
   venueName: string;
   timeSlotId: string;
@@ -104,6 +119,45 @@ function validateTicketingContextPayload(
   ) {
     return null;
   }
+
+  let eventPendingOperation: UpstreamEventPendingOperation | null = null;
+  if (d.eventPendingOperation !== undefined && d.eventPendingOperation !== null) {
+    if (
+      typeof d.eventPendingOperation !== 'string' ||
+      !(UPSTREAM_EVENT_PENDING_OPERATIONS as readonly string[]).includes(
+        d.eventPendingOperation,
+      )
+    ) {
+      return null;
+    }
+    eventPendingOperation = d.eventPendingOperation as UpstreamEventPendingOperation;
+  }
+
+  let sessionPendingOperation: UpstreamSessionPendingOperation | null = null;
+  if (d.sessionPendingOperation !== undefined && d.sessionPendingOperation !== null) {
+    if (
+      typeof d.sessionPendingOperation !== 'string' ||
+      !(UPSTREAM_SESSION_PENDING_OPERATIONS as readonly string[]).includes(
+        d.sessionPendingOperation,
+      )
+    ) {
+      return null;
+    }
+    sessionPendingOperation =
+      d.sessionPendingOperation as UpstreamSessionPendingOperation;
+  }
+
+  if (d.salesEligible !== undefined && typeof d.salesEligible !== 'boolean') {
+    return null;
+  }
+  const computedEligible =
+    d.eventStatus === 'PUBLISHED' &&
+    d.sessionStatus === 'SCHEDULED' &&
+    eventPendingOperation === null &&
+    sessionPendingOperation === null;
+  const salesEligible =
+    d.salesEligible === undefined ? computedEligible : d.salesEligible && computedEligible;
+
   if (typeof d.venueId !== 'string' || !isUUID(d.venueId)) {
     return null;
   }
@@ -130,6 +184,9 @@ function validateTicketingContextPayload(
     ticketPrice: d.ticketPrice,
     eventStatus: d.eventStatus as UpstreamEventStatus,
     sessionStatus: d.sessionStatus as UpstreamSessionStatus,
+    eventPendingOperation,
+    sessionPendingOperation,
+    salesEligible,
     venueId: d.venueId,
     venueName: d.venueName,
     timeSlotId: d.timeSlotId,

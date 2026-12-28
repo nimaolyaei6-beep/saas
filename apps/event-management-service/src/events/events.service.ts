@@ -3,7 +3,14 @@ import type { EventStatus, Prisma } from '../../generated/prisma/client.js';
 import type { VerifiedTenantContext } from '../auth/jwt.types.js';
 import { ERROR_CODES } from '../common/constants/error-codes.js';
 import { isValidEventCategory } from '../common/constants/event-categories.js';
+import {
+  LIFECYCLE_LEASE_SECONDS,
+  MAX_SEATS_PER_SESSION,
+  computeLifecycleBackoffMs,
+  type EventPendingOperation,
+} from '../common/constants/inventory-limits.js';
 import { AppException } from '../common/exceptions/app.exception.js';
+import { redactSensitiveText } from '../common/logger/sanitized-logger.js';
 import { computeEventAggregateStatus } from '../common/utils/event-lifecycle.util.js';
 import {
   formatDateOnly,
@@ -24,11 +31,21 @@ export interface EventResponse {
   description: string | null;
   category: string;
   status: EventStatus;
+  pendingOperation: string | null;
+  pendingOperationLastError: string | null;
   startsAtDate: string | null;
   endsAtDate: string | null;
   sessionCount: number;
   createdAt: Date;
   updatedAt: Date;
+}
+
+interface LockedEventRow {
+  id: string;
+  tenantId: string;
+  status: EventStatus;
+  pendingOperation: string | null;
+  pendingOperationAttempts: number;
 }
 
 function validateTitle(title: string): string {
@@ -55,6 +72,21 @@ function validateCategory(category: string): string {
   return trimmed;
 }
 
+function sanitizeErrorMessage(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  return redactSensitiveText(raw).slice(0, 1000);
+}
+
+function clearEventPendingData(): Prisma.EventUpdateInput {
+  return {
+    pendingOperation: null,
+    pendingOperationAt: null,
+    pendingOperationAttempts: 0,
+    pendingOperationNextRetryAt: null,
+    pendingOperationLastError: null,
+  };
+}
+
 function mapEvent(event: {
   id: string;
   tenantId: string;
@@ -62,6 +94,8 @@ function mapEvent(event: {
   description: string | null;
   category: string;
   status: EventStatus;
+  pendingOperation?: string | null;
+  pendingOperationLastError?: string | null;
   createdAt: Date;
   updatedAt: Date;
   sessions?: Array<{ sessionDate: Date }>;
@@ -77,6 +111,8 @@ function mapEvent(event: {
     description: event.description,
     category: event.category,
     status: event.status,
+    pendingOperation: event.pendingOperation ?? null,
+    pendingOperationLastError: event.pendingOperationLastError ?? null,
     startsAtDate: dates.length > 0 ? dates[0] : null,
     endsAtDate: dates.length > 0 ? dates[dates.length - 1] : null,
     sessionCount: event.sessions?.length ?? 0,
@@ -99,6 +135,7 @@ export class EventsService {
 
     const where: Prisma.EventWhereInput = {
       status: 'PUBLISHED',
+      pendingOperation: null,
       ...(query.category ? { category: query.category } : {}),
     };
 
@@ -107,7 +144,7 @@ export class EventsService {
         where,
         include: {
           sessions: {
-            where: { status: 'SCHEDULED' },
+            where: { status: 'SCHEDULED', pendingOperation: null },
             select: { sessionDate: true },
           },
         },
@@ -129,10 +166,10 @@ export class EventsService {
 
   async getPublishedEvent(eventId: string): Promise<EventResponse> {
     const event = await this.prisma.event.findFirst({
-      where: { id: eventId, status: 'PUBLISHED' },
+      where: { id: eventId, status: 'PUBLISHED', pendingOperation: null },
       include: {
         sessions: {
-          where: { status: 'SCHEDULED' },
+          where: { status: 'SCHEDULED', pendingOperation: null },
           select: { sessionDate: true },
         },
       },
@@ -149,7 +186,7 @@ export class EventsService {
 
   async listPublishedEventSessions(eventId: string) {
     const event = await this.prisma.event.findFirst({
-      where: { id: eventId, status: 'PUBLISHED' },
+      where: { id: eventId, status: 'PUBLISHED', pendingOperation: null },
       select: { id: true },
     });
     if (!event) {
@@ -161,7 +198,7 @@ export class EventsService {
     }
 
     const sessions = await this.prisma.session.findMany({
-      where: { eventId, status: 'SCHEDULED' },
+      where: { eventId, status: 'SCHEDULED', pendingOperation: null },
       include: {
         venue: { select: { id: true, name: true } },
         timeSlot: { select: { id: true, startsAt: true, endsAt: true } },
@@ -232,6 +269,13 @@ export class EventsService {
   ): Promise<EventResponse> {
     return this.prisma.$transaction(async (tx) => {
       const existing = await this.lockEventOrThrow(tx, tenantId, eventId);
+      if (existing.pendingOperation !== null) {
+        throw new AppException(
+          ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
+          `Event has a pending "${existing.pendingOperation}" operation and cannot be edited until it completes`,
+          HttpStatus.CONFLICT,
+        );
+      }
       if (existing.status !== 'DRAFT') {
         throw new AppException(
           ERROR_CODES.EVENT_NOT_EDITABLE,
@@ -259,6 +303,13 @@ export class EventsService {
   async deleteEvent(tenantId: string, eventId: string): Promise<void> {
     await this.prisma.$transaction(async (tx) => {
       const existing = await this.lockEventOrThrow(tx, tenantId, eventId);
+      if (existing.pendingOperation !== null) {
+        throw new AppException(
+          ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
+          `Event has a pending "${existing.pendingOperation}" operation and cannot be deleted until it completes`,
+          HttpStatus.CONFLICT,
+        );
+      }
       if (existing.status !== 'DRAFT') {
         throw new AppException(
           ERROR_CODES.INVALID_EVENT_STATE_TRANSITION,
@@ -281,9 +332,18 @@ export class EventsService {
   }
 
   /**
-   * Publishes a DRAFT event using strict lock ordering:
-   * 1. Tenant-scoped PostgreSQL advisory lock (serializes quota checks across different events)
-   * 2. Event row lock (SELECT ... FOR UPDATE)
+   * Publishes a DRAFT event using a durable two-phase saga with ZERO HTTP calls
+   * inside open Prisma transactions:
+   * 1. Short Tx 1: acquire tenant advisory lock + Event row lock, verify ACTIVE
+   *    subscription & dynamic quota (counting both PUBLISHED and pending PUBLISH
+   *    DRAFT events), verify seat limits, persist pending_operation='PUBLISH'
+   *    with a lease timestamp, snapshot session inventory payloads, commit.
+   * 2. Outside Tx: call Ticketing syncSessionInventory (batched) and strictly
+   *    validate EVERY session returned status='SYNCED'.
+   * 3. On failure: record attempt/backoff/sanitized error durably and rethrow;
+   *    event stays DRAFT (never sellable).
+   * 4. Short Tx 2: verify event is still DRAFT + pending_operation='PUBLISH',
+   *    transition to PUBLISHED, and clear pending metadata.
    */
   async publishEvent(
     tenantId: string,
@@ -311,109 +371,153 @@ export class EventsService {
       );
     }
 
-    return this.prisma.$transaction(
-      async (tx) => {
-        // Lock order #1: tenant-scoped advisory lock via $queryRaw with void::text cast
-        // for reliable handling in @prisma/adapter-pg.
-        await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${tenantId}, 1))::text AS locked`;
+    const prepared = await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${tenantId}, 1))::text AS locked`;
 
-        // Lock order #2: parent Event row lock
-        const event = await this.lockEventOrThrow(tx, tenantId, eventId);
-        if (event.status !== 'DRAFT') {
-          throw new AppException(
-            ERROR_CODES.INVALID_EVENT_STATE_TRANSITION,
-            `Cannot publish event in status "${event.status}"`,
-            HttpStatus.CONFLICT,
-          );
-        }
+      const event = await this.lockEventOrThrow(tx, tenantId, eventId);
+      if (event.pendingOperation === 'CANCEL') {
+        throw new AppException(
+          ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
+          'Event cancellation is currently pending; event cannot be published',
+          HttpStatus.CONFLICT,
+        );
+      }
+      if (event.status !== 'DRAFT') {
+        throw new AppException(
+          ERROR_CODES.INVALID_EVENT_STATE_TRANSITION,
+          `Cannot publish event in status "${event.status}"`,
+          HttpStatus.CONFLICT,
+        );
+      }
 
-        const scheduledSessions = await tx.session.findMany({
-          where: { eventId, status: 'SCHEDULED' },
-          select: { id: true, venueId: true },
-        });
-        if (scheduledSessions.length === 0) {
+      const scheduledSessions = await tx.session.findMany({
+        where: { eventId, status: 'SCHEDULED' },
+        select: { id: true, venueId: true },
+        orderBy: { id: 'asc' },
+      });
+      if (scheduledSessions.length === 0) {
+        throw new AppException(
+          ERROR_CODES.EVENT_NO_SCHEDULED_SESSIONS,
+          'Event must have at least one valid SCHEDULED session before publishing',
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+
+      // Count both already PUBLISHED events and other DRAFT events with an in-flight
+      // PUBLISH saga so concurrent publishes cannot exceed maxActiveEvents.
+      const reservedActiveCount = await tx.event.count({
+        where: {
+          tenantId,
+          id: { not: eventId },
+          OR: [
+            { status: 'PUBLISHED' },
+            { status: 'DRAFT', pendingOperation: 'PUBLISH' },
+          ],
+        },
+      });
+      if (reservedActiveCount >= maxActiveEvents) {
+        throw new AppException(
+          ERROR_CODES.ACTIVE_EVENT_LIMIT_REACHED,
+          `Tenant has reached the active event limit (${maxActiveEvents}) for its current subscription plan`,
+          HttpStatus.CONFLICT,
+        );
+      }
+
+      const venueSeatsMap = await this.loadVenueSeatSnapshots(
+        tx,
+        scheduledSessions.map((s) => s.venueId),
+      );
+      const inventoryPayload = scheduledSessions.map((session) => {
+        const seats = venueSeatsMap.get(session.venueId) ?? [];
+        if (seats.length === 0) {
           throw new AppException(
-            ERROR_CODES.EVENT_NO_SCHEDULED_SESSIONS,
-            'Event must have at least one valid SCHEDULED session before publishing',
+            ERROR_CODES.VENUE_NO_SEATS,
+            `Venue ${session.venueId} has no physical seats and cannot be published`,
             HttpStatus.BAD_REQUEST,
           );
         }
-
-        const activeCount = await tx.event.count({
-          where: { tenantId, status: 'PUBLISHED' },
-        });
-        if (activeCount >= maxActiveEvents) {
+        if (seats.length > MAX_SEATS_PER_SESSION) {
           throw new AppException(
-            ERROR_CODES.ACTIVE_EVENT_LIMIT_REACHED,
-            `Tenant has reached the active event limit (${maxActiveEvents}) for its current subscription plan`,
-            HttpStatus.CONFLICT,
+            ERROR_CODES.INVALID_SEAT_LAYOUT,
+            `Session ${session.id} exceeds the maximum supported limit of ${MAX_SEATS_PER_SESSION} seats`,
+            HttpStatus.BAD_REQUEST,
           );
         }
+        return { sessionId: session.id, seats };
+      });
 
-        const venueSeatsMap = await this.loadVenueSeatSnapshots(
-          tx,
-          scheduledSessions.map((s) => s.venueId),
-        );
-        const inventoryPayload = scheduledSessions.map((session) => ({
-          sessionId: session.id,
-          seats: venueSeatsMap.get(session.venueId) ?? [],
-        }));
+      const now = new Date();
+      const leaseUntil = new Date(now.getTime() + LIFECYCLE_LEASE_SECONDS * 1000);
+      await tx.event.update({
+        where: { id: eventId },
+        data: {
+          pendingOperation: 'PUBLISH',
+          ...(event.pendingOperation !== 'PUBLISH' ? { pendingOperationAt: now } : {}),
+          pendingOperationNextRetryAt: leaseUntil,
+        },
+      });
 
-        await this.ticketingClient.syncSessionInventory(inventoryPayload);
+      return {
+        inventoryPayload,
+        expectedSessionIds: scheduledSessions.map((s) => s.id),
+      };
+    });
 
-        const updated = await tx.event.update({
-          where: { id: eventId },
-          data: { status: 'PUBLISHED' },
-          include: { sessions: { select: { sessionDate: true } } },
-        });
-
-        return mapEvent(updated);
-      },
-      { timeout: 15_000 },
+    return this.executeAndFinalizePublish(
+      tenantId,
+      eventId,
+      prepared.inventoryPayload,
+      prepared.expectedSessionIds,
     );
   }
 
   /**
-   * Cancels remaining SCHEDULED sessions while preserving COMPLETED and CANCELLED
-   * session statuses, then derives the aggregate Event status using the single
-   * shared reconciliation rule (so a PUBLISHED event with any COMPLETED session
-   * becomes COMPLETED rather than CANCELLED).
+   * Cancels remaining SCHEDULED sessions of a DRAFT or PUBLISHED event using a
+   * durable two-phase saga with ZERO HTTP calls inside open Prisma transactions.
+   *
+   * - If the event is DRAFT with no prior pending PUBLISH (and no sessions with
+   *   pending INIT_INVENTORY), no Ticketing inventory exists, so it finalizes
+   *   CANCELLED immediately in a single local transaction.
+   * - Otherwise, pending_operation='CANCEL' is persisted FIRST (causing Ticketing
+   *   to fail closed immediately via ticketing-context), all affected sessions
+   *   are closed in Ticketing outside any transaction, and only after EVERY batch
+   *   succeeds is the Event finalized (CANCELLED or COMPLETED per aggregate rule).
    */
   async cancelEvent(tenantId: string, eventId: string): Promise<EventResponse> {
-    return this.prisma.$transaction(
-      async (tx) => {
-        const event = await this.lockEventOrThrow(tx, tenantId, eventId);
-        if (event.status === 'CANCELLED' || event.status === 'COMPLETED') {
-          throw new AppException(
-            ERROR_CODES.INVALID_EVENT_STATE_TRANSITION,
-            `Event in terminal status "${event.status}" cannot be cancelled`,
-            HttpStatus.CONFLICT,
-          );
-        }
+    const prepared = await this.prisma.$transaction(async (tx) => {
+      const event = await this.lockEventOrThrow(tx, tenantId, eventId);
+      if (event.status === 'CANCELLED' || event.status === 'COMPLETED') {
+        throw new AppException(
+          ERROR_CODES.INVALID_EVENT_STATE_TRANSITION,
+          `Event in terminal status "${event.status}" cannot be cancelled`,
+          HttpStatus.CONFLICT,
+        );
+      }
 
-        const scheduledSessions = await tx.session.findMany({
-          where: { eventId, status: 'SCHEDULED' },
-          select: { id: true, venueId: true },
-        });
+      const scheduledSessions = await tx.session.findMany({
+        where: { eventId, status: 'SCHEDULED' },
+        select: { id: true, venueId: true, pendingOperation: true },
+        orderBy: { id: 'asc' },
+      });
 
-        if (event.status === 'PUBLISHED' && scheduledSessions.length > 0) {
-          const venueSeatsMap = await this.loadVenueSeatSnapshots(
-            tx,
-            scheduledSessions.map((s) => s.venueId),
-          );
-          await this.ticketingClient.closeSessionSales(
-            scheduledSessions.map((session) => ({
-              sessionId: session.id,
-              seats: venueSeatsMap.get(session.venueId) ?? [],
-            })),
-            'EVENT_CANCELLED',
-          );
-        }
+      const needsTicketingClose =
+        scheduledSessions.length > 0 &&
+        (event.status === 'PUBLISHED' ||
+          event.pendingOperation === 'PUBLISH' ||
+          event.pendingOperation === 'CANCEL' ||
+          scheduledSessions.some((s) => s.pendingOperation !== null));
 
-        // Cancel only remaining SCHEDULED sessions; preserve COMPLETED/CANCELLED history
+      if (!needsTicketingClose) {
         await tx.session.updateMany({
           where: { eventId, status: 'SCHEDULED' },
-          data: { status: 'CANCELLED' },
+          data: {
+            status: 'CANCELLED',
+            pendingOperation: null,
+            pendingOperationAt: null,
+            pendingOperationAttempts: 0,
+            pendingOperationNextRetryAt: null,
+            pendingOperationLastError: null,
+          },
         });
 
         let nextEventStatus: EventStatus = 'CANCELLED';
@@ -429,23 +533,57 @@ export class EventsService {
 
         const updated = await tx.event.update({
           where: { id: eventId },
-          data: { status: nextEventStatus },
+          data: {
+            status: nextEventStatus,
+            ...clearEventPendingData(),
+          },
           include: { sessions: { select: { sessionDate: true } } },
         });
+        return { kind: 'DONE' as const, event: mapEvent(updated) };
+      }
 
-        return mapEvent(updated);
-      },
-      { timeout: 15_000 },
-    );
+      const venueSeatsMap = await this.loadVenueSeatSnapshots(
+        tx,
+        scheduledSessions.map((s) => s.venueId),
+      );
+      const closePayload = scheduledSessions.map((session) => ({
+        sessionId: session.id,
+        seats: venueSeatsMap.get(session.venueId) ?? [],
+      }));
+
+      const now = new Date();
+      const leaseUntil = new Date(now.getTime() + LIFECYCLE_LEASE_SECONDS * 1000);
+      await tx.event.update({
+        where: { id: eventId },
+        data: {
+          pendingOperation: 'CANCEL',
+          ...(event.pendingOperation !== 'CANCEL' ? { pendingOperationAt: now } : {}),
+          pendingOperationNextRetryAt: leaseUntil,
+        },
+      });
+
+      return { kind: 'PENDING_CLOSE' as const, closePayload };
+    });
+
+    if (prepared.kind === 'DONE') {
+      return prepared.event;
+    }
+
+    return this.executeAndFinalizeCancel(tenantId, eventId, prepared.closePayload);
   }
 
+  /**
+   * Idempotently marks a PUBLISHED event COMPLETED when all sessions are terminal
+   * and at least one session is COMPLETED. Calling this on an event that has
+   * already legitimately reached COMPLETED returns 200 OK instead of failing.
+   */
   async completeEvent(tenantId: string, eventId: string): Promise<EventResponse> {
     return this.prisma.$transaction(async (tx) => {
       const event = await this.lockEventOrThrow(tx, tenantId, eventId);
-      if (event.status !== 'PUBLISHED') {
+      if (event.pendingOperation !== null) {
         throw new AppException(
-          ERROR_CODES.INVALID_EVENT_STATE_TRANSITION,
-          `Only PUBLISHED events can be marked COMPLETED (current status: "${event.status}")`,
+          ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
+          `Event has a pending "${event.pendingOperation}" operation and cannot be completed yet`,
           HttpStatus.CONFLICT,
         );
       }
@@ -455,6 +593,30 @@ export class EventsService {
         select: { status: true },
       });
       const derivedStatus = computeEventAggregateStatus(sessions.map((s) => s.status));
+
+      if (event.status === 'COMPLETED') {
+        if (derivedStatus !== 'COMPLETED') {
+          throw new AppException(
+            ERROR_CODES.INVALID_EVENT_STATE_TRANSITION,
+            'Event is marked COMPLETED but its session aggregate state is inconsistent',
+            HttpStatus.CONFLICT,
+          );
+        }
+        const current = await tx.event.findUniqueOrThrow({
+          where: { id: eventId },
+          include: { sessions: { select: { sessionDate: true } } },
+        });
+        return mapEvent(current);
+      }
+
+      if (event.status !== 'PUBLISHED') {
+        throw new AppException(
+          ERROR_CODES.INVALID_EVENT_STATE_TRANSITION,
+          `Only PUBLISHED events can be marked COMPLETED (current status: "${event.status}")`,
+          HttpStatus.CONFLICT,
+        );
+      }
+
       if (derivedStatus !== 'COMPLETED') {
         throw new AppException(
           ERROR_CODES.INVALID_EVENT_STATE_TRANSITION,
@@ -473,14 +635,266 @@ export class EventsService {
     });
   }
 
+  /**
+   * Reconciles a single event with a persisted pending_operation ('PUBLISH' or 'CANCEL').
+   * Safe to invoke repeatedly across restarts and concurrent workers.
+   */
+  async reconcilePendingEvent(eventId: string): Promise<boolean> {
+    const claim = await this.prisma.$transaction(async (tx) => {
+      const locked = await tx.$queryRaw<
+        Array<{
+          id: string;
+          tenant_id: string;
+          status: EventStatus;
+          pending_operation: string | null;
+        }>
+      >`
+        SELECT id, tenant_id, status, pending_operation
+        FROM events
+        WHERE id = ${eventId}::uuid
+          AND pending_operation IS NOT NULL
+          AND (pending_operation_next_retry_at IS NULL OR pending_operation_next_retry_at <= NOW())
+        FOR UPDATE SKIP LOCKED
+      `;
+
+      const row = locked[0];
+      if (!row || !row.pending_operation) {
+        return null;
+      }
+
+      const op = row.pending_operation as EventPendingOperation;
+      const scheduledSessions = await tx.session.findMany({
+        where: { eventId: row.id, status: 'SCHEDULED' },
+        select: { id: true, venueId: true },
+        orderBy: { id: 'asc' },
+      });
+      const venueSeatsMap = await this.loadVenueSeatSnapshots(
+        tx,
+        scheduledSessions.map((s) => s.venueId),
+      );
+
+      const leaseUntil = new Date(Date.now() + LIFECYCLE_LEASE_SECONDS * 1000);
+      await tx.event.update({
+        where: { id: row.id },
+        data: { pendingOperationNextRetryAt: leaseUntil },
+      });
+
+      return {
+        eventId: row.id,
+        tenantId: row.tenant_id,
+        operation: op,
+        scheduledSessions,
+        venueSeatsMap,
+      };
+    });
+
+    if (!claim) {
+      return false;
+    }
+
+    if (claim.operation === 'PUBLISH') {
+      const inventoryPayload = claim.scheduledSessions.map((session) => ({
+        sessionId: session.id,
+        seats: claim.venueSeatsMap.get(session.venueId) ?? [],
+      }));
+      await this.executeAndFinalizePublish(
+        claim.tenantId,
+        claim.eventId,
+        inventoryPayload,
+        claim.scheduledSessions.map((s) => s.id),
+      );
+      return true;
+    }
+
+    const closePayload = claim.scheduledSessions.map((session) => ({
+      sessionId: session.id,
+      seats: claim.venueSeatsMap.get(session.venueId) ?? [],
+    }));
+    await this.executeAndFinalizeCancel(claim.tenantId, claim.eventId, closePayload);
+    return true;
+  }
+
+  private async executeAndFinalizePublish(
+    tenantId: string,
+    eventId: string,
+    inventoryPayload: Array<{ sessionId: string; seats: TicketingSeatSnapshot[] }>,
+    expectedSessionIds: string[],
+  ): Promise<EventResponse> {
+    if (expectedSessionIds.length === 0) {
+      await this.recordEventPendingFailure(
+        eventId,
+        'PUBLISH',
+        new Error('Event has no SCHEDULED sessions to publish'),
+      );
+      throw new AppException(
+        ERROR_CODES.EVENT_NO_SCHEDULED_SESSIONS,
+        'Event must have at least one valid SCHEDULED session before publishing',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    try {
+      const syncResult = await this.ticketingClient.syncSessionInventory(inventoryPayload);
+      this.ticketingClient.assertAllSessionsSynced(expectedSessionIds, syncResult);
+    } catch (error) {
+      await this.recordEventPendingFailure(eventId, 'PUBLISH', error);
+      throw error;
+    }
+
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${tenantId}, 1))::text AS locked`;
+        const event = await this.lockEventOrThrow(tx, tenantId, eventId);
+
+        if (event.pendingOperation !== 'PUBLISH' || event.status !== 'DRAFT') {
+          throw new AppException(
+            ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
+            `Event publish could not be finalized because state changed concurrently (status="${event.status}", pendingOperation="${event.pendingOperation ?? 'none'}")`,
+            HttpStatus.CONFLICT,
+          );
+        }
+
+        const updated = await tx.event.update({
+          where: { id: eventId },
+          data: {
+            status: 'PUBLISHED',
+            ...clearEventPendingData(),
+          },
+          include: { sessions: { select: { sessionDate: true } } },
+        });
+
+        return mapEvent(updated);
+      });
+    } catch (error) {
+      if (!(error instanceof AppException && error.code === ERROR_CODES.LIFECYCLE_OPERATION_PENDING)) {
+        await this.recordEventPendingFailure(eventId, 'PUBLISH', error);
+      }
+      throw error;
+    }
+  }
+
+  private async executeAndFinalizeCancel(
+    tenantId: string,
+    eventId: string,
+    closePayload: Array<{ sessionId: string; seats: TicketingSeatSnapshot[] }>,
+  ): Promise<EventResponse> {
+    if (closePayload.length > 0) {
+      try {
+        await this.ticketingClient.closeSessionSales(closePayload, 'EVENT_CANCELLED');
+      } catch (error) {
+        await this.recordEventPendingFailure(eventId, 'CANCEL', error);
+        throw error;
+      }
+    }
+
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        const event = await this.lockEventOrThrow(tx, tenantId, eventId);
+        if (event.pendingOperation !== 'CANCEL') {
+          throw new AppException(
+            ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
+            `Event cancellation could not be finalized because state changed concurrently (status="${event.status}", pendingOperation="${event.pendingOperation ?? 'none'}")`,
+            HttpStatus.CONFLICT,
+          );
+        }
+
+        await tx.session.updateMany({
+          where: { eventId, status: 'SCHEDULED' },
+          data: {
+            status: 'CANCELLED',
+            pendingOperation: null,
+            pendingOperationAt: null,
+            pendingOperationAttempts: 0,
+            pendingOperationNextRetryAt: null,
+            pendingOperationLastError: null,
+          },
+        });
+
+        let nextEventStatus: EventStatus = 'CANCELLED';
+        if (event.status === 'PUBLISHED') {
+          const persistedSessions = await tx.session.findMany({
+            where: { eventId },
+            select: { status: true },
+          });
+          nextEventStatus = computeEventAggregateStatus(
+            persistedSessions.map((s) => s.status),
+          );
+        }
+
+        const updated = await tx.event.update({
+          where: { id: eventId },
+          data: {
+            status: nextEventStatus,
+            ...clearEventPendingData(),
+          },
+          include: { sessions: { select: { sessionDate: true } } },
+        });
+
+        return mapEvent(updated);
+      });
+    } catch (error) {
+      if (!(error instanceof AppException && error.code === ERROR_CODES.LIFECYCLE_OPERATION_PENDING)) {
+        await this.recordEventPendingFailure(eventId, 'CANCEL', error);
+      }
+      throw error;
+    }
+  }
+
+  private async recordEventPendingFailure(
+    eventId: string,
+    expectedOp: EventPendingOperation,
+    error: unknown,
+  ): Promise<void> {
+    const sanitized = sanitizeErrorMessage(error);
+    try {
+      await this.prisma.$transaction(async (tx) => {
+        const locked = await tx.$queryRaw<
+          Array<{ pending_operation: string | null; pending_operation_attempts: number }>
+        >`
+          SELECT pending_operation, pending_operation_attempts
+          FROM events
+          WHERE id = ${eventId}::uuid
+          FOR UPDATE
+        `;
+        const row = locked[0];
+        if (!row || row.pending_operation !== expectedOp) {
+          return;
+        }
+        const nextAttempts = (row.pending_operation_attempts ?? 0) + 1;
+        const backoffMs = computeLifecycleBackoffMs(nextAttempts);
+        await tx.event.update({
+          where: { id: eventId },
+          data: {
+            pendingOperationAttempts: nextAttempts,
+            pendingOperationNextRetryAt: new Date(Date.now() + backoffMs),
+            pendingOperationLastError: sanitized,
+          },
+        });
+      });
+    } catch {
+      // Best-effort durable error recording; original error will still surface.
+    }
+  }
+
   private async lockEventOrThrow(
     tx: Prisma.TransactionClient,
     tenantId: string,
     eventId: string,
-  ): Promise<{ id: string; tenantId: string; status: EventStatus }> {
+  ): Promise<LockedEventRow> {
     const locked = await tx.$queryRaw<
-      Array<{ id: string; tenant_id: string; status: EventStatus }>
-    >`SELECT id, tenant_id, status FROM events WHERE id = ${eventId}::uuid AND tenant_id = ${tenantId}::uuid FOR UPDATE`;
+      Array<{
+        id: string;
+        tenant_id: string;
+        status: EventStatus;
+        pending_operation: string | null;
+        pending_operation_attempts: number;
+      }>
+    >`
+      SELECT id, tenant_id, status, pending_operation, pending_operation_attempts
+      FROM events
+      WHERE id = ${eventId}::uuid AND tenant_id = ${tenantId}::uuid
+      FOR UPDATE
+    `;
 
     const row = locked[0];
     if (!row) {
@@ -495,6 +909,8 @@ export class EventsService {
       id: row.id,
       tenantId: row.tenant_id,
       status: row.status,
+      pendingOperation: row.pending_operation,
+      pendingOperationAttempts: row.pending_operation_attempts ?? 0,
     };
   }
 

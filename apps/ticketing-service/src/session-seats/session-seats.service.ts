@@ -5,11 +5,12 @@ import { AppException } from '../common/exceptions/app.exception.js';
 import { acquireSessionAdvisoryLocks, sortUniqueIds } from '../common/utils/locks.util.js';
 import { PrismaService } from '../database/prisma.service.js';
 import { EventManagementClientService } from '../event-management-client/event-management-client.service.js';
-import type {
-  CloseSalesDto,
-  CloseSalesSessionItemDto,
-  RetireInventoryDto,
-  SyncInventoryDto,
+import {
+  MAX_TOTAL_SEATS_PER_BATCH,
+  type CloseSalesDto,
+  type CloseSalesSessionItemDto,
+  type RetireInventoryDto,
+  type SyncInventoryDto,
 } from './dto/session-seat.dto.js';
 
 export interface SyncSessionResult {
@@ -140,7 +141,11 @@ export class SessionSeatsService {
       },
     });
 
-    const isSalesClosed = seats.some((s) => s.salesClosed);
+    const isSalesClosed =
+      seats.some((s) => s.salesClosed) ||
+      context.eventPendingOperation !== null ||
+      context.sessionPendingOperation !== null ||
+      context.salesEligible === false;
 
     return {
       sessionId: context.sessionId,
@@ -173,6 +178,15 @@ export class SessionSeatsService {
    * referenced by historical order_items.
    */
   async syncInventory(dto: SyncInventoryDto): Promise<{ sessions: SyncSessionResult[] }> {
+    const totalSeats = dto.sessions.reduce((sum, item) => sum + item.seats.length, 0);
+    if (totalSeats > MAX_TOTAL_SEATS_PER_BATCH) {
+      throw new AppException(
+        ERROR_CODES.VALIDATION_ERROR,
+        `Inventory sync batch contains ${totalSeats} total seats, exceeding the maximum of ${MAX_TOTAL_SEATS_PER_BATCH} seats per request`,
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
     const sessionIds = sortUniqueIds(dto.sessions.map((s) => s.sessionId));
     const sessionsById = new Map(dto.sessions.map((s) => [s.sessionId, s]));
 
@@ -331,6 +345,18 @@ export class SessionSeatsService {
     sessions: readonly CloseSalesSessionItemDto[],
     reason: string,
   ): Promise<CloseSessionSalesResult> {
+    const totalSeats = sessions.reduce(
+      (sum, item) => sum + (item.seats?.length ?? 0),
+      0,
+    );
+    if (totalSeats > MAX_TOTAL_SEATS_PER_BATCH) {
+      throw new AppException(
+        ERROR_CODES.VALIDATION_ERROR,
+        `Close-sales batch contains ${totalSeats} total seat snapshots, exceeding the maximum of ${MAX_TOTAL_SEATS_PER_BATCH} seats per request`,
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
     const orderedIds = sortUniqueIds(sessions.map((s) => s.sessionId));
     const sessionsById = new Map(sessions.map((s) => [s.sessionId, s]));
 

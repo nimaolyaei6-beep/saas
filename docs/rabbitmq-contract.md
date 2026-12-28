@@ -54,7 +54,14 @@
   - `amount` (non-negative integer decimal string <= `9223372036854775807`)
   - `paidAt` (UTC ISO-8601 string)
 
-*(فیلد `tenantId` فقط در Envelope است و داخل `data` تکرار نمی‌شود. منتشرکننده `ticketing-service` پیاده‌سازی شده و از ستون‌های Outbox جدول `payments` و `ConfirmChannel` استفاده می‌کند.)*
+*(فیلد `tenantId` فقط در Envelope است و داخل `data` تکرار نمی‌شود. منتشرکننده `ticketing-service` از ستون‌های Outbox جدول `payments`، `ConfirmChannel` با `confirmTimeout = 10s`، پرچم‌های `persistent: true` و `mandatory: true`، و ردیابی `basic.return` بر اساس `messageId` استفاده می‌کند.)*
+
+### توپولوژی ماندگار `OrderPaid` v1
+- **Exchange:** `saas.events` (`topic`, `durable: true`)
+- **Queue نگهداری ماندگار:** `ticketing.order.paid.v1.queue` (`durable: true`)
+- **Binding:** `saas.events` → `ticketing.order.paid.v1.queue` با Routing Key دقیق `ticketing.order.paid.v1`
+- تا پیش از راه‌اندازی Consumerهای آینده (`audience-service` و `notification-service`)، این صف پیام‌های منتشرشده را به‌صورت ماندگار نگه می‌دارد تا هیچ پیامی به‌دلیل `NO_ROUTE` گم نشود.
+- ستون `order_paid_published_at` **فقط** زمانی پر می‌شود که هم ACK بروکر دریافت شده باشد و هم پیام با `basic.return` برنگشته باشد.
 
 ## ۲. `CampaignMessageRequested`
 
@@ -86,7 +93,7 @@
 
 ## الزامات Queue و Consumerها
 
-- هر Consumer باید یک **Queue ماندگار (`durable: true`) اختصاصی** برای خود تعریف کند.
+- هر Consumer آینده باید یک **Queue ماندگار (`durable: true`) اختصاصی** برای خود تعریف کند و به `saas.events` با Routing Key مورد نیاز Bind شود.
 - تأیید پیام (`ACK`) فقط پس از پردازش موفق و ذخیره در دیتابیس Consumer انجام شود.
 - Consumerها باید **Idempotent** باشند و `messageId`های تکراری را بی‌اثر پردازش کنند.
 - برای خطاهای موقت، سیاست **Retry محدود** و برای پیام‌های ناموفق دائمی، **Dead Letter Queue (DLQ)** تنظیم شود.

@@ -57,6 +57,56 @@ function parseBoolean(raw: unknown, fallback: boolean): boolean {
   return fallback;
 }
 
+/**
+ * Resolves IDENTITY_DATABASE_URL directly or constructs it safely using URL-encoded
+ * POSTGRES_* components so special characters in credentials cannot break the URI.
+ */
+export function resolveIdentityDatabaseUrl(rawEnv: Record<string, unknown>): string {
+  const explicit =
+    typeof rawEnv.IDENTITY_DATABASE_URL === 'string'
+      ? rawEnv.IDENTITY_DATABASE_URL.trim()
+      : '';
+  if (explicit.length > 0) {
+    return explicit;
+  }
+
+  const host =
+    typeof rawEnv.POSTGRES_HOST === 'string' ? rawEnv.POSTGRES_HOST.trim() : '';
+  const user =
+    typeof rawEnv.POSTGRES_USER === 'string' ? rawEnv.POSTGRES_USER.trim() : '';
+  const password =
+    typeof rawEnv.POSTGRES_PASSWORD === 'string' ? rawEnv.POSTGRES_PASSWORD : '';
+  const dbName =
+    typeof rawEnv.POSTGRES_DB === 'string' ? rawEnv.POSTGRES_DB.trim() : '';
+  const portRaw =
+    typeof rawEnv.POSTGRES_PORT === 'string' || typeof rawEnv.POSTGRES_PORT === 'number'
+      ? String(rawEnv.POSTGRES_PORT).trim()
+      : '5432';
+
+  if (host && user && password && dbName) {
+    const port = parsePositiveInt(portRaw, 5432, 'POSTGRES_PORT');
+    if (port > 65535) {
+      throw new Error('Environment variable POSTGRES_PORT must be between 1 and 65535.');
+    }
+    return `postgresql://${encodeURIComponent(user)}:${encodeURIComponent(password)}@${host}:${port}/${encodeURIComponent(dbName)}?schema=public`;
+  }
+
+  return '';
+}
+
+function isValidPostgresUrl(url: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+  return (
+    (parsed.protocol === 'postgresql:' || parsed.protocol === 'postgres:') &&
+    parsed.pathname.length > 1
+  );
+}
+
 export function validateEnv(rawEnv: Record<string, unknown>): AppEnvConfig {
   const errors: string[] = [];
 
@@ -68,12 +118,12 @@ export function validateEnv(rawEnv: Record<string, unknown>): AppEnvConfig {
         ? 'test'
         : 'development';
 
-  const dbUrl = typeof rawEnv.IDENTITY_DATABASE_URL === 'string'
-    ? rawEnv.IDENTITY_DATABASE_URL.trim()
-    : '';
+  const dbUrl = resolveIdentityDatabaseUrl(rawEnv);
   if (!dbUrl) {
-    errors.push('IDENTITY_DATABASE_URL is required.');
-  } else if (!dbUrl.startsWith('postgresql://') && !dbUrl.startsWith('postgres://')) {
+    errors.push(
+      'IDENTITY_DATABASE_URL (or POSTGRES_HOST, POSTGRES_USER, POSTGRES_PASSWORD, POSTGRES_DB) is required.',
+    );
+  } else if (!isValidPostgresUrl(dbUrl)) {
     errors.push('IDENTITY_DATABASE_URL must be a valid PostgreSQL connection URL.');
   }
 

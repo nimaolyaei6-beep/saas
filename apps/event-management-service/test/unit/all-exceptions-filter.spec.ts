@@ -72,6 +72,16 @@ describe('AllExceptionsFilter & log redaction', () => {
     expect(ctx.getBody().error.code).toBe(ERROR_CODES.NOT_FOUND);
   });
 
+  it('maps Express entity.too.large errors to 413 PAYLOAD_TOO_LARGE envelope', () => {
+    const ctx = createMockHost('PUT', '/api/v1/venues/123/seats');
+    filter.catch(
+      { type: 'entity.too.large', status: 413, message: 'request entity too large' },
+      ctx.host,
+    );
+    expect(ctx.getStatus()).toBe(HttpStatus.PAYLOAD_TOO_LARGE);
+    expect(ctx.getBody().error.code).toBe(ERROR_CODES.PAYLOAD_TOO_LARGE);
+  });
+
   it('redacts PostgreSQL connection strings and Bearer tokens', () => {
     expect(
       redactSensitiveText('Failed connecting to postgresql://user:pass@host:5432/event_db'),

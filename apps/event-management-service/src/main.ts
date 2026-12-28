@@ -3,13 +3,16 @@ import { Logger, RequestMethod, ValidationPipe } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { NestFactory } from '@nestjs/core';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
+import express from 'express';
 import helmet from 'helmet';
 import { AppModule } from './app.module.js';
+import { EVENT_JSON_BODY_LIMIT } from './common/constants/inventory-limits.js';
 import type { AppEnvConfig } from './config/env.validation.js';
 
 async function bootstrap(): Promise<void> {
   const app = await NestFactory.create(AppModule, {
     bufferLogs: false,
+    bodyParser: false,
   });
 
   const configService = app.get<ConfigService<AppEnvConfig, true>>(ConfigService);
@@ -19,6 +22,8 @@ async function bootstrap(): Promise<void> {
 
   app.enableShutdownHooks();
   app.use(helmet());
+  app.use(express.json({ limit: EVENT_JSON_BODY_LIMIT }));
+  app.use(express.urlencoded({ extended: true, limit: EVENT_JSON_BODY_LIMIT }));
 
   app.enableCors({
     origin: corsOrigins.length > 0 ? corsOrigins : false,

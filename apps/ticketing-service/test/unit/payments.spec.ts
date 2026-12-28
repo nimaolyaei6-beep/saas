@@ -28,6 +28,9 @@ function makeEventClient(overrides: Record<string, unknown> = {}) {
       ticketPrice: '250000',
       eventStatus: 'PUBLISHED',
       sessionStatus: 'SCHEDULED',
+      eventPendingOperation: null,
+      sessionPendingOperation: null,
+      salesEligible: true,
       venueId: '77777777-7777-4777-8777-777777777777',
       venueName: 'Arena',
       timeSlotId: '88888888-8888-4888-8888-888888888888',
@@ -242,5 +245,31 @@ describe('PaymentsService', () => {
       });
       expect(prisma.$transaction).not.toHaveBeenCalled();
     }
+  });
+
+  it('fails closed during payment when Event or Session has a pending closure operation', async () => {
+    const prisma = {
+      order: {
+        findFirst: jest.fn(async () => ({
+          id: ORDER_ID,
+          sessionId: SESSION_ID,
+          status: 'PENDING_PAYMENT',
+        })),
+      },
+      $transaction: jest.fn(),
+    } as unknown as PrismaService;
+
+    await expect(
+      new PaymentsService(
+        prisma,
+        makeEventClient({ sessionPendingOperation: 'CANCEL', salesEligible: false }),
+        makePublisher(),
+        new MockPaymentProvider(),
+      ).payOrder(USER_ID, ORDER_ID, 'SUCCESS'),
+    ).rejects.toMatchObject({
+      status: HttpStatus.CONFLICT,
+      code: ERROR_CODES.SESSION_SALES_CLOSED,
+    });
+    expect(prisma.$transaction).not.toHaveBeenCalled();
   });
 });

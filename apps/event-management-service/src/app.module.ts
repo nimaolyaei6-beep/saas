@@ -10,6 +10,7 @@ import { DatabaseModule } from './database/database.module.js';
 import { EventsModule } from './events/events.module.js';
 import { HealthModule } from './health/health.module.js';
 import { IdentityClientModule } from './identity-client/identity-client.module.js';
+import { ReconciliationModule } from './reconciliation/reconciliation.module.js';
 import { SessionsModule } from './sessions/sessions.module.js';
 import { TicketingClientModule } from './ticketing-client/ticketing-client.module.js';
 import { TimeSlotsModule } from './time-slots/time-slots.module.js';
@@ -32,6 +33,7 @@ import { VenuesModule } from './venues/venues.module.js';
     TimeSlotsModule,
     EventsModule,
     SessionsModule,
+    ReconciliationModule,
   ],
   providers: [
     {

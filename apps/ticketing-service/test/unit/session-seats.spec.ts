@@ -21,6 +21,9 @@ function makeEventClient(overrides: Record<string, unknown> = {}) {
       ticketPrice: '150000',
       eventStatus: 'PUBLISHED',
       sessionStatus: 'SCHEDULED',
+      eventPendingOperation: null,
+      sessionPendingOperation: null,
+      salesEligible: true,
       venueId: '77777777-7777-4777-8777-777777777777',
       venueName: 'Hall',
       timeSlotId: '88888888-8888-4888-8888-888888888888',
@@ -220,5 +223,47 @@ describe('SessionSeatsService', () => {
       ],
       skipDuplicates: true,
     });
+  });
+
+  it('reports salesOpen: false when Event or Session has a pending operation', async () => {
+    const prisma = {
+      sessionSeat: {
+        findMany: jest.fn(async () => [
+          {
+            id: 'ss-1',
+            seatId: SEAT_1,
+            rowLabelSnapshot: 'A',
+            seatNumberSnapshot: 1,
+            status: 'AVAILABLE',
+            salesClosed: false,
+          },
+        ]),
+      },
+    } as unknown as PrismaService;
+
+    const pendingRes = await new SessionSeatsService(
+      prisma,
+      makeEventClient({ eventPendingOperation: 'CANCEL', salesEligible: false }),
+    ).getPublicSessionSeats(SESSION_ID);
+    expect(pendingRes.salesOpen).toBe(false);
+  });
+
+  it('rejects syncInventory batches exceeding MAX_TOTAL_SEATS_PER_BATCH (50,000)', async () => {
+    const prisma = { $transaction: jest.fn() } as unknown as PrismaService;
+    const sessions = Array.from({ length: 11 }, (_, i) => ({
+      sessionId: `10000000-0000-4000-8000-${String(i).padStart(12, '0')}`,
+      seats: Array.from({ length: 5_000 }, (_, s) => ({
+        seatId: SEAT_1,
+        rowLabel: 'A',
+        seatNumber: s + 1,
+      })),
+    }));
+
+    await expect(
+      new SessionSeatsService(prisma, makeEventClient()).syncInventory({ sessions }),
+    ).rejects.toMatchObject({
+      status: HttpStatus.BAD_REQUEST,
+    });
+    expect(prisma.$transaction).not.toHaveBeenCalled();
   });
 });

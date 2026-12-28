@@ -71,6 +71,16 @@ export class AllExceptionsFilter implements ExceptionFilter {
         else if (status === HttpStatus.CONFLICT) code = ERROR_CODES.CONFLICT;
         else if (status === HttpStatus.SERVICE_UNAVAILABLE) code = ERROR_CODES.SERVICE_UNAVAILABLE;
       }
+    } else if (
+      typeof exception === 'object' &&
+      exception !== null &&
+      ((exception as { type?: unknown }).type === 'entity.too.large' ||
+        (exception as { status?: unknown }).status === HttpStatus.PAYLOAD_TOO_LARGE ||
+        (exception as { statusCode?: unknown }).statusCode === HttpStatus.PAYLOAD_TOO_LARGE)
+    ) {
+      status = HttpStatus.PAYLOAD_TOO_LARGE;
+      code = ERROR_CODES.PAYLOAD_TOO_LARGE;
+      message = 'Request body exceeds the maximum allowed size.';
     } else {
       const prismaInfo = extractPrismaErrorInfo(exception);
       if (prismaInfo) {

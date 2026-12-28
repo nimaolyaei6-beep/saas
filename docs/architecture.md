@@ -33,18 +33,28 @@
 شامل دقیقاً ۵ جدول بدون هیچ Foreign Key بین‌سرویسی:
 - `venues`: سالن‌های کاتالوگ سیستمی (`is_catalog=true, tenant_id=NULL`) و سالن‌های اختصاصی Tenant (`is_catalog=false, tenant_id NOT NULL`). ظرفیت سالن مشتق از `seats` است.
 - `seats`: صندلی‌های فیزیکی سالن با قید یکتایی `(venue_id, row_label, seat_number)`. بدون وضعیت موجودی/بلاک.
-- `events`: اطلاعات پایه رویداد و وضعیت تجمعی (`DRAFT`, `PUBLISHED`, `CANCELLED`, `COMPLETED`).
+- `events`: اطلاعات پایه رویداد، وضعیت تجمعی (`DRAFT`, `PUBLISHED`, `CANCELLED`, `COMPLETED`) و ستون‌های فنی هماهنگ‌سازی (`pending_operation`، `pending_operation_at`، `pending_operation_attempts`، `pending_operation_next_retry_at`، `pending_operation_last_error`).
 - `time_slots`: اسلات‌های پیش‌فرض سیستمی با قید `EXCLUDE USING gist` (`time_slots_no_active_overlap_excl`) روی رنج‌های فعال `[starts_at, ends_at)`. ۴ اسلات اولیه: `14:00–16:00`, `16:00–18:00`, `18:00–20:00`, `20:00–22:00`.
-- `sessions`: رکوردهای مستقل هر سانس با `ticket_price` از نوع `BIGINT` (سریال‌شده به‌شکل رشته عددی)، وضعیت مستقل (`SCHEDULED`, `CANCELLED`, `COMPLETED`)، و قیدهای یکتایی `(event_id, session_date, time_slot_id)` و `(venue_id, session_date, time_slot_id)`.
+- `sessions`: رکوردهای مستقل هر سانس با `ticket_price` از نوع `BIGINT` (سریال‌شده به‌شکل رشته عددی)، وضعیت مستقل (`SCHEDULED`, `CANCELLED`, `COMPLETED`)، ستون‌های فنی هماهنگ‌سازی (`pending_operation` و ...)، و قیدهای یکتایی `(event_id, session_date, time_slot_id)` و `(venue_id, session_date, time_slot_id)`.
 
 ### ۳. Ticketing Service (`ticketing_db`)
 شامل دقیقاً ۴ جدول بدون جدول Outbox مجزا و بدون هیچ Foreign Key بین‌سرویسی:
 - `session_seats`: موجودی صندلی به ازای هر سانس با snapshot ردیف/شماره، وضعیت‌های مجاز `AVAILABLE`/`RESERVED`/`SOLD`، مرجع رزرو `reserved_order_id` + `reserved_until`، و پرچم ماندگار `sales_closed`.
 - `orders`: سفارش مشتری با snapshot رویداد، `total_amount` از نوع `BIGINT` (رشته عددی دقیق)، وضعیت‌های `PENDING_PAYMENT`/`PAID`/`PAYMENT_FAILED`/`EXPIRED` و انقضای ۱۰ دقیقه‌ای بر اساس ساعت PostgreSQL.
 - `order_items`: اقلام سفارش با `unit_price BIGINT >= 0` و قید یکتایی `(order_id, session_seat_id)`.
-- `payments`: تاریخچه پرداخت‌ها (`order_id` غیر یکتا) با وضعیت‌های `PENDING`/`SUCCESS`/`FAILED` و ستون‌های Outbox جهت انتشار مطمئن `OrderPaid` v1 روی RabbitMQ.
+- `payments`: تاریخچه پرداخت‌ها (`order_id` غیر یکتا) با وضعیت‌های `PENDING`/`SUCCESS`/`FAILED` و ستون‌های Outbox جهت انتشار مطمئن `OrderPaid` v1 روی RabbitMQ (`saas.events` → `ticketing.order.paid.v1.queue` با `mandatory: true`).
 
 قفل‌گذاری Ticketing با `SELECT pg_advisory_xact_lock(hashtextextended(sessionId, 2))::text AS locked` به ترتیب صعودی UUID انجام می‌شود.
+
+---
+
+## قابلیت اطمینان بین‌سرویسی (Two-Phase Durable Sagas)
+
+- هیچ فراخوانی HTTP بین‌سرویسی داخل تراکنش باز PostgreSQL انجام نمی‌شود.
+- `publishEvent`، `cancelEvent`، `createSession` (روی رویداد `PUBLISHED`)، `cancelSession` و `completeSession` با ذخیره `pending_operation` و زمان اجاره (`lease`) اجرا می‌شوند؛ `LifecycleReconciliationService` عملیات‌های معلق را به‌صورت دوره‌ای بازیابی و تکمیل می‌کند.
+- پاسخ‌های `syncSessionInventory` و `closeSessionSales` به‌صورت کامل بررسی می‌شوند؛ هر پاسخ `CLOSED_SKIPPED` یا ناقص رد می‌شود تا رویداد/سانس روی موجودی بسته منتشر نشود.
+- در `ticketing-context` فیلدهای `eventPendingOperation`، `sessionPendingOperation` و `salesEligible` ارسال می‌شوند و Ticketing در وضعیت‌های معلق به‌صورت **Fail-Closed** فروش و پرداخت را مسدود می‌کند.
+- سقف‌های هم‌تراز: حداکثر `5,000` صندلی/سانس، حداکثر `200` سانس/بچ و حداکثر `50,000` صندلی/بچ؛ سقف بدنه JSON برابر `2mb` در Event Management و `10mb` در Ticketing (خطای `413 PAYLOAD_TOO_LARGE`).
 
 ---
 
@@ -57,7 +67,8 @@
   2. هیچ `SCHEDULED` باقی نمانده و همه `CANCELLED` باشند → `CANCELLED`
   3. هیچ `SCHEDULED` باقی نمانده و حداقل یک `COMPLETED` وجود داشته باشد → `COMPLETED`
 - `cancelEvent` فقط Sessionهای `SCHEDULED` را به `CANCELLED` تبدیل می‌کند، Sessionهای `COMPLETED`/`CANCELLED` قبلی را حفظ می‌کند و وضعیت نهایی Event را با همین قانون واحد محاسبه می‌کند.
-- سیاست ایجاد Session جدید روی Event در وضعیت `PUBLISHED` در Phase 2 حفظ شده است؛ ویرایش/حذف Sessionهای غیر-`DRAFT` مسدود است.
+- `completeEvent` در حالتی که رویداد به‌صورت معتبر قبلاً به `COMPLETED` رسیده باشد **Idempotent** است و `200 OK` برمی‌گرداند.
+- سیاست ایجاد Session جدید روی Event در وضعیت `PUBLISHED` حفظ شده است؛ ویرایش/حذف Sessionهای غیر-`DRAFT` مسدود است.
 
 ---
 
@@ -65,7 +76,7 @@
 
 برای جلوگیری از race condition و deadlock، تمام تراکنش‌های چندمنبعی یک ترتیب قفل ثابت را رعایت می‌کنند:
 
-1. **Tenant Advisory Lock** (`SELECT pg_advisory_xact_lock(hashtextextended(tenantId, 1))::text AS locked` از طریق `$queryRaw`) — منحصراً در `publishEvent` برای اعمال اتمیک سقف `maxActiveEvents`.
+1. **Tenant Advisory Lock** (`SELECT pg_advisory_xact_lock(hashtextextended(tenantId, 1))::text AS locked` از طریق `$queryRaw`) — منحصراً در `publishEvent` برای اعمال اتمیک سقف `maxActiveEvents` (شامل رویدادهای `PUBLISHED` و پیش‌نویس‌های با `pending_operation = 'PUBLISH'`).
 2. **Event Row** (`SELECT ... FROM events WHERE id = ... AND tenant_id = ... FOR UPDATE`) — در تمام عملیات‌های تغییر Event و تمام عملیات‌های ایجاد/ویرایش/حذف/انتقال Session.
 3. **Venue Row(s)** (`FOR UPDATE` به‌ترتیب صعودی UUID در عملیات چندسالنه) — برای هم‌گام‌سازی ویرایش سالن/صندلی و ایجاد/ویرایش Session.
 4. **TimeSlot Row(s)** (`FOR UPDATE` به‌ترتیب صعودی UUID در عملیات چنداسلتی) — برای هم‌گام‌سازی ویرایش/غیرفعال‌سازی/حذف TimeSlot و ایجاد/ویرایش Session.
@@ -78,8 +89,9 @@
 ## امنیت و چندمستأجری
 
 - احراز هویت با **JWT (`HS256`)** و هش رمز عبور در Identity با **Argon2id**.
-- در Event Management:
-  - مسیرهای Tenant-scoped با `TenantAccessGuard` وضعیت `ACTIVE` بودن Tenant، عضویت کاربر، نقش `OWNER`/`MANAGER` و وضعیت `ACTIVE` بودن اشتراک را از `POST /api/v1/internal/tenants/:tenantId/context` بررسی می‌کنند (Fail-Closed با `503`).
+- در Event Management و Ticketing:
+  - مسیرهای Tenant-scoped با `TenantAccessGuard` وضعیت `ACTIVE` بودن Tenant، عضویت کاربر و نقش `OWNER`/`MANAGER` را از `POST /api/v1/internal/tenants/:tenantId/context` بررسی می‌کنند (Fail-Closed با `503`).
+  - بررسی تجاری `subscriptionStatus === ACTIVE` و سقف پویای `maxActiveEvents` به‌صورت جداگانه در `EventsService.publishEvent` اعمال می‌شود تا سازمان‌هایی که اشتراکشان منقضی شده همچنان بتوانند مدیریت/لغو/گزارش‌گیری روی داده‌های خود را انجام دهند.
   - مسیرهای مدیریتی `PLATFORM_ADMIN` با `SystemRolesGuard` به‌صورت زنده وضعیت و نقش فعلی کاربر را از `GET /api/v1/auth/me` سرویس Identity بررسی می‌کنند (بدون کش، Fail-Closed با `503`، عدم لاگ کردن توکن‌ها).
-- کلید سرویس داخلی در Identity با مقایسه timing-safe بررسی می‌شود و در هیچ لاگ یا پاسخی افشا نمی‌گردد.
+- کلید سرویس داخلی با مقایسه timing-safe بررسی می‌شود و در هیچ لاگ یا پاسخی افشا نمی‌گردد.
 - API Gateway و Frontend هنوز پیاده‌سازی نشده‌اند.

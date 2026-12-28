@@ -66,14 +66,11 @@ export class TenantAccessGuard implements CanActivate {
       );
     }
 
-    if (tenantContext.subscriptionStatus !== 'ACTIVE') {
-      throw new AppException(
-        ERROR_CODES.SUBSCRIPTION_INACTIVE,
-        'An active tenant subscription is required to perform this operation',
-        HttpStatus.FORBIDDEN,
-      );
-    }
-
+    // Tenant membership/role authorization is intentionally separated from commercial
+    // subscription entitlement checks so authorized OWNER/MANAGER members retain
+    // access to view and cancel existing events/sessions after a subscription expires.
+    // Operations requiring an ACTIVE subscription (such as Event publication and
+    // maxActiveEvents quota enforcement) enforce it inside the domain service.
     request.tenantContext = tenantContext;
     return true;
   }

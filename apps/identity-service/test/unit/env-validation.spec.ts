@@ -1,4 +1,4 @@
-import { validateEnv } from '../../src/config/env.validation.js';
+import { resolveIdentityDatabaseUrl, validateEnv } from '../../src/config/env.validation.js';
 
 const VALID_BASE_ENV = {
   NODE_ENV: 'production',
@@ -19,6 +19,43 @@ describe('validateEnv', () => {
       'https://panel.example.com',
       'https://admin.example.com',
     ]);
+  });
+
+  it('encodes special characters in POSTGRES_* when constructing IDENTITY_DATABASE_URL', () => {
+    const encoded = resolveIdentityDatabaseUrl({
+      POSTGRES_HOST: 'identity-postgres',
+      POSTGRES_PORT: '5432',
+      POSTGRES_USER: 'app@user',
+      POSTGRES_PASSWORD: 'p:a/s#s?w%o+rd',
+      POSTGRES_DB: 'identity db',
+    });
+    expect(encoded).toBe(
+      'postgresql://app%40user:p%3Aa%2Fs%23s%3Fw%25o%2Brd@identity-postgres:5432/identity%20db?schema=public',
+    );
+    const parsed = new URL(encoded);
+    expect(decodeURIComponent(parsed.password)).toBe('p:a/s#s?w%o+rd');
+
+    const config = validateEnv({
+      ...VALID_BASE_ENV,
+      IDENTITY_DATABASE_URL: '',
+      POSTGRES_HOST: 'identity-postgres',
+      POSTGRES_PORT: '5432',
+      POSTGRES_USER: 'app@user',
+      POSTGRES_PASSWORD: 'p:a/s#s?w%o+rd',
+      POSTGRES_DB: 'identity_db',
+    });
+    expect(config.IDENTITY_DATABASE_URL).toContain('p%3Aa%2Fs%23s%3Fw%25o%2Brd');
+  });
+
+  it('gives explicit IDENTITY_DATABASE_URL precedence over POSTGRES_* variables', () => {
+    const url = resolveIdentityDatabaseUrl({
+      IDENTITY_DATABASE_URL: 'postgresql://explicit:pass@custom:5439/id_db',
+      POSTGRES_HOST: 'ignored',
+      POSTGRES_USER: 'ignored',
+      POSTGRES_PASSWORD: 'ignored',
+      POSTGRES_DB: 'ignored',
+    });
+    expect(url).toBe('postgresql://explicit:pass@custom:5439/id_db');
   });
 
   it('rejects weak or placeholder secrets in production without leaking secret values', () => {

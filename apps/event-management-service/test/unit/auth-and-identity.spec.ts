@@ -258,7 +258,21 @@ describe('Auth guards & IdentityClientService', () => {
       expect(req.tenantContext).toEqual(validTenantContext);
     });
 
-    it('rejects suspended tenant, non-member, and EXPIRED subscription even if maxActiveEvents > 0', async () => {
+    it('allows active member OWNER/MANAGER even when subscription is EXPIRED (entitlement enforced at publishEvent)', async () => {
+      const expiredSubGuard = makeGuard({
+        ...validTenantContext,
+        subscriptionStatus: 'EXPIRED',
+        maxActiveEvents: 0,
+      });
+      const req: Partial<AuthenticatedRequest> = {
+        user: { id: USER_ID, systemRole: 'USER' },
+        params: { tenantId: TENANT_ID },
+      };
+      await expect(expiredSubGuard.canActivate(makeContext(req))).resolves.toBe(true);
+      expect(req.tenantContext?.subscriptionStatus).toBe('EXPIRED');
+    });
+
+    it('rejects suspended tenant and non-member', async () => {
       const suspendedGuard = makeGuard({ ...validTenantContext, tenantStatus: 'SUSPENDED' });
       await expect(
         suspendedGuard.canActivate(
@@ -272,17 +286,6 @@ describe('Auth guards & IdentityClientService', () => {
           makeContext({ user: { id: USER_ID, systemRole: 'USER' }, params: { tenantId: TENANT_ID } }),
         ),
       ).rejects.toMatchObject({ status: HttpStatus.FORBIDDEN, code: ERROR_CODES.TENANT_ACCESS_DENIED });
-
-      const expiredSubGuard = makeGuard({
-        ...validTenantContext,
-        subscriptionStatus: 'EXPIRED',
-        maxActiveEvents: 10,
-      });
-      await expect(
-        expiredSubGuard.canActivate(
-          makeContext({ user: { id: USER_ID, systemRole: 'USER' }, params: { tenantId: TENANT_ID } }),
-        ),
-      ).rejects.toMatchObject({ status: HttpStatus.FORBIDDEN, code: ERROR_CODES.SUBSCRIPTION_INACTIVE });
     });
 
     it('rejects invalid member role', async () => {

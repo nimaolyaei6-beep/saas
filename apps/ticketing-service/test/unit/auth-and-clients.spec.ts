@@ -5,6 +5,7 @@ import type { Reflector } from '@nestjs/core';
 import type { JwtService } from '@nestjs/jwt';
 import { InternalServiceKeyGuard } from '../../src/auth/guards/internal-service-key.guard.js';
 import { JwtAuthGuard } from '../../src/auth/guards/jwt-auth.guard.js';
+import { TenantAccessGuard } from '../../src/auth/guards/tenant-access.guard.js';
 import { ERROR_CODES } from '../../src/common/constants/error-codes.js';
 import type { AppEnvConfig } from '../../src/config/env.validation.js';
 import { EventManagementClientService } from '../../src/event-management-client/event-management-client.service.js';
@@ -15,6 +16,7 @@ import {
 
 const USER_ID = '11111111-1111-4111-8111-111111111111';
 const OTHER_USER_ID = '99999999-9999-4999-8999-999999999999';
+const TENANT_ID = '33333333-3333-4333-8333-333333333333';
 const SESSION_ID = '22222222-2222-4222-8222-222222222222';
 
 function makeConfig() {
@@ -108,7 +110,53 @@ describe('Ticketing auth guards and downstream HTTP clients', () => {
     ).rejects.toMatchObject({ status: HttpStatus.UNAUTHORIZED });
   });
 
-  it('fails closed on Event Management outage, invalid payload, and maps 404 to SESSION_NOT_FOUND', async () => {
+  it('allows valid OWNER/MANAGER through Ticketing TenantAccessGuard even when subscription is EXPIRED, while denying suspended tenant and non-member', async () => {
+    const baseCtx = {
+      tenantId: TENANT_ID,
+      tenantStatus: 'ACTIVE' as const,
+      isMember: true,
+      memberRole: 'MANAGER' as const,
+      subscriptionStatus: 'EXPIRED' as const,
+      startsAt: null,
+      endsAt: null,
+      planId: 'p1',
+      planName: 'Basic',
+      maxActiveEvents: 0,
+      maxCampaignsPerMonth: 0,
+    };
+    const makeCtx = () =>
+      ({
+        switchToHttp: () => ({
+          getRequest: () => ({
+            user: { id: USER_ID, systemRole: 'USER' },
+            params: { tenantId: TENANT_ID },
+          }),
+        }),
+      }) as unknown as ExecutionContext;
+
+    const expiredGuard = new TenantAccessGuard({
+      getTenantContext: jest.fn(async () => baseCtx),
+    } as unknown as IdentityClientService);
+    await expect(expiredGuard.canActivate(makeCtx())).resolves.toBe(true);
+
+    const suspendedGuard = new TenantAccessGuard({
+      getTenantContext: jest.fn(async () => ({ ...baseCtx, tenantStatus: 'SUSPENDED' })),
+    } as unknown as IdentityClientService);
+    await expect(suspendedGuard.canActivate(makeCtx())).rejects.toMatchObject({
+      status: HttpStatus.FORBIDDEN,
+      code: ERROR_CODES.TENANT_SUSPENDED,
+    });
+
+    const nonMemberGuard = new TenantAccessGuard({
+      getTenantContext: jest.fn(async () => ({ ...baseCtx, isMember: false })),
+    } as unknown as IdentityClientService);
+    await expect(nonMemberGuard.canActivate(makeCtx())).rejects.toMatchObject({
+      status: HttpStatus.FORBIDDEN,
+      code: ERROR_CODES.TENANT_ACCESS_DENIED,
+    });
+  });
+
+  it('fails closed on Event Management outage, invalid payload, and parses pending-op / salesEligible fields', async () => {
     const client = new EventManagementClientService(makeConfig());
 
     jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
@@ -130,6 +178,36 @@ describe('Ticketing auth guards and downstream HTTP clients', () => {
       status: HttpStatus.SERVICE_UNAVAILABLE,
       code: ERROR_CODES.EVENT_MANAGEMENT_SERVICE_UNAVAILABLE,
     });
+
+    jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        success: true,
+        data: {
+          sessionId: SESSION_ID,
+          eventId: '55555555-5555-4555-8555-555555555555',
+          tenantId: TENANT_ID,
+          eventTitle: 'Concert',
+          eventCategory: 'CONCERT',
+          ticketPrice: '150000',
+          eventStatus: 'PUBLISHED',
+          sessionStatus: 'SCHEDULED',
+          eventPendingOperation: 'CANCEL',
+          sessionPendingOperation: null,
+          salesEligible: false,
+          venueId: '77777777-7777-4777-8777-777777777777',
+          venueName: 'Hall',
+          timeSlotId: '88888888-8888-4888-8888-888888888888',
+          slotDate: '2026-12-31',
+          startTime: '19:00',
+          endTime: '21:00',
+        },
+      }),
+    } as unknown as Response);
+    const parsed = await client.getSessionTicketingContext(SESSION_ID);
+    expect(parsed.eventPendingOperation).toBe('CANCEL');
+    expect(parsed.salesEligible).toBe(false);
 
     jest.spyOn(globalThis, 'fetch').mockRejectedValueOnce(new Error('network down'));
     await expect(client.getSessionTicketingContext(SESSION_ID)).rejects.toMatchObject({

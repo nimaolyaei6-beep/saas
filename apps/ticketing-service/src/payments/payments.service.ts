@@ -86,17 +86,30 @@ export class PaymentsService {
     this.assertOrderStatusIsPayable(existingOrder.status);
 
     // Fetch authoritative Event/Session status outside the database transaction.
+    // Fails closed if the event or session is undergoing cancellation/closure/sync.
     const context = await this.eventManagementClient.getSessionTicketingContext(
       existingOrder.sessionId,
     );
 
-    if (context.eventStatus !== 'PUBLISHED' || context.sessionStatus !== 'SCHEDULED') {
+    if (
+      context.eventStatus !== 'PUBLISHED' ||
+      context.sessionStatus !== 'SCHEDULED' ||
+      context.eventPendingOperation !== null ||
+      context.sessionPendingOperation !== null ||
+      context.salesEligible === false
+    ) {
       throw new AppException(
         ERROR_CODES.SESSION_SALES_CLOSED,
         'Ticket sales for this session are no longer open',
         HttpStatus.CONFLICT,
       );
     }
+
+    // NOTE: MockPaymentProvider is an in-process deterministic simulator with no external
+    // network calls or irreversible side effects, so invoking it inside the transaction
+    // preserves atomic Order/Payment/OrderItem/SessionSeat updates. A future real payment
+    // gateway adapter MUST use a separate two-phase orchestration flow outside the DB
+    // transaction and seat locks rather than holding locks during external network I/O.
 
     const txOutcome: PayOrderTxOutcome = await this.prisma.$transaction(async (tx) => {
       await acquireSessionAdvisoryLocks(tx, [existingOrder.sessionId]);

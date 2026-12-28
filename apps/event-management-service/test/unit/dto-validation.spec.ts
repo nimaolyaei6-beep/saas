@@ -4,7 +4,11 @@ import { validate } from 'class-validator';
 import { CreateEventDto, UpdateEventDto } from '../../src/events/dto/event.dto.js';
 import { CreateSessionDto, UpdateSessionDto } from '../../src/sessions/dto/session.dto.js';
 import { CreateTimeSlotDto, UpdateTimeSlotDto } from '../../src/time-slots/dto/time-slot.dto.js';
-import { SeatInputDto, UpdateVenueDto } from '../../src/venues/dto/venue.dto.js';
+import {
+  ReplaceSeatsDto,
+  SeatInputDto,
+  UpdateVenueDto,
+} from '../../src/venues/dto/venue.dto.js';
 
 const VENUE_ID = '11111111-1111-4111-8111-111111111111';
 const SLOT_ID = '22222222-2222-4222-8222-222222222222';
@@ -135,5 +139,19 @@ describe('DTO validation (optional vs nullable)', () => {
         await expectErrorProps(SeatInputDto, { rowLabel: 'A', seatNumber: invalidSeatNumber }),
       ).toContain('seatNumber');
     }
+  });
+
+  it('ReplaceSeatsDto allows 5,000 seats and rejects 5,001 seats', async () => {
+    const seats5000 = Array.from({ length: 5_000 }, (_, i) => ({
+      rowLabel: 'A',
+      seatNumber: i + 1,
+    }));
+    expect(await expectErrorProps(ReplaceSeatsDto, { seats: seats5000 })).toEqual([]);
+
+    const seats5001 = Array.from({ length: 5_001 }, (_, i) => ({
+      rowLabel: 'A',
+      seatNumber: i + 1,
+    }));
+    expect(await expectErrorProps(ReplaceSeatsDto, { seats: seats5001 })).toContain('seats');
   });
 });

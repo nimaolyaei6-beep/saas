@@ -218,4 +218,19 @@ describe('VenuesService', () => {
     });
     expect(tx.venue.delete).not.toHaveBeenCalled();
   });
+
+  it('rejects seat replacement exceeding MAX_SEATS_PER_SESSION (5,000)', async () => {
+    const service = new VenuesService(makeMockPrisma({}));
+    const seats = Array.from({ length: 5_001 }, (_, idx) => ({
+      rowLabel: 'A',
+      seatNumber: idx + 1,
+    }));
+
+    await expect(
+      service.replaceTenantVenueSeats(TENANT_A, VENUE_ID, seats),
+    ).rejects.toMatchObject({
+      status: HttpStatus.BAD_REQUEST,
+      code: ERROR_CODES.INVALID_SEAT_LAYOUT,
+    });
+  });
 });

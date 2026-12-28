@@ -100,7 +100,13 @@ export class OrdersService {
       dto.sessionId,
     );
 
-    if (context.eventStatus !== 'PUBLISHED' || context.sessionStatus !== 'SCHEDULED') {
+    if (
+      context.eventStatus !== 'PUBLISHED' ||
+      context.sessionStatus !== 'SCHEDULED' ||
+      context.eventPendingOperation !== null ||
+      context.sessionPendingOperation !== null ||
+      context.salesEligible === false
+    ) {
       throw new AppException(
         ERROR_CODES.SESSION_NOT_SALEABLE,
         'This session is not open for ticket sales',
