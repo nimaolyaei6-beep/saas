@@ -847,8 +847,11 @@ export class SessionsService {
           }
         })
         .catch((error: unknown) => {
+          ownershipLost = true;
+          stopped = true;
+          clearInterval(timer);
           this.logger.warn(
-            `Session ${sessionId} lease renewal failed: ${sanitizeErrorMessage(error)}`,
+            `Session ${sessionId} (${expectedOp}) lease renewal failed; treating claim ownership as uncertain: ${sanitizeErrorMessage(error)}`,
           );
         })
         .finally(() => {

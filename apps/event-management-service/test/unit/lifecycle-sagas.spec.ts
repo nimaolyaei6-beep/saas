@@ -538,4 +538,238 @@ describe('Event Management saga fencing & strict client checks', () => {
       fetchSpy.mockRestore();
     }
   });
+
+  it('fails closed across all five saga operations when lease renewal rejects (no next batch, no finalization, no failure overwrite, heartbeat stopped)', async () => {
+    const createScenario = (throwInFlightHttpError: boolean) => {
+      const eventRenewMock = jest.fn(async () => {
+        throw new Error('pg connection reset during event lease renewal');
+      });
+      const eventTxMock = jest.fn();
+      const eventsInFlightFinished: string[] = [];
+
+      const eventsService = new EventsService(
+        { $executeRaw: eventRenewMock, $transaction: eventTxMock } as unknown as PrismaService,
+        {
+          syncSessionInventory: jest.fn(async (_payload: unknown, opts?: { shouldContinue?: () => boolean }) => {
+            await new Promise((r) => setTimeout(r, 45));
+            eventsInFlightFinished.push('PUBLISH');
+            expect(opts?.shouldContinue?.()).toBe(false);
+            if (throwInFlightHttpError) {
+              throw new Error('ticketing timeout after renewal failure');
+            }
+            return {
+              sessions: [{ sessionId: SESSION_ID, status: 'SYNCED', inserted: 1, updated: 0, deleted: 0, preserved: 0 }],
+              batchCount: 1,
+            };
+          }),
+          assertAllSessionsSynced: jest.fn(),
+          closeSessionSales: jest.fn(async (_payload: unknown, _reason: string, opts?: { shouldContinue?: () => boolean }) => {
+            await new Promise((r) => setTimeout(r, 45));
+            eventsInFlightFinished.push('CANCEL');
+            expect(opts?.shouldContinue?.()).toBe(false);
+            if (throwInFlightHttpError) {
+              throw new Error('ticketing timeout after renewal failure');
+            }
+            return makeClosePayload([SESSION_ID]);
+          }),
+        } as unknown as TicketingClientService,
+      );
+
+      const origEventHb = (eventsService as unknown as {
+        startEventLeaseHeartbeat: (id: string, tok: string, op: 'PUBLISH' | 'CANCEL', ms?: number) => unknown;
+      }).startEventLeaseHeartbeat.bind(eventsService);
+      jest
+        .spyOn(
+          eventsService as unknown as {
+            startEventLeaseHeartbeat: (id: string, tok: string, op: 'PUBLISH' | 'CANCEL', ms?: number) => unknown;
+          },
+          'startEventLeaseHeartbeat',
+        )
+        .mockImplementation((id, tok, op) => origEventHb(id, tok, op, 10));
+
+      const sessionRenewMock = jest.fn(async () => {
+        throw new Error('pg connection reset during session lease renewal');
+      });
+      const sessionTxMock = jest.fn();
+      const sessionsInFlightFinished: string[] = [];
+
+      const sessionsService = new SessionsService(
+        { $executeRaw: sessionRenewMock, $transaction: sessionTxMock } as unknown as PrismaService,
+        {
+          syncSessionInventory: jest.fn(async (_payload: unknown, opts?: { shouldContinue?: () => boolean }) => {
+            await new Promise((r) => setTimeout(r, 45));
+            sessionsInFlightFinished.push('INIT_INVENTORY');
+            expect(opts?.shouldContinue?.()).toBe(false);
+            if (throwInFlightHttpError) {
+              throw new Error('ticketing timeout after renewal failure');
+            }
+            return {
+              sessions: [{ sessionId: SESSION_ID, status: 'SYNCED', inserted: 1, updated: 0, deleted: 0, preserved: 0 }],
+              batchCount: 1,
+            };
+          }),
+          assertAllSessionsSynced: jest.fn(),
+          closeSessionSales: jest.fn(async (_payload: unknown, reason: string, opts?: { shouldContinue?: () => boolean }) => {
+            await new Promise((r) => setTimeout(r, 45));
+            sessionsInFlightFinished.push(reason);
+            expect(opts?.shouldContinue?.()).toBe(false);
+            if (throwInFlightHttpError) {
+              throw new Error('ticketing timeout after renewal failure');
+            }
+            return makeClosePayload([SESSION_ID]);
+          }),
+        } as unknown as TicketingClientService,
+      );
+
+      const origSessionHb = (sessionsService as unknown as {
+        startSessionLeaseHeartbeat: (id: string, tok: string, op: 'INIT_INVENTORY' | 'CANCEL' | 'COMPLETE', ms?: number) => unknown;
+      }).startSessionLeaseHeartbeat.bind(sessionsService);
+      jest
+        .spyOn(
+          sessionsService as unknown as {
+            startSessionLeaseHeartbeat: (id: string, tok: string, op: 'INIT_INVENTORY' | 'CANCEL' | 'COMPLETE', ms?: number) => unknown;
+          },
+          'startSessionLeaseHeartbeat',
+        )
+        .mockImplementation((id, tok, op) => origSessionHb(id, tok, op, 10));
+
+      return {
+        eventsService,
+        eventRenewMock,
+        eventTxMock,
+        eventsInFlightFinished,
+        sessionsService,
+        sessionRenewMock,
+        sessionTxMock,
+        sessionsInFlightFinished,
+      };
+    };
+
+    // Case 1: In-flight HTTP requests complete normally after lease renewal rejects -> 409, no finalization, heartbeat stops after 1st rejection.
+    const okHttp = createScenario(false);
+    await expect(
+      (okHttp.eventsService as unknown as {
+        executeAndFinalizePublish: (
+          tenantId: string,
+          eventId: string,
+          claimToken: string,
+          payload: Array<{ sessionId: string; seats: Array<{ seatId: string; rowLabel: string; seatNumber: number }> }>,
+          expectedIds: string[],
+        ) => Promise<unknown>;
+      }).executeAndFinalizePublish(
+        TENANT_ID,
+        EVENT_ID,
+        '11111111-1111-4111-8111-111111111111',
+        [{ sessionId: SESSION_ID, seats: [{ seatId: SEAT_ID, rowLabel: 'A', seatNumber: 1 }] }],
+        [SESSION_ID],
+      ),
+    ).rejects.toMatchObject({
+      status: HttpStatus.CONFLICT,
+      code: ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
+    });
+    expect(okHttp.eventRenewMock).toHaveBeenCalledTimes(1);
+
+    await expect(
+      (okHttp.eventsService as unknown as {
+        executeAndFinalizeCancel: (
+          tenantId: string,
+          eventId: string,
+          claimToken: string,
+          payload: Array<{ sessionId: string; seats: Array<{ seatId: string; rowLabel: string; seatNumber: number }> }>,
+        ) => Promise<unknown>;
+      }).executeAndFinalizeCancel(
+        TENANT_ID,
+        EVENT_ID,
+        '22222222-2222-4222-8222-222222222222',
+        [{ sessionId: SESSION_ID, seats: [{ seatId: SEAT_ID, rowLabel: 'A', seatNumber: 1 }] }],
+      ),
+    ).rejects.toMatchObject({
+      status: HttpStatus.CONFLICT,
+      code: ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
+    });
+    expect(okHttp.eventRenewMock).toHaveBeenCalledTimes(2);
+    expect(okHttp.eventsInFlightFinished).toEqual(['PUBLISH', 'CANCEL']);
+    expect(okHttp.eventTxMock).not.toHaveBeenCalled();
+
+    for (const [idx, fn] of [
+      () =>
+        (okHttp.sessionsService as unknown as {
+          executeAndFinalizeInitInventory: (t: string, e: string, s: string, c: string, seats: unknown[]) => Promise<unknown>;
+        }).executeAndFinalizeInitInventory(TENANT_ID, EVENT_ID, SESSION_ID, '33333333-3333-4333-8333-333333333333', []),
+      () =>
+        (okHttp.sessionsService as unknown as {
+          executeAndFinalizeSessionTransition: (t: string, e: string, s: string, c: string, st: 'CANCELLED' | 'COMPLETED', seats: unknown[]) => Promise<unknown>;
+        }).executeAndFinalizeSessionTransition(TENANT_ID, EVENT_ID, SESSION_ID, '44444444-4444-4444-8444-444444444444', 'CANCELLED', []),
+      () =>
+        (okHttp.sessionsService as unknown as {
+          executeAndFinalizeSessionTransition: (t: string, e: string, s: string, c: string, st: 'CANCELLED' | 'COMPLETED', seats: unknown[]) => Promise<unknown>;
+        }).executeAndFinalizeSessionTransition(TENANT_ID, EVENT_ID, SESSION_ID, '55555555-5555-4555-8555-555555555555', 'COMPLETED', []),
+    ].entries()) {
+      await expect(fn()).rejects.toMatchObject({
+        status: HttpStatus.CONFLICT,
+        code: ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
+      });
+      expect(okHttp.sessionRenewMock).toHaveBeenCalledTimes(idx + 1);
+    }
+    expect(okHttp.sessionsInFlightFinished).toEqual([
+      'INIT_INVENTORY',
+      'SESSION_CANCELLED',
+      'SESSION_COMPLETED',
+    ]);
+    expect(okHttp.sessionTxMock).not.toHaveBeenCalled();
+
+    // Case 2: In-flight HTTP request throws after lease renewal rejects -> no record*PendingFailure DB overwrite.
+    const failHttp = createScenario(true);
+    await expect(
+      (failHttp.eventsService as unknown as {
+        executeAndFinalizePublish: (
+          tenantId: string,
+          eventId: string,
+          claimToken: string,
+          payload: Array<{ sessionId: string; seats: Array<{ seatId: string; rowLabel: string; seatNumber: number }> }>,
+          expectedIds: string[],
+        ) => Promise<unknown>;
+      }).executeAndFinalizePublish(
+        TENANT_ID,
+        EVENT_ID,
+        '66666666-6666-4666-8666-666666666666',
+        [{ sessionId: SESSION_ID, seats: [{ seatId: SEAT_ID, rowLabel: 'A', seatNumber: 1 }] }],
+        [SESSION_ID],
+      ),
+    ).rejects.toThrow('ticketing timeout after renewal failure');
+    await expect(
+      (failHttp.eventsService as unknown as {
+        executeAndFinalizeCancel: (
+          tenantId: string,
+          eventId: string,
+          claimToken: string,
+          payload: Array<{ sessionId: string; seats: Array<{ seatId: string; rowLabel: string; seatNumber: number }> }>,
+        ) => Promise<unknown>;
+      }).executeAndFinalizeCancel(
+        TENANT_ID,
+        EVENT_ID,
+        '77777777-7777-4777-8777-777777777777',
+        [{ sessionId: SESSION_ID, seats: [{ seatId: SEAT_ID, rowLabel: 'A', seatNumber: 1 }] }],
+      ),
+    ).rejects.toThrow('ticketing timeout after renewal failure');
+    expect(failHttp.eventTxMock).not.toHaveBeenCalled();
+
+    for (const fn of [
+      () =>
+        (failHttp.sessionsService as unknown as {
+          executeAndFinalizeInitInventory: (t: string, e: string, s: string, c: string, seats: unknown[]) => Promise<unknown>;
+        }).executeAndFinalizeInitInventory(TENANT_ID, EVENT_ID, SESSION_ID, '88888888-8888-4888-8888-888888888888', []),
+      () =>
+        (failHttp.sessionsService as unknown as {
+          executeAndFinalizeSessionTransition: (t: string, e: string, s: string, c: string, st: 'CANCELLED' | 'COMPLETED', seats: unknown[]) => Promise<unknown>;
+        }).executeAndFinalizeSessionTransition(TENANT_ID, EVENT_ID, SESSION_ID, '99999999-9999-4999-8999-999999999999', 'CANCELLED', []),
+      () =>
+        (failHttp.sessionsService as unknown as {
+          executeAndFinalizeSessionTransition: (t: string, e: string, s: string, c: string, st: 'CANCELLED' | 'COMPLETED', seats: unknown[]) => Promise<unknown>;
+        }).executeAndFinalizeSessionTransition(TENANT_ID, EVENT_ID, SESSION_ID, 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'COMPLETED', []),
+    ]) {
+      await expect(fn()).rejects.toThrow('ticketing timeout after renewal failure');
+    }
+    expect(failHttp.sessionTxMock).not.toHaveBeenCalled();
+  });
 });

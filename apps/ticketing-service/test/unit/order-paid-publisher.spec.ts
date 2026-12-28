@@ -639,4 +639,148 @@ describe('OrderPaidPublisherService', () => {
     ).resetBrokerHandles(new Error('shutdown'));
     await expect(newPromise).rejects.toThrow('shutdown');
   });
+
+  it('fails closed when renewClaimLease rejects: skips queued publish, skips finalization, and skips failure update/retry increment', async () => {
+    const PAYMENT_ROW_2 = {
+      ...PAYMENT_ROW,
+      payment_id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+      order_paid_message_id: 'ffffffff-ffff-4fff-8fff-ffffffffffff',
+    };
+    const updateManyMock = jest.fn(async () => ({ count: 1 }));
+    let settleFirst!: () => void;
+    let firstMode: 'ack' | 'nack' = 'ack';
+
+    const runScenario = async (mode: 'ack' | 'nack') => {
+      firstMode = mode;
+      updateManyMock.mockClear();
+      const prisma = {
+        $transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) =>
+          cb({
+            $queryRaw: jest.fn(async () => [PAYMENT_ROW, PAYMENT_ROW_2]),
+            $executeRaw: jest.fn(async () => 2),
+          }),
+        ),
+        $executeRaw: jest.fn(async () => 1),
+        payment: { updateMany: updateManyMock },
+      } as unknown as PrismaService;
+      const publisher = new OrderPaidPublisherService(
+        prisma,
+        {} as unknown as ConfigService<AppEnvConfig, true>,
+      );
+
+      let renewCalls = 0;
+      jest.spyOn(publisher, 'renewClaimLease').mockImplementation(async () => {
+        renewCalls += 1;
+        if (renewCalls >= 2 && settleFirst) {
+          setTimeout(() => settleFirst(), 20);
+        }
+        throw new Error('database connection dropped during lease renewal');
+      });
+
+      const publishedIds: string[] = [];
+      const channel = makeFakeChannel((opts, cb) => {
+        publishedIds.push(opts.messageId ?? '');
+        settleFirst = () =>
+          cb(firstMode === 'nack' ? new Error('broker error after lease uncertainty') : null);
+      });
+      jest
+        .spyOn(publisher as unknown as { ensureConfirmChannel: () => Promise<ConfirmChannel> }, 'ensureConfirmChannel')
+        .mockResolvedValue(channel);
+
+      const summary = await publisher.publishPendingBatch(20, {
+        leaseSeconds: 60,
+        leaseRenewIntervalMs: 10,
+        confirmTimeoutMs: 5_000,
+      });
+
+      // Neither payment may be finalized, updated with a failure/retry increment, or have its claim cleared.
+      expect(summary).toEqual({ claimed: 2, published: 0, failed: 0 });
+      // Payment 1 was already in flight before renewal rejected; payment 2 must NEVER start publishing.
+      expect(publishedIds).toEqual([PAYMENT_ROW.order_paid_message_id]);
+      expect(updateManyMock).not.toHaveBeenCalled();
+    };
+
+    await runScenario('ack');
+    await runScenario('nack');
+  });
+
+  it('isolates rejected renewClaimLease to the affected payment while unrelated verified claims continue normally', async () => {
+    const PAYMENT_ROW_2 = {
+      ...PAYMENT_ROW,
+      payment_id: '99999999-9999-4999-8999-999999999999',
+      order_paid_message_id: '88888888-8888-4888-8888-888888888888',
+    };
+    const updateManyMock = jest.fn(async () => ({ count: 1 }));
+    let releaseFirst!: () => void;
+
+    const prisma = {
+      $transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) =>
+        cb({
+          $queryRaw: jest.fn(async () => [PAYMENT_ROW, PAYMENT_ROW_2]),
+          $executeRaw: jest.fn(async () => 2),
+        }),
+      ),
+      $executeRaw: jest.fn(async () => 1),
+      payment: { updateMany: updateManyMock },
+    } as unknown as PrismaService;
+    const publisher = new OrderPaidPublisherService(
+      prisma,
+      {} as unknown as ConfigService<AppEnvConfig, true>,
+    );
+
+    let firstRejected = false;
+    let secondVerified = false;
+    jest.spyOn(publisher, 'renewClaimLease').mockImplementation(async (paymentId) => {
+      if (paymentId === PAYMENT_ROW.payment_id) {
+        firstRejected = true;
+        if (secondVerified && releaseFirst) {
+          setTimeout(() => releaseFirst(), 15);
+        }
+        throw new Error('transient renewal failure on payment 1');
+      }
+      secondVerified = true;
+      if (firstRejected && releaseFirst) {
+        setTimeout(() => releaseFirst(), 15);
+      }
+      return true;
+    });
+
+    const publishedIds: string[] = [];
+    const channel = makeFakeChannel((opts, cb) => {
+      publishedIds.push(opts.messageId ?? '');
+      if (opts.messageId === PAYMENT_ROW.order_paid_message_id) {
+        releaseFirst = () => cb(null);
+      } else {
+        cb(null);
+      }
+    });
+    jest
+      .spyOn(publisher as unknown as { ensureConfirmChannel: () => Promise<ConfirmChannel> }, 'ensureConfirmChannel')
+      .mockResolvedValue(channel);
+
+    const summary = await publisher.publishPendingBatch(20, {
+      leaseSeconds: 60,
+      leaseRenewIntervalMs: 10,
+      confirmTimeoutMs: 5_000,
+    });
+
+    expect(summary).toEqual({ claimed: 2, published: 1, failed: 0 });
+    expect(publishedIds).toEqual([
+      PAYMENT_ROW.order_paid_message_id,
+      PAYMENT_ROW_2.order_paid_message_id,
+    ]);
+    expect(updateManyMock).toHaveBeenCalledTimes(1);
+    expect(updateManyMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          id: PAYMENT_ROW_2.payment_id,
+          orderPaidClaimToken: expect.any(String),
+          orderPaidPublishedAt: null,
+        }),
+        data: expect.objectContaining({
+          orderPaidPublishedAt: expect.any(Date),
+        }),
+      }),
+    );
+  });
 });

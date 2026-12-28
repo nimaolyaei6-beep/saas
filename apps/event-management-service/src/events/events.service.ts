@@ -823,8 +823,11 @@ export class EventsService {
           }
         })
         .catch((error: unknown) => {
+          ownershipLost = true;
+          stopped = true;
+          clearInterval(timer);
           this.logger.warn(
-            `Event ${eventId} lease renewal failed: ${sanitizeErrorMessage(error)}`,
+            `Event ${eventId} (${expectedOp}) lease renewal failed; treating claim ownership as uncertain: ${sanitizeErrorMessage(error)}`,
           );
         })
         .finally(() => {

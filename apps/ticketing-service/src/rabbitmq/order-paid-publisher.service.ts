@@ -186,8 +186,8 @@ export class OrderPaidPublisherService implements OnModuleDestroy {
    * FOR UPDATE SKIP LOCKED and a unique claimToken + lease expiration on each row.
    * Maintains a single heartbeat renewing ALL remaining claimed payments in the batch
    * so queued items never lose their lease while waiting for earlier confirms.
-   * Tracks `renewClaimLease` returning false per payment: once ownership is lost, no
-   * new publication is initiated and no state update overwrites the new owner.
+   * Tracks `renewClaimLease` returning false or rejecting per payment: once ownership is
+   * lost or uncertain, no new publication is initiated and no state update overwrites the row.
    * Delivers at-least-once semantics via persistent + mandatory ConfirmChannel publishes.
    */
   private async runPublishBatch(
@@ -441,9 +441,11 @@ export class OrderPaidPublisherService implements OnModuleDestroy {
               );
             }
           } catch (error) {
+            lostIds.add(paymentId);
+            activeIds.delete(paymentId);
             const msg = error instanceof Error ? error.message : String(error);
             this.logger.warn(
-              `OrderPaid lease renewal failed for payment ${paymentId}: ${redactSensitiveText(msg)}`,
+              `OrderPaid lease renewal failed for payment ${paymentId}; treating ownership as uncertain and stopping further processing for this claim: ${redactSensitiveText(msg)}`,
             );
           }
         }),
