@@ -51,11 +51,54 @@ describe('@event-saas/messaging-contracts', () => {
         eventId: EVENT_ID,
         eventTitle: 'Tehran Music Festival',
         eventCategory: 'Concert',
-        amount: 500000,
+        amount: '500000',
         paidAt: '2026-12-23T11:59:50Z',
       },
     };
     expect(orderPaidMessageSchema.safeParse(valid).success).toBe(true);
+    expect(
+      orderPaidMessageSchema.safeParse({
+        ...valid,
+        data: { ...valid.data, amount: '0' },
+      }).success,
+    ).toBe(true);
+    expect(
+      orderPaidMessageSchema.safeParse({
+        ...valid,
+        data: { ...valid.data, amount: '9223372036854775807' },
+      }).success,
+    ).toBe(true);
+
+    expect(
+      orderPaidMessageSchema.safeParse({
+        ...valid,
+        data: { ...valid.data, amount: 500000 },
+      }).success,
+    ).toBe(false);
+    expect(
+      orderPaidMessageSchema.safeParse({
+        ...valid,
+        data: { ...valid.data, amount: '-100' },
+      }).success,
+    ).toBe(false);
+    expect(
+      orderPaidMessageSchema.safeParse({
+        ...valid,
+        data: { ...valid.data, amount: '100.50' },
+      }).success,
+    ).toBe(false);
+    expect(
+      orderPaidMessageSchema.safeParse({
+        ...valid,
+        data: { ...valid.data, amount: '' },
+      }).success,
+    ).toBe(false);
+    expect(
+      orderPaidMessageSchema.safeParse({
+        ...valid,
+        data: { ...valid.data, amount: '9223372036854775808' },
+      }).success,
+    ).toBe(false);
 
     const withDuplicateTenantId = {
       ...valid,

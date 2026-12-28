@@ -8,7 +8,7 @@
 - کلیدهای مسیریابی (Routing Keys) با الگوی `<producer>.<entity>.<action>.v1`
 - ساختار Envelope مشترک پیام‌ها
 - انواع TypeScript و Schemaهای اعتبارسنجی Zod برای سه پیام اصلی:
-  - `OrderPaid` (`ticketing.order.paid.v1`)
+  - `OrderPaid` (`ticketing.order.paid.v1` — فیلد `amount` به‌صورت رشته عددی `BIGINT`؛ تولیدکننده در `ticketing-service` پیاده‌سازی شده است)
   - `CampaignMessageRequested` (`audience.campaign.message-requested.v1`)
   - `CampaignDeliveryResult` (`notification.campaign.delivery-result.v1`)
 

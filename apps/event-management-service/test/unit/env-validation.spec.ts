@@ -7,6 +7,7 @@ const baseValidEnv: Record<string, unknown> = {
   JWT_SECRET: 'dev-jwt-secret-key-at-least-32-characters',
   INTERNAL_SERVICE_KEY: 'dev-internal-key-at-least-32-characters',
   IDENTITY_SERVICE_URL: 'http://localhost:3001/',
+  TICKETING_SERVICE_URL: 'http://localhost:3003/',
   CORS_ORIGINS: 'http://localhost:3000, *, http://localhost:5173',
   SWAGGER_ENABLED: 'true',
 };
@@ -17,7 +18,7 @@ describe('event-management env validation', () => {
 
     expect(config.EVENT_MANAGEMENT_PORT).toBe(3002);
     expect(config.IDENTITY_SERVICE_URL).toBe('http://localhost:3001');
-    expect(config.TICKETING_SERVICE_URL).toBeNull();
+    expect(config.TICKETING_SERVICE_URL).toBe('http://localhost:3003');
     expect(config.SERVICE_HTTP_TIMEOUT_MS).toBe(5000);
     expect(config.CORS_ORIGINS).toEqual(['http://localhost:3000', 'http://localhost:5173']);
     expect(config.SWAGGER_ENABLED).toBe(true);
@@ -52,12 +53,16 @@ describe('event-management env validation', () => {
     expect(url).toBe('postgresql://custom:pass@db.internal:5432/custom_db');
   });
 
-  it('accepts optional valid TICKETING_SERVICE_URL and rejects malformed URLs', () => {
+  it('requires valid TICKETING_SERVICE_URL and rejects malformed URLs', () => {
     const config = validateEnv({
       ...baseValidEnv,
       TICKETING_SERVICE_URL: 'http://ticketing-service:3003/',
     });
     expect(config.TICKETING_SERVICE_URL).toBe('http://ticketing-service:3003');
+
+    expect(() =>
+      validateEnv({ ...baseValidEnv, TICKETING_SERVICE_URL: '' }),
+    ).toThrow(/TICKETING_SERVICE_URL/);
 
     expect(() =>
       validateEnv({ ...baseValidEnv, TICKETING_SERVICE_URL: 'ftp://invalid' }),
@@ -69,6 +74,7 @@ describe('event-management env validation', () => {
     expect(() => validateEnv({})).toThrow(/JWT_SECRET/);
     expect(() => validateEnv({})).toThrow(/INTERNAL_SERVICE_KEY/);
     expect(() => validateEnv({})).toThrow(/IDENTITY_SERVICE_URL/);
+    expect(() => validateEnv({})).toThrow(/TICKETING_SERVICE_URL/);
   });
 
   it('rejects weak/placeholder secrets containing forbidden substrings in production', () => {

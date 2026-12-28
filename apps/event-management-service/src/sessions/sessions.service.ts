@@ -1,4 +1,5 @@
-import { HttpStatus, Injectable } from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
+import { HttpStatus, Injectable, Logger } from '@nestjs/common';
 import type { EventStatus, Prisma, SessionStatus } from '../../generated/prisma/client.js';
 import { ERROR_CODES } from '../common/constants/error-codes.js';
 import { AppException } from '../common/exceptions/app.exception.js';
@@ -16,6 +17,10 @@ import {
   formatTimeToHHMM,
 } from '../common/utils/time-format.util.js';
 import { PrismaService } from '../database/prisma.service.js';
+import {
+  TicketingClientService,
+  type TicketingSeatSnapshot,
+} from '../ticketing-client/ticketing-client.service.js';
 import type { CreateSessionDto, UpdateSessionDto } from './dto/session.dto.js';
 
 export interface SessionResponse {
@@ -116,7 +121,67 @@ function mapSession(session: {
 
 @Injectable()
 export class SessionsService {
-  constructor(private readonly prisma: PrismaService) {}
+  private readonly logger = new Logger(SessionsService.name);
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly ticketingClient: TicketingClientService,
+  ) {}
+
+  async getTicketingContext(sessionId: string) {
+    const session = await this.prisma.session.findUnique({
+      where: { id: sessionId },
+      include: {
+        event: {
+          select: {
+            id: true,
+            tenantId: true,
+            title: true,
+            category: true,
+            status: true,
+          },
+        },
+        venue: {
+          select: {
+            id: true,
+            name: true,
+          },
+        },
+        timeSlot: {
+          select: {
+            id: true,
+            startsAt: true,
+            endsAt: true,
+          },
+        },
+      },
+    });
+
+    if (!session) {
+      throw new AppException(
+        ERROR_CODES.SESSION_NOT_FOUND,
+        'Session not found',
+        HttpStatus.NOT_FOUND,
+      );
+    }
+
+    return {
+      sessionId: session.id,
+      eventId: session.event.id,
+      tenantId: session.event.tenantId,
+      eventTitle: session.event.title,
+      eventCategory: session.event.category,
+      ticketPrice: session.ticketPrice.toString(),
+      eventStatus: session.event.status,
+      sessionStatus: session.status,
+      venueId: session.venue.id,
+      venueName: session.venue.name,
+      timeSlotId: session.timeSlot.id,
+      slotDate: formatDateOnly(session.sessionDate),
+      startTime: formatTimeToHHMM(session.timeSlot.startsAt),
+      endTime: formatTimeToHHMM(session.timeSlot.endsAt),
+    };
+  }
 
   async listEventSessions(tenantId: string, eventId: string): Promise<SessionResponse[]> {
     const event = await this.prisma.event.findFirst({
@@ -169,42 +234,82 @@ export class SessionsService {
   ): Promise<SessionResponse> {
     const sessionDate = dateStringToPrismaDate(dto.sessionDate);
     const ticketPrice = parseNonNegativeBigInt(dto.ticketPrice);
+    const sessionId = randomUUID();
+    let syncSent = false;
+    let syncedSeats: TicketingSeatSnapshot[] = [];
 
     try {
-      return await this.prisma.$transaction(async (tx) => {
-        // Lock order #2: parent Event row
-        const event = await this.lockEventOrThrow(tx, tenantId, eventId);
-        if (event.status === 'CANCELLED' || event.status === 'COMPLETED') {
-          throw new AppException(
-            ERROR_CODES.INVALID_EVENT_STATE_TRANSITION,
-            `Cannot schedule sessions for an event in terminal status "${event.status}"`,
-            HttpStatus.CONFLICT,
+      return await this.prisma.$transaction(
+        async (tx) => {
+          // Lock order #2: parent Event row
+          const event = await this.lockEventOrThrow(tx, tenantId, eventId);
+          if (event.status === 'CANCELLED' || event.status === 'COMPLETED') {
+            throw new AppException(
+              ERROR_CODES.INVALID_EVENT_STATE_TRANSITION,
+              `Cannot schedule sessions for an event in terminal status "${event.status}"`,
+              HttpStatus.CONFLICT,
+            );
+          }
+
+          // Lock order #3: Venue row
+          const venue = await this.lockVenueOrThrow(tx, dto.venueId);
+          await this.assertVenueSelectable(tx, tenantId, venue);
+
+          // Lock order #4: TimeSlot row
+          const timeSlot = await this.lockTimeSlotOrThrow(tx, dto.timeSlotId);
+          this.assertTimeSlotActive(timeSlot);
+
+          const created = await tx.session.create({
+            data: {
+              id: sessionId,
+              eventId: event.id,
+              venueId: dto.venueId,
+              timeSlotId: dto.timeSlotId,
+              sessionDate,
+              ticketPrice,
+              status: 'SCHEDULED',
+            },
+            include: { timeSlot: { select: { startsAt: true, endsAt: true } } },
+          });
+
+          if (event.status === 'PUBLISHED') {
+            syncedSeats = await this.loadVenueSeatSnapshots(tx, dto.venueId);
+            syncSent = true;
+            await this.ticketingClient.syncSessionInventory([
+              {
+                sessionId,
+                seats: syncedSeats,
+              },
+            ]);
+          }
+
+          return mapSession(created);
+        },
+        { timeout: 15_000 },
+      );
+    } catch (error) {
+      if (syncSent) {
+        try {
+          const persisted = await this.prisma.session.findUnique({
+            where: { id: sessionId },
+            select: { id: true },
+          });
+          if (!persisted) {
+            await this.ticketingClient.retireSessionInventory(
+              sessionId,
+              syncedSeats,
+              'SESSION_NOT_COMMITTED',
+            );
+          }
+        } catch (cleanupError) {
+          this.logger.error(
+            `Unresolved Ticketing inventory cleanup for session ${sessionId}: ${
+              cleanupError instanceof Error ? cleanupError.message : 'unknown error'
+            }`,
           );
         }
+      }
 
-        // Lock order #3: Venue row
-        const venue = await this.lockVenueOrThrow(tx, dto.venueId);
-        await this.assertVenueSelectable(tx, tenantId, venue);
-
-        // Lock order #4: TimeSlot row
-        const timeSlot = await this.lockTimeSlotOrThrow(tx, dto.timeSlotId);
-        this.assertTimeSlotActive(timeSlot);
-
-        const created = await tx.session.create({
-          data: {
-            eventId: event.id,
-            venueId: dto.venueId,
-            timeSlotId: dto.timeSlotId,
-            sessionDate,
-            ticketPrice,
-            status: 'SCHEDULED',
-          },
-          include: { timeSlot: { select: { startsAt: true, endsAt: true } } },
-        });
-
-        return mapSession(created);
-      });
-    } catch (error) {
       if (isUniqueConstraintError(error, 'sessions_event_date_slot_key')) {
         throw new AppException(
           ERROR_CODES.SESSION_SCHEDULE_CONFLICT,
@@ -362,7 +467,7 @@ export class SessionsService {
   }
 
   async deleteSession(tenantId: string, sessionId: string): Promise<void> {
-    await this.prisma.$transaction(async (tx) => {
+    const seatsSnapshot = await this.prisma.$transaction(async (tx) => {
       const ref = await tx.session.findFirst({
         where: { id: sessionId, event: { tenantId } },
         select: { eventId: true },
@@ -386,9 +491,25 @@ export class SessionsService {
       }
 
       // Lock order #5: Session row
-      await this.lockSessionOrThrow(tx, sessionId, event.id);
+      const session = await this.lockSessionOrThrow(tx, sessionId, event.id);
+      const snapshot = await this.loadVenueSeatSnapshots(tx, session.venue_id);
       await tx.session.delete({ where: { id: sessionId } });
+      return snapshot;
     });
+
+    try {
+      await this.ticketingClient.retireSessionInventory(
+        sessionId,
+        seatsSnapshot,
+        'SESSION_DELETED',
+      );
+    } catch (error) {
+      this.logger.warn(
+        `Deleted draft session ${sessionId}, but Ticketing inventory retirement is pending: ${
+          error instanceof Error ? error.message : 'unknown error'
+        }`,
+      );
+    }
   }
 
   async cancelSession(
@@ -418,66 +539,75 @@ export class SessionsService {
     sessionId: string,
     targetStatus: 'CANCELLED' | 'COMPLETED',
   ): Promise<SessionTransitionResponse> {
-    return this.prisma.$transaction(async (tx) => {
-      const ref = await tx.session.findFirst({
-        where: { id: sessionId, event: { tenantId } },
-        select: { eventId: true },
-      });
-      if (!ref) {
-        throw new AppException(
-          ERROR_CODES.SESSION_NOT_FOUND,
-          'Session not found',
-          HttpStatus.NOT_FOUND,
-        );
-      }
-
-      // Lock order #2: parent Event row
-      const event = await this.lockEventOrThrow(tx, tenantId, ref.eventId);
-      if (event.status !== 'PUBLISHED') {
-        throw new AppException(
-          ERROR_CODES.INVALID_SESSION_STATE_TRANSITION,
-          `Operational session transitions are only allowed on PUBLISHED events (current event status: "${event.status}")`,
-          HttpStatus.CONFLICT,
-        );
-      }
-
-      // Lock order #5: target Session row
-      const session = await this.lockSessionOrThrow(tx, sessionId, event.id);
-      if (session.status !== 'SCHEDULED') {
-        throw new AppException(
-          ERROR_CODES.INVALID_SESSION_STATE_TRANSITION,
-          `Session in terminal status "${session.status}" cannot transition to "${targetStatus}"`,
-          HttpStatus.CONFLICT,
-        );
-      }
-
-      const updatedSession = await tx.session.update({
-        where: { id: sessionId },
-        data: { status: targetStatus },
-        include: { timeSlot: { select: { startsAt: true, endsAt: true } } },
-      });
-
-      const siblings = await tx.session.findMany({
-        where: { eventId: event.id },
-        select: { status: true },
-      });
-      const nextEventStatus = computeEventAggregateStatus(
-        siblings.map((s) => s.status),
-      );
-      let eventStatus: EventStatus = event.status;
-      if (nextEventStatus !== event.status) {
-        await tx.event.update({
-          where: { id: event.id },
-          data: { status: nextEventStatus },
+    return this.prisma.$transaction(
+      async (tx) => {
+        const ref = await tx.session.findFirst({
+          where: { id: sessionId, event: { tenantId } },
+          select: { eventId: true },
         });
-        eventStatus = nextEventStatus;
-      }
+        if (!ref) {
+          throw new AppException(
+            ERROR_CODES.SESSION_NOT_FOUND,
+            'Session not found',
+            HttpStatus.NOT_FOUND,
+          );
+        }
 
-      return {
-        session: mapSession(updatedSession),
-        eventStatus,
-      };
-    });
+        // Lock order #2: parent Event row
+        const event = await this.lockEventOrThrow(tx, tenantId, ref.eventId);
+        if (event.status !== 'PUBLISHED') {
+          throw new AppException(
+            ERROR_CODES.INVALID_SESSION_STATE_TRANSITION,
+            `Operational session transitions are only allowed on PUBLISHED events (current event status: "${event.status}")`,
+            HttpStatus.CONFLICT,
+          );
+        }
+
+        // Lock order #5: target Session row
+        const session = await this.lockSessionOrThrow(tx, sessionId, event.id);
+        if (session.status !== 'SCHEDULED') {
+          throw new AppException(
+            ERROR_CODES.INVALID_SESSION_STATE_TRANSITION,
+            `Session in terminal status "${session.status}" cannot transition to "${targetStatus}"`,
+            HttpStatus.CONFLICT,
+          );
+        }
+
+        const seatsSnapshot = await this.loadVenueSeatSnapshots(tx, session.venue_id);
+        await this.ticketingClient.closeSessionSales(
+          [{ sessionId, seats: seatsSnapshot }],
+          targetStatus === 'CANCELLED' ? 'SESSION_CANCELLED' : 'SESSION_COMPLETED',
+        );
+
+        const updatedSession = await tx.session.update({
+          where: { id: sessionId },
+          data: { status: targetStatus },
+          include: { timeSlot: { select: { startsAt: true, endsAt: true } } },
+        });
+
+        const siblings = await tx.session.findMany({
+          where: { eventId: event.id },
+          select: { status: true },
+        });
+        const nextEventStatus = computeEventAggregateStatus(
+          siblings.map((s) => s.status),
+        );
+        let eventStatus: EventStatus = event.status;
+        if (nextEventStatus !== event.status) {
+          await tx.event.update({
+            where: { id: event.id },
+            data: { status: nextEventStatus },
+          });
+          eventStatus = nextEventStatus;
+        }
+
+        return {
+          session: mapSession(updatedSession),
+          eventStatus,
+        };
+      },
+      { timeout: 15_000 },
+    );
   }
 
   private async lockEventOrThrow(
@@ -601,5 +731,21 @@ export class SessionsService {
       );
     }
     return row;
+  }
+
+  private async loadVenueSeatSnapshots(
+    tx: Prisma.TransactionClient,
+    venueId: string,
+  ): Promise<TicketingSeatSnapshot[]> {
+    const seats = await tx.seat.findMany({
+      where: { venueId },
+      select: { id: true, rowLabel: true, seatNumber: true },
+      orderBy: [{ rowLabel: 'asc' }, { seatNumber: 'asc' }],
+    });
+    return seats.map((seat) => ({
+      seatId: seat.id,
+      rowLabel: seat.rowLabel,
+      seatNumber: seat.seatNumber,
+    }));
   }
 }

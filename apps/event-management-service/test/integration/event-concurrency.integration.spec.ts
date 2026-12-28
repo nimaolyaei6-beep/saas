@@ -7,6 +7,7 @@ import { timeStringToPrismaDate } from '../../src/common/utils/time-format.util.
 import type { PrismaService } from '../../src/database/prisma.service.js';
 import { EventsService } from '../../src/events/events.service.js';
 import { SessionsService } from '../../src/sessions/sessions.service.js';
+import type { TicketingClientService } from '../../src/ticketing-client/ticketing-client.service.js';
 import { TimeSlotsService } from '../../src/time-slots/time-slots.service.js';
 import { VenuesService } from '../../src/venues/venues.service.js';
 import {
@@ -29,8 +30,13 @@ import {
 describe('Event Management PostgreSQL concurrency & constraints (integration)', () => {
   const { prisma, pool } = createEventTestPrismaClient();
   const prismaService = prisma as unknown as PrismaService;
-  const eventsService = new EventsService(prismaService);
-  const sessionsService = new SessionsService(prismaService);
+  const ticketingClient = {
+    syncSessionInventory: async () => undefined,
+    closeSessionSales: async () => undefined,
+    retireSessionInventory: async () => undefined,
+  } as unknown as TicketingClientService;
+  const eventsService = new EventsService(prismaService, ticketingClient);
+  const sessionsService = new SessionsService(prismaService, ticketingClient);
   const venuesService = new VenuesService(prismaService);
   const timeSlotsService = new TimeSlotsService(prismaService);
 

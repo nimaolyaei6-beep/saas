@@ -12,23 +12,16 @@ Independent NestJS microservice owning **`event_db`** in the Event SaaS platform
 
 No cross-service foreign keys or direct queries to `identity_db` exist.
 
-## Future Ticketing Service Boundary
+## Ticketing Service Boundary & Integration
 
-Event Management intentionally does **not** own:
+Event Management integrates with the implemented **Ticketing Service** (`TICKETING_SERVICE_URL`, required) over internal REST (`x-internal-service-key`):
 
-- `SessionSeats` or per-session seat availability
-- `AVAILABLE`, `HELD`, `SOLD`, or `BLOCKED` seat statuses
-- 10-minute temporary reservation holds
-- Orders, tickets, payments, or refunds
-
-When the future Ticketing Service prepares inventory for a Session, it must create its own `SessionSeats` records referencing:
-
-- Event Management's `session.id` (external UUID)
-- Event Management's `seat.id` (external UUID)
-- A **snapshot** of `row_label` and `seat_number` so historical tickets never change when a venue layout is later edited
-- Session-specific status (`AVAILABLE`, `HELD`, `SOLD`, `BLOCKED`)
-
-Organizer requests to block a specific seat for a specific Session must be handled in Ticketing, never by modifying `seats`.
+- **Owned by Event Management:** `venues`, `seats`, `events`, `time_slots`, `sessions`, public published event catalog APIs (`/api/v1/public/events*`), and read-only internal context API (`GET /api/v1/internal/sessions/:sessionId/ticketing-context`).
+- **Owned by Ticketing Service:** `session_seats` (`AVAILABLE | RESERVED | SOLD`, `reserved_order_id`, `sales_closed`), `orders` (`PENDING_PAYMENT | PAID | PAYMENT_FAILED | EXPIRED`), `order_items`, and `payments` (`PENDING | SUCCESS | FAILED`, plus `OrderPaid` outbox columns).
+- **Lifecycle synchronization:**
+  - `publishEvent` and `createSession` on a `PUBLISHED` event sync seat snapshots to Ticketing before committing (`retire-inventory` runs if a `PUBLISHED` session create fails after sync was sent).
+  - `cancelEvent`, `cancelSession`, and `completeSession` call `close-sales` before updating status locally.
+  - `deleteSession` (DRAFT only) calls `retire-inventory` after commit.
 
 ## Identity & Access Control
 
@@ -49,9 +42,8 @@ Organizer requests to block a specific seat for a specific Session must be handl
   5. `sessions` row (`SELECT ... FOR UPDATE`) — before Session updates, deletes, or transitions.
 - Venue-only operations lock only `venues`; TimeSlot-only operations lock only `time_slots`.
 - **Event aggregate status:** Computed by one shared rule (`computeEventAggregateStatus`): `PUBLISHED` if any session is `SCHEDULED`, `CANCELLED` if all remaining sessions are `CANCELLED`, `COMPLETED` if no session is `SCHEDULED` and at least one is `COMPLETED`. Individual session statuses are independent (`GET /api/v1/tenants/:tenantId/events/:eventId/sessions`).
-- **Cancelling an event:** Only `SCHEDULED` sessions are cancelled; `COMPLETED` and previously `CANCELLED` sessions are preserved, and the parent `PUBLISHED` event status is recalculated via the shared aggregate rule (so it becomes `COMPLETED` if any session had completed).
-- **Published-session creation policy:** Creating a new session on a `PUBLISHED` event remains permitted (concurrency-safe under the lock order above); editing/deleting sessions of non-`DRAFT` events is rejected.
-- Local scheduling state only—Ticketing cancellation/refunds will be integrated once Ticketing exists.
+- **Cancelling an event:** Only `SCHEDULED` sessions are cancelled (after Ticketing confirms `close-sales`); `COMPLETED` and previously `CANCELLED` sessions are preserved, and the parent `PUBLISHED` event status is recalculated via the shared aggregate rule.
+- **Published-session creation policy:** Creating a new session on a `PUBLISHED` event remains permitted (concurrency-safe under the lock order above, syncing inventory to Ticketing before commit); editing/deleting sessions of non-`DRAFT` events is rejected.
 
 ## Local, Docker & Integration Test Commands
 

@@ -8,15 +8,15 @@
 |---|---|---|
 | اپلیکیشن و پردازش (Runtime) | یک اپلیکیشن NestJS واحد | اپلیکیشن‌های مستقل NestJS با `main.ts` و Process مجزا |
 | بیلد و استقرار (Deploy) | دیپلوی واحد | هر سرویس `Dockerfile`، `package.json` و چرخه دیپلوی مستقل دارد |
-| پایگاه داده | یک دیتابیس مشترک با Foreign Key بین ماژول‌ها | **Database per Service**: `identity_db` برای Identity و `event_db` برای Event Management |
+| پایگاه داده | یک دیتابیس مشترک با Foreign Key بین ماژول‌ها | **Database per Service**: `identity_db` برای Identity، `event_db` برای Event Management و `ticketing_db` برای Ticketing |
 | ارتباط بین سرویس‌ها | فراخوانی مستقیم در حافظه | REST داخلی (`x-internal-service-key` / `Authorization: Bearer`) یا پیام‌های RabbitMQ (`saas.events` با فیلد `data`) |
-| تحمل خطا (Fault Isolation) | خطای یک ماژول کل سیستم را متوقف می‌کند | قطع بودن سرویس Identity باعث Fail-Closed شدن درخواست‌های وابسته (`503`) بدون نشت داده می‌شود |
+| تحمل خطا (Fault Isolation) | خطای یک ماژول کل سیستم را متوقف می‌کند | قطع بودن سرویس Identity یا Event Management باعث Fail-Closed شدن درخواست‌های وابسته (`503`) بدون نشت داده می‌شود |
 
 ## وضعیت پنج میکروسرویس پلتفرم
 
 1. **Identity & Tenant Service** *(پیاده‌سازی‌شده)* — مالک `identity_db`، پورت `3001` (هاست DB: `5432`)
-2. **Event Management Service** *(پیاده‌سازی‌شده — Phase 2)* — مالک `event_db`، پورت `3002` (هاست DB: `5433`)
-3. Ticketing Service *(آینده — هنوز پیاده‌سازی نشده)* — مالک `ticketing_db`
+2. **Event Management Service** *(پیاده‌سازی‌شده)* — مالک `event_db`، پورت `3002` (هاست DB: `5433`)
+3. **Ticketing Service** *(پیاده‌سازی‌شده)* — مالک `ticketing_db`، پورت `3003` (هاست DB: `5434`)
 4. Audience & Marketing Service *(آینده)* — مالک `audience_db`
 5. Notification Service *(آینده)* — مالک `notification_db`
 
@@ -37,7 +37,14 @@
 - `time_slots`: اسلات‌های پیش‌فرض سیستمی با قید `EXCLUDE USING gist` (`time_slots_no_active_overlap_excl`) روی رنج‌های فعال `[starts_at, ends_at)`. ۴ اسلات اولیه: `14:00–16:00`, `16:00–18:00`, `18:00–20:00`, `20:00–22:00`.
 - `sessions`: رکوردهای مستقل هر سانس با `ticket_price` از نوع `BIGINT` (سریال‌شده به‌شکل رشته عددی)، وضعیت مستقل (`SCHEDULED`, `CANCELLED`, `COMPLETED`)، و قیدهای یکتایی `(event_id, session_date, time_slot_id)` و `(venue_id, session_date, time_slot_id)`.
 
-**مسئولیت‌های موکول‌شده به Ticketing Service (هنوز پیاده‌سازی نشده):** `SessionSeats`، وضعیت‌های `AVAILABLE`/`HELD`/`SOLD`/`BLOCKED`، نگهداری موقت ۱۰ دقیقه‌ای صندلی، snapshot ردیف/صندلی، سفارش، پرداخت و استرداد وجه.
+### ۳. Ticketing Service (`ticketing_db`)
+شامل دقیقاً ۴ جدول بدون جدول Outbox مجزا و بدون هیچ Foreign Key بین‌سرویسی:
+- `session_seats`: موجودی صندلی به ازای هر سانس با snapshot ردیف/شماره، وضعیت‌های مجاز `AVAILABLE`/`RESERVED`/`SOLD`، مرجع رزرو `reserved_order_id` + `reserved_until`، و پرچم ماندگار `sales_closed`.
+- `orders`: سفارش مشتری با snapshot رویداد، `total_amount` از نوع `BIGINT` (رشته عددی دقیق)، وضعیت‌های `PENDING_PAYMENT`/`PAID`/`PAYMENT_FAILED`/`EXPIRED` و انقضای ۱۰ دقیقه‌ای بر اساس ساعت PostgreSQL.
+- `order_items`: اقلام سفارش با `unit_price BIGINT >= 0` و قید یکتایی `(order_id, session_seat_id)`.
+- `payments`: تاریخچه پرداخت‌ها (`order_id` غیر یکتا) با وضعیت‌های `PENDING`/`SUCCESS`/`FAILED` و ستون‌های Outbox جهت انتشار مطمئن `OrderPaid` v1 روی RabbitMQ.
+
+قفل‌گذاری Ticketing با `SELECT pg_advisory_xact_lock(hashtextextended(sessionId, 2))::text AS locked` به ترتیب صعودی UUID انجام می‌شود.
 
 ---
 

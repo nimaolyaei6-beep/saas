@@ -2,6 +2,23 @@ import { z } from 'zod';
 import { MESSAGE_TYPES, ROUTING_KEYS, SERVICE_NAMES } from '../constants.js';
 import { createMessageEnvelopeSchema, isoUtcTimestampSchema, type MessageEnvelope } from '../envelope.js';
 
+export const MAX_PG_BIGINT = 9223372036854775807n;
+
+export const nonNegativeBigIntStringSchema = z
+  .string()
+  .regex(/^\d+$/, 'Amount must be a non-negative integer decimal string')
+  .refine(
+    (value) => {
+      try {
+        const parsed = BigInt(value);
+        return parsed >= 0n && parsed <= MAX_PG_BIGINT;
+      } catch {
+        return false;
+      }
+    },
+    { message: 'Amount must be between 0 and 9223372036854775807' },
+  );
+
 export const orderPaidDataSchema = z
   .object({
     orderId: z.string().uuid(),
@@ -10,7 +27,7 @@ export const orderPaidDataSchema = z
     eventId: z.string().uuid(),
     eventTitle: z.string().min(1).max(255),
     eventCategory: z.string().min(1).max(100),
-    amount: z.number().nonnegative(),
+    amount: nonNegativeBigIntStringSchema,
     paidAt: isoUtcTimestampSchema,
   })
   .strict();

@@ -1,0 +1,140 @@
+import { jest } from '@jest/globals';
+import { HttpStatus, type ExecutionContext } from '@nestjs/common';
+import type { ConfigService } from '@nestjs/config';
+import type { Reflector } from '@nestjs/core';
+import type { JwtService } from '@nestjs/jwt';
+import { InternalServiceKeyGuard } from '../../src/auth/guards/internal-service-key.guard.js';
+import { JwtAuthGuard } from '../../src/auth/guards/jwt-auth.guard.js';
+import { ERROR_CODES } from '../../src/common/constants/error-codes.js';
+import type { AppEnvConfig } from '../../src/config/env.validation.js';
+import { EventManagementClientService } from '../../src/event-management-client/event-management-client.service.js';
+import {
+  INTERNAL_SERVICE_KEY_HEADER,
+  IdentityClientService,
+} from '../../src/identity-client/identity-client.service.js';
+
+const USER_ID = '11111111-1111-4111-8111-111111111111';
+const OTHER_USER_ID = '99999999-9999-4999-8999-999999999999';
+const SESSION_ID = '22222222-2222-4222-8222-222222222222';
+
+function makeConfig() {
+  const cfg: AppEnvConfig = {
+    NODE_ENV: 'test',
+    TICKETING_PORT: 3003,
+    TICKETING_DATABASE_URL: 'postgresql://u:p@localhost:5434/ticketing_db_test',
+    JWT_SECRET: 'test-jwt-secret-key-at-least-32-chars',
+    INTERNAL_SERVICE_KEY: 'test-internal-key-at-least-32-chars',
+    IDENTITY_SERVICE_URL: 'http://identity:3001',
+    EVENT_MANAGEMENT_SERVICE_URL: 'http://event:3002',
+    SERVICE_HTTP_TIMEOUT_MS: 200,
+    RABBITMQ_URL: 'amqp://u:p@localhost:5672',
+    CORS_ORIGINS: [],
+    SWAGGER_ENABLED: false,
+  };
+  return {
+    get: (key: keyof AppEnvConfig) => cfg[key],
+  } as unknown as ConfigService<AppEnvConfig, true>;
+}
+
+describe('Ticketing auth guards and downstream HTTP clients', () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('verifies internal service key timing-safely', () => {
+    const guard = new InternalServiceKeyGuard(makeConfig());
+    const makeCtx = (key?: string) =>
+      ({
+        switchToHttp: () => ({
+          getRequest: () => ({
+            headers: key ? { [INTERNAL_SERVICE_KEY_HEADER]: key } : {},
+          }),
+        }),
+      }) as unknown as ExecutionContext;
+
+    expect(guard.canActivate(makeCtx('test-internal-key-at-least-32-chars'))).toBe(true);
+    expect(() => guard.canActivate(makeCtx('bad'))).toThrow(
+      expect.objectContaining({ status: HttpStatus.UNAUTHORIZED }),
+    );
+  });
+
+  it('enforces live Identity /auth/me check in JwtAuthGuard (active, suspended, sub mismatch)', async () => {
+    const reflector = {
+      getAllAndOverride: jest.fn(() => false),
+    } as unknown as Reflector;
+    const jwtService = {
+      verifyAsync: jest.fn(async () => ({ sub: USER_ID, systemRole: 'USER' })),
+    } as unknown as JwtService;
+
+    const req = { headers: { authorization: 'Bearer valid-jwt' } } as Record<string, unknown>;
+    const ctx = {
+      getHandler: () => ({}),
+      getClass: () => ({}),
+      switchToHttp: () => ({ getRequest: () => req }),
+    } as unknown as ExecutionContext;
+
+    const activeIdentity = {
+      getCurrentUser: jest.fn(async () => ({
+        id: USER_ID,
+        systemRole: 'USER',
+        status: 'ACTIVE',
+      })),
+    } as unknown as IdentityClientService;
+    expect(
+      await new JwtAuthGuard(jwtService, makeConfig(), activeIdentity, reflector).canActivate(ctx),
+    ).toBe(true);
+    expect(req.user).toEqual({ id: USER_ID, systemRole: 'USER' });
+
+    const suspendedIdentity = {
+      getCurrentUser: jest.fn(async () => ({
+        id: USER_ID,
+        systemRole: 'USER',
+        status: 'SUSPENDED',
+      })),
+    } as unknown as IdentityClientService;
+    await expect(
+      new JwtAuthGuard(jwtService, makeConfig(), suspendedIdentity, reflector).canActivate(ctx),
+    ).rejects.toMatchObject({ status: HttpStatus.FORBIDDEN });
+
+    const mismatchIdentity = {
+      getCurrentUser: jest.fn(async () => ({
+        id: OTHER_USER_ID,
+        systemRole: 'USER',
+        status: 'ACTIVE',
+      })),
+    } as unknown as IdentityClientService;
+    await expect(
+      new JwtAuthGuard(jwtService, makeConfig(), mismatchIdentity, reflector).canActivate(ctx),
+    ).rejects.toMatchObject({ status: HttpStatus.UNAUTHORIZED });
+  });
+
+  it('fails closed on Event Management outage, invalid payload, and maps 404 to SESSION_NOT_FOUND', async () => {
+    const client = new EventManagementClientService(makeConfig());
+
+    jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+      ok: false,
+      status: 404,
+      json: async () => ({}),
+    } as unknown as Response);
+    await expect(client.getSessionTicketingContext(SESSION_ID)).rejects.toMatchObject({
+      status: HttpStatus.NOT_FOUND,
+      code: ERROR_CODES.SESSION_NOT_FOUND,
+    });
+
+    jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({ success: true, data: { sessionId: SESSION_ID } }),
+    } as unknown as Response);
+    await expect(client.getSessionTicketingContext(SESSION_ID)).rejects.toMatchObject({
+      status: HttpStatus.SERVICE_UNAVAILABLE,
+      code: ERROR_CODES.EVENT_MANAGEMENT_SERVICE_UNAVAILABLE,
+    });
+
+    jest.spyOn(globalThis, 'fetch').mockRejectedValueOnce(new Error('network down'));
+    await expect(client.getSessionTicketingContext(SESSION_ID)).rejects.toMatchObject({
+      status: HttpStatus.SERVICE_UNAVAILABLE,
+      code: ERROR_CODES.EVENT_MANAGEMENT_SERVICE_UNAVAILABLE,
+    });
+  });
+});

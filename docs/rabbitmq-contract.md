@@ -51,10 +51,10 @@
   - `eventId` (UUID)
   - `eventTitle` (string)
   - `eventCategory` (string)
-  - `amount` (number >= 0)
+  - `amount` (non-negative integer decimal string <= `9223372036854775807`)
   - `paidAt` (UTC ISO-8601 string)
 
-*(فیلد `tenantId` فقط در Envelope است و داخل `data` تکرار نمی‌شود.)*
+*(فیلد `tenantId` فقط در Envelope است و داخل `data` تکرار نمی‌شود. منتشرکننده `ticketing-service` پیاده‌سازی شده و از ستون‌های Outbox جدول `payments` و `ConfirmChannel` استفاده می‌کند.)*
 
 ## ۲. `CampaignMessageRequested`
 

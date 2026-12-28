@@ -37,6 +37,20 @@
     "prisma:generate:event": "npm --workspace=@event-saas/event-management-service run prisma:generate",
     "prisma:validate:event": "npm --workspace=@event-saas/event-management-service run prisma:validate",
     "prisma:migrate:dev:event": "npm --workspace=@event-saas/event-management-service run prisma:migrate:dev",
-    "prisma:migrate:deploy:event": "npm --workspace=@event-saas/event-management-service run prisma:migrate:deploy"
+    "prisma:migrate:deploy:event": "npm --workspace=@event-saas/event-management-service run prisma:migrate:deploy",
+    "build:ticketing": "npm --workspace=@event-saas/ticketing-service run build",
+    "start:ticketing": "npm --workspace=@event-saas/ticketing-service run start:prod",
+    "dev:ticketing": "npm --workspace=@event-saas/ticketing-service run start:dev",
+    "lint:ticketing": "npm --workspace=@event-saas/ticketing-service run typecheck",
+    "typecheck:ticketing": "npm --workspace=@event-saas/ticketing-service run typecheck",
+    "test:ticketing": "npm --workspace=@event-saas/ticketing-service run test",
+    "test:integration:ticketing": "npm --workspace=@event-saas/ticketing-service run test:integration",
+    "prisma:generate:ticketing": "npm --workspace=@event-saas/ticketing-service run prisma:generate",
+    "prisma:validate:ticketing": "npm --workspace=@event-saas/ticketing-service run prisma:validate",
+    "prisma:migrate:dev:ticketing": "npm --workspace=@event-saas/ticketing-service run prisma:migrate:dev",
+    "prisma:migrate:deploy:ticketing": "npm --workspace=@event-saas/ticketing-service run prisma:migrate:deploy",
+    "build:all": "npm run build:contracts && npm run build:identity && npm run build:event && npm run build:ticketing",
+    "typecheck:all": "npm run lint && npm run typecheck:event && npm run typecheck:ticketing",
+    "test:all": "npm run test && npm run test:event && npm run test:ticketing"
   }
 }

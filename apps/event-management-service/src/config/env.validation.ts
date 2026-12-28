@@ -5,7 +5,7 @@ export interface AppEnvConfig {
   JWT_SECRET: string;
   INTERNAL_SERVICE_KEY: string;
   IDENTITY_SERVICE_URL: string;
-  TICKETING_SERVICE_URL: string | null;
+  TICKETING_SERVICE_URL: string;
   SERVICE_HTTP_TIMEOUT_MS: number;
   CORS_ORIGINS: string[];
   SWAGGER_ENABLED: boolean;
@@ -199,12 +199,13 @@ export function validateEnv(rawEnv: Record<string, unknown>): AppEnvConfig {
     typeof rawEnv.TICKETING_SERVICE_URL === 'string'
       ? rawEnv.TICKETING_SERVICE_URL.trim()
       : '';
-  let ticketingServiceUrl: string | null = null;
-  if (ticketingUrlRaw) {
-    ticketingServiceUrl = parseHttpUrl(ticketingUrlRaw, 'TICKETING_SERVICE_URL');
-    if (!ticketingServiceUrl) {
-      errors.push('TICKETING_SERVICE_URL must be a valid http:// or https:// URL when provided.');
-    }
+  const ticketingServiceUrl = ticketingUrlRaw
+    ? parseHttpUrl(ticketingUrlRaw, 'TICKETING_SERVICE_URL')
+    : null;
+  if (!ticketingUrlRaw) {
+    errors.push('TICKETING_SERVICE_URL is required.');
+  } else if (!ticketingServiceUrl) {
+    errors.push('TICKETING_SERVICE_URL must be a valid http:// or https:// URL.');
   }
 
   const port = parsePositiveInt(
@@ -247,7 +248,7 @@ export function validateEnv(rawEnv: Record<string, unknown>): AppEnvConfig {
     JWT_SECRET: jwtSecret,
     INTERNAL_SERVICE_KEY: internalServiceKey,
     IDENTITY_SERVICE_URL: identityServiceUrl!,
-    TICKETING_SERVICE_URL: ticketingServiceUrl,
+    TICKETING_SERVICE_URL: ticketingServiceUrl!,
     SERVICE_HTTP_TIMEOUT_MS: serviceHttpTimeoutMs,
     CORS_ORIGINS: corsOrigins,
     SWAGGER_ENABLED: swaggerEnabled,

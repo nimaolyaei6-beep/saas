@@ -1,10 +1,10 @@
 # پلتفرم SaaS مدیریت رویداد و فروش بلیت (Microservices Monorepo)
 
-این مخزن پیاده‌سازی Backend یک پلتفرم SaaS مدیریت رویداد و فروش بلیت بر پایه **معماری واقعی میکروسرویس (Microservices)** و **Database per Service** است. تا این مرحله دو میکروسرویس اول پیاده‌سازی شده‌اند:
+این مخزن پیاده‌سازی Backend یک پلتفرم SaaS مدیریت رویداد و فروش بلیت بر پایه **معماری واقعی میکروسرویس (Microservices)** و **Database per Service** است. تا این مرحله سه میکروسرویس اصلی پیاده‌سازی شده‌اند:
 
 1. **Identity & Tenant Service** *(پیاده‌سازی‌شده — پورت `3001`، دیتابیس `identity_db`)*
-2. **Event Management Service** *(پیاده‌سازی‌شده — Phase 2 — پورت `3002`، دیتابیس `event_db`)*
-3. Ticketing Service *(آینده — هنوز پیاده‌سازی نشده است)*
+2. **Event Management Service** *(پیاده‌سازی‌شده — پورت `3002`، دیتابیس `event_db`)*
+3. **Ticketing Service** *(پیاده‌سازی‌شده — پورت `3003`، دیتابیس `ticketing_db`)*
 4. Audience & Marketing Service *(آینده)*
 5. Notification Service *(آینده)*
 
@@ -18,7 +18,8 @@
 event-saas-backend/
 ├── apps/
 │   ├── identity-service/           # پورت 3001 — مالک انحصاری identity_db
-│   └── event-management-service/   # پورت 3002 — مالک انحصاری event_db
+│   ├── event-management-service/   # پورت 3002 — مالک انحصاری event_db
+│   └── ticketing-service/          # پورت 3003 — مالک انحصاری ticketing_db
 ├── packages/
 │   └── messaging-contracts/        # قرارداد مشترک RabbitMQ (exchange: saas.events, فیلد data)
 ├── docs/
@@ -42,27 +43,20 @@ event-saas-backend/
 
 ### Event Management Service (`event_db`، پورت `3002`)
 - **دقیقاً ۵ جدول اصلی:** `venues`، `seats`، `events`، `time_slots` و `sessions` (بدون هیچ Foreign Key بین‌سرویسی)
-- **سالن‌ها و صندلی‌ها (`venues` / `seats`):**
-  - تفکیک سالن‌های کاتالوگ سیستمی (`is_catalog = true, tenant_id = NULL` — فقط مدیریت‌شده توسط `PLATFORM_ADMIN`) و سالن‌های اختصاصی Tenant (`is_catalog = false, tenant_id NOT NULL`).
-  - ظرفیت سالن از تعداد صندلی‌ها مشتق می‌شود (فیلد ذخیره شده ندارد). ویرایش/آرشیو/جایگزینی صندلی در صورت وجود سانس `SCHEDULED` مسدود می‌شود.
-- **سانس‌ها (`time_slots`):**
-  - اسلات‌های پیش‌فرض غیرهمپوشان سیستمی با Seed ایدمپوتنت: `14:00–16:00`، `16:00–18:00`، `18:00–20:00` و `20:00–22:00`.
-  - محافظت در سطح PostgreSQL با قید `EXCLUDE USING gist` (`time_slots_no_active_overlap_excl`).
-- **رویدادها و جلسات (`events` / `sessions`):**
-  - هر Session رکورد مستقل با وضعیت مستقل خودش است (`SCHEDULED` / `CANCELLED` / `COMPLETED`).
-  - وضعیت تجمعی Event (`DRAFT` / `PUBLISHED` / `CANCELLED` / `COMPLETED`) از روی وضعیت همه Sessionهای آن محاسبه می‌شود:
-    - در صورت باقی ماندن حداقل یک `SCHEDULED` → `PUBLISHED`
-    - اگر هیچ `SCHEDULED` نمانده و همه `CANCELLED` باشند → `CANCELLED`
-    - اگر هیچ `SCHEDULED` نمانده و حداقل یک `COMPLETED` وجود داشته باشد → `COMPLETED`
-  - برای دریافت وضعیت مستقل هر Session از `GET /api/v1/tenants/:tenantId/events/:eventId/sessions` استفاده کنید.
-  - `ticketPrice` به‌صورت `BIGINT` ذخیره و در JSON به‌شکل رشته عددی (decimal string) برگردانده می‌شود.
-  - سیاست فعلی ایجاد Session جدید روی Event در وضعیت `PUBLISHED` حفظ شده است؛ اما ویرایش یا حذف Sessionهای غیر-`DRAFT` مسدود است.
-- **امنیت و احراز هویت زنده:**
-  - دسترسی عملیات‌های Tenant از طریق `POST /api/v1/internal/tenants/:tenantId/context` بررسی می‌شود (Fail-Closed با `503`).
-  - عملیات‌های `PLATFORM_ADMIN` روی کاتالوگ سالن و اسلات‌های زمانی در هر درخواست به‌صورت زنده از طریق `GET /api/v1/auth/me` سرویس Identity بررسی می‌شوند.
-- **محدوده Ticketing (پیاده‌سازی‌نشده):**
-  - جدول و APIهای `SessionSeats`، وضعیت‌های `AVAILABLE`/`HELD`/`SOLD`/`BLOCKED`، نگهداری موقت ۱۰ دقیقه‌ای، سفارش، پرداخت و استرداد وجه متعلق به **Ticketing Service** آینده است و در این سرویس پیاده‌سازی نشده‌اند.
-  - لغو Event در Event Management به‌معنای لغو رزرو یا بازپرداخت وجه در Ticketing نیست.
+- **سالن‌ها و صندلی‌ها (`venues` / `seats`):** تفکیک سالن‌های کاتالوگ سیستمی و سالن‌های اختصاصی Tenant؛ ظرفیت مشتق از `seats` است.
+- **سانس‌ها (`time_slots`):** اسلات‌های پیش‌فرض غیرهمپوشان با قید PostgreSQL `EXCLUDE USING gist`.
+- **رویدادها و جلسات (`events` / `sessions`):** وضعیت مستقل Session (`SCHEDULED`/`CANCELLED`/`COMPLETED`) و محاسبه وضعیت تجمعی Event با `computeEventAggregateStatus`.
+- **APIهای عمومی و داخلی:**
+  - عمومی: `GET /api/v1/public/events`، `GET /api/v1/public/events/:eventId`، `GET /api/v1/public/events/:eventId/sessions` (فقط `PUBLISHED` / `SCHEDULED`)
+  - داخلی: `GET /api/v1/internal/sessions/:sessionId/ticketing-context` با `x-internal-service-key`
+- **یکپارچه‌سازی با Ticketing:** همگام‌سازی موجودی هنگام `publishEvent` و `createSession` روی رویداد `PUBLISHED` (با بازنشستگی ایمن در صورت Rollback)، بستن فروش هنگام `cancelEvent` / `cancelSession` / `completeSession`، و بازنشستگی ایمن هنگام حذف Session پیش‌نویس. `TICKETING_SERVICE_URL` الزامی است.
+
+### Ticketing Service (`ticketing_db`، پورت `3003`)
+- **دقیقاً ۴ جدول اصلی:** `session_seats`، `orders`، `order_items` و `payments` (بدون جدول Outbox مجزا و بدون Foreign Key بین‌سرویسی)
+- **وضعیت صندلی سانس (`session_seats`):** صرفاً `AVAILABLE`، `RESERVED`، `SOLD` به همراه `reserved_order_id`، `reserved_until` و پرچم ماندگار `sales_closed`.
+- **سفارش (`orders`):** وضعیت‌های `PENDING_PAYMENT`، `PAID`، `PAYMENT_FAILED`، `EXPIRED` با زمان انقضای دقیقاً ۱۰ دقیقه بر اساس ساعت PostgreSQL.
+- **پرداخت (`payments`):** وضعیت‌های `PENDING`، `SUCCESS`، `FAILED`؛ ستون `order_id` غیر یکتا است (تاریخچه حفظ می‌شود و تلاش مجدد نیازمند سفارش جدید است). مبالغ به‌صورت `BIGINT` و رشته عددی دقیق ذخیره و ارسال می‌شوند.
+- **انتشار RabbitMQ (`OrderPaid` v1):** ستون‌های Outbox مستقیم روی جدول `payments` قرار دارند؛ پیام با `ConfirmChannel`، تحویل ماندگار و `amount` به‌صورت رشته عددی روی `saas.events` با Routing Key برابر `ticketing.order.paid.v1` منتشر می‌شود.
 
 ---
 
@@ -80,7 +74,8 @@ openssl rand -hex 32
 
 پورت‌ها و متغیرهای کلیدی:
 - **Identity:** `IDENTITY_PORT=3001`, `POSTGRES_PORT=5432`, `POSTGRES_DB=identity_db`, `IDENTITY_DATABASE_URL`, `JWT_SECRET`, `INTERNAL_SERVICE_KEY`
-- **Event Management:** `EVENT_MANAGEMENT_PORT=3002`, `EVENT_POSTGRES_PORT=5433` (هاست) / `5432` (کانتینر), `EVENT_POSTGRES_DB=event_db`, `EVENT_DATABASE_URL`, `IDENTITY_SERVICE_URL=http://localhost:3001` (داخل Docker: `http://identity-service:3001`), `SERVICE_HTTP_TIMEOUT_MS=5000`, `TICKETING_SERVICE_URL=` (اختیاری و خالی)
+- **Event Management:** `EVENT_MANAGEMENT_PORT=3002`, `EVENT_POSTGRES_PORT=5433` (هاست) / `5432` (کانتینر), `EVENT_POSTGRES_DB=event_db`, `EVENT_DATABASE_URL`, `IDENTITY_SERVICE_URL=http://localhost:3001`, `TICKETING_SERVICE_URL=http://localhost:3003`, `SERVICE_HTTP_TIMEOUT_MS=5000`
+- **Ticketing:** `TICKETING_PORT=3003`, `TICKETING_POSTGRES_PORT=5434` (هاست) / `5432` (کانتینر), `TICKETING_POSTGRES_DB=ticketing_db`, `TICKETING_DATABASE_URL`, `EVENT_MANAGEMENT_SERVICE_URL=http://localhost:3002`, `RABBITMQ_URL=amqp://...`
 
 ---
 
@@ -92,7 +87,7 @@ docker compose up -d --build
 
 # یا اجرای لوکال (توسعه)
 npm ci
-docker compose up -d identity-postgres event-postgres rabbitmq
+docker compose up -d identity-postgres event-postgres ticketing-postgres rabbitmq
 
 # Identity Service (پورت 3001 — npm run dev عمداً Identity را اجرا می‌کند)
 npm run prisma:generate
@@ -104,10 +99,16 @@ npm run dev
 npm run prisma:generate:event
 npm run prisma:migrate:deploy:event
 npm run dev:event
+
+# Ticketing Service (پورت 3003)
+npm run prisma:generate:ticketing
+npm run prisma:migrate:deploy:ticketing
+npm run dev:ticketing
 ```
 
 - Identity Health / Swagger: `http://localhost:3001/health` | `http://localhost:3001/docs`
 - Event Management Health / Swagger: `http://localhost:3002/health` | `http://localhost:3002/docs`
+- Ticketing Health / Swagger: `http://localhost:3003/health` | `http://localhost:3003/docs`
 - RabbitMQ Management UI: `http://localhost:15672`
 
 ---
@@ -115,16 +116,12 @@ npm run dev:event
 ## ۵. تست‌ها و بررسی‌های پروژه
 
 ```bash
-# بیلد و Typecheck
-npm run build:contracts
-npm run build
-npm run build:event
-npm run lint
-npm run lint:event
+# بیلد و Typecheck همه سرویس‌ها
+npm run build:all
+npm run typecheck:all
 
-# تست‌های واحد (بدون نیاز به دیتابیس)
-npm test
-npm run test:event
+# تست‌های واحد همه سرویس‌ها (بدون نیاز به دیتابیس)
+npm run test:all
 
 # تست‌های E2E سرویس Identity (فقط روی دیتابیس اختصاصی _test)
 IDENTITY_DATABASE_URL="postgresql://identity_app:PASSWORD@localhost:5432/identity_db_test?schema=public" \
@@ -137,6 +134,12 @@ EVENT_DATABASE_URL="postgresql://event_app:PASSWORD@localhost:5433/event_db_test
 npm run prisma:migrate:deploy:event && \
 EVENT_DATABASE_URL="postgresql://event_app:PASSWORD@localhost:5433/event_db_test?schema=public" \
 npm --workspace=@event-saas/event-management-service run test:integration
+
+# تست‌های یکپارچه‌سازی هم‌زمانی PostgreSQL سرویس Ticketing (فقط روی دیتابیس _test)
+TICKETING_DATABASE_URL="postgresql://ticketing_app:PASSWORD@localhost:5434/ticketing_db_test?schema=public" \
+npm run prisma:migrate:deploy:ticketing && \
+TICKETING_DATABASE_URL="postgresql://ticketing_app:PASSWORD@localhost:5434/ticketing_db_test?schema=public" \
+npm run test:integration:ticketing
 ```
 
 ---
@@ -146,4 +149,5 @@ npm --workspace=@event-saas/event-management-service run test:integration
 - [معماری میکروسرویس و الگوی قفل‌گذاری](./docs/architecture.md)
 - [قرارداد پیام‌رسانی RabbitMQ](./docs/rabbitmq-contract.md)
 - [مستندات سرویس Event Management](./apps/event-management-service/README.md)
+- [مستندات سرویس Ticketing](./apps/ticketing-service/README.md)
 - [مستندات پکیج قراردادها](./packages/messaging-contracts/README.md)

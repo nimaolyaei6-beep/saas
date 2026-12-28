@@ -11,6 +11,7 @@ import { EventsModule } from './events/events.module.js';
 import { HealthModule } from './health/health.module.js';
 import { IdentityClientModule } from './identity-client/identity-client.module.js';
 import { SessionsModule } from './sessions/sessions.module.js';
+import { TicketingClientModule } from './ticketing-client/ticketing-client.module.js';
 import { TimeSlotsModule } from './time-slots/time-slots.module.js';
 import { VenuesModule } from './venues/venues.module.js';
 
@@ -24,6 +25,7 @@ import { VenuesModule } from './venues/venues.module.js';
     }),
     DatabaseModule,
     IdentityClientModule,
+    TicketingClientModule,
     AuthModule,
     HealthModule,
     VenuesModule,
