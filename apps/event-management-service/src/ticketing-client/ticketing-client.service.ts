@@ -105,6 +105,7 @@ export class TicketingClientService {
    */
   async syncSessionInventory(
     sessions: TicketingSessionInventoryPayload[],
+    options?: { shouldContinue?: () => boolean },
   ): Promise<SyncSessionInventoryResult> {
     if (sessions.length === 0) {
       return { sessions: [], batchCount: 0 };
@@ -128,6 +129,13 @@ export class TicketingClientService {
 
     const aggregated: SyncSessionInventoryItemResult[] = [];
     for (let i = 0; i < batches.length; i += 1) {
+      if (options?.shouldContinue && !options.shouldContinue()) {
+        throw new AppException(
+          ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
+          'Lifecycle lease ownership was lost before initiating the next inventory sync batch',
+          HttpStatus.CONFLICT,
+        );
+      }
       const batch = batches[i];
       const expectedIds = new Set(batch.map((item) => item.sessionId));
       const data = await this.sendInternalRequest(
@@ -196,6 +204,7 @@ export class TicketingClientService {
   async closeSessionSales(
     sessions: TicketingCloseSalesSessionPayload[],
     reason: string,
+    options?: { shouldContinue?: () => boolean },
   ): Promise<CloseSessionSalesResult> {
     if (sessions.length === 0) {
       return {
@@ -233,6 +242,13 @@ export class TicketingClientService {
     let failedPendingPayments = 0;
 
     for (let i = 0; i < batches.length; i += 1) {
+      if (options?.shouldContinue && !options.shouldContinue()) {
+        throw new AppException(
+          ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
+          'Lifecycle lease ownership was lost before initiating the next sales closure batch',
+          HttpStatus.CONFLICT,
+        );
+      }
       const batch = batches[i];
       const expectedIds = new Set(batch.map((item) => item.sessionId));
       const data = await this.sendInternalRequest(

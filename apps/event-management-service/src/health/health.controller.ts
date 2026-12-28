@@ -43,6 +43,10 @@ export class HealthController {
       if (databaseName) {
         body.databaseName = databaseName;
       }
+      const databaseClusterId = await this.prisma.getDatabaseClusterId();
+      if (databaseClusterId) {
+        body.databaseClusterId = databaseClusterId;
+      }
     }
 
     res.status(statusCode).json(body);

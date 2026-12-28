@@ -144,18 +144,28 @@ export function validateSeedEnv(
   };
 }
 
-async function seedPlatformAdmin(
+export async function seedPlatformAdmin(
   prisma: PrismaClient,
   admin: ValidatedSeedConfig['admin'],
 ): Promise<void> {
   const existing = await prisma.user.findUnique({
     where: { phone: admin.phone },
-    select: { id: true, systemRole: true },
+    select: { id: true, systemRole: true, status: true },
   });
 
   if (existing) {
+    if (existing.systemRole !== SystemRole.PLATFORM_ADMIN) {
+      throw new Error(
+        `A non-admin user (role="${existing.systemRole}") already exists with the configured PLATFORM_ADMIN_PHONE. Refusing to auto-promote or silently skip; resolve this account conflict deliberately or configure a different phone number.`,
+      );
+    }
+    if (existing.status !== UserStatus.ACTIVE) {
+      throw new Error(
+        `Existing PLATFORM_ADMIN account with configured phone has status "${existing.status}" (expected "ACTIVE"). Refusing to report seed success; reactivate or replace the administrator account deliberately.`,
+      );
+    }
     // Idempotent: never overwrite an existing administrator password during repeated seed runs.
-    console.log('[seed] PLATFORM_ADMIN user with configured phone already exists; skipping password update.');
+    console.log('[seed] Active PLATFORM_ADMIN user with configured phone already exists; skipping password update.');
     return;
   }
 
@@ -180,18 +190,23 @@ async function seedPlatformAdmin(
   console.log('[seed] Created PLATFORM_ADMIN account successfully.');
 }
 
-async function seedPlans(
+export async function seedPlans(
   prisma: PrismaClient,
   plans: readonly ValidatedSeedPlan[],
 ): Promise<void> {
   for (const plan of plans) {
     const existing = await prisma.plan.findUnique({
       where: { name: plan.name },
-      select: { id: true },
+      select: { id: true, status: true },
     });
 
     if (existing) {
-      console.log(`[seed] Plan "${plan.name}" already exists; skipping.`);
+      if (existing.status !== PlanStatus.ACTIVE) {
+        throw new Error(
+          `Existing plan "${plan.name}" has status "${existing.status}" (expected "ACTIVE"). Refusing to silently skip or modify existing business configuration; review plan status deliberately.`,
+        );
+      }
+      console.log(`[seed] Active plan "${plan.name}" already exists; skipping.`);
       continue;
     }
 

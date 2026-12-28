@@ -386,4 +386,257 @@ describe('OrderPaidPublisherService', () => {
     const updateCall = (updateManyMock.mock.calls[0] as unknown as [{ data: Record<string, unknown> }])[0];
     expect(updateCall.data.orderPaidLastError).toContain('Timed out waiting for RabbitMQ publisher confirm');
   });
+
+  it('keeps leases renewed for queued payments waiting behind a slow earlier payment', async () => {
+    const PAYMENT_ROW_2 = {
+      ...PAYMENT_ROW,
+      payment_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      order_paid_message_id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+    };
+    const updateManyMock = jest.fn(async () => ({ count: 1 }));
+    const renewedIds: string[] = [];
+    let releaseFirst!: () => void;
+
+    const prisma = {
+      $transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) =>
+        cb({
+          $queryRaw: jest.fn(async () => [PAYMENT_ROW, PAYMENT_ROW_2]),
+          $executeRaw: jest.fn(async () => 2),
+        }),
+      ),
+      $executeRaw: jest.fn(async () => 1),
+      payment: { updateMany: updateManyMock },
+    } as unknown as PrismaService;
+    const publisher = new OrderPaidPublisherService(
+      prisma,
+      {} as unknown as ConfigService<AppEnvConfig, true>,
+    );
+    jest.spyOn(publisher, 'renewClaimLease').mockImplementation(async (paymentId) => {
+      renewedIds.push(paymentId);
+      if (renewedIds.includes(PAYMENT_ROW_2.payment_id) && releaseFirst) {
+        releaseFirst();
+      }
+      return true;
+    });
+
+    let callIdx = 0;
+    const channel = makeFakeChannel((_opts, cb) => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        releaseFirst = () => cb(null);
+      } else {
+        cb(null);
+      }
+    });
+    jest
+      .spyOn(publisher as unknown as { ensureConfirmChannel: () => Promise<ConfirmChannel> }, 'ensureConfirmChannel')
+      .mockResolvedValue(channel);
+
+    const summary = await publisher.publishPendingBatch(20, {
+      leaseSeconds: 60,
+      leaseRenewIntervalMs: 15,
+      confirmTimeoutMs: 5_000,
+    });
+
+    expect(summary).toEqual({ claimed: 2, published: 2, failed: 0 });
+    expect(renewedIds).toContain(PAYMENT_ROW.payment_id);
+    expect(renewedIds).toContain(PAYMENT_ROW_2.payment_id);
+  });
+
+  it('skips publishing a queued payment and skips finalizing an in-flight payment once renewClaimLease returns false', async () => {
+    const PAYMENT_ROW_2 = {
+      ...PAYMENT_ROW,
+      payment_id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+      order_paid_message_id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+    };
+    const updateManyMock = jest.fn(async () => ({ count: 1 }));
+    let releaseFirst!: () => void;
+
+    const prisma = {
+      $transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) =>
+        cb({
+          $queryRaw: jest.fn(async () => [PAYMENT_ROW, PAYMENT_ROW_2]),
+          $executeRaw: jest.fn(async () => 2),
+        }),
+      ),
+      $executeRaw: jest.fn(async () => 1),
+      payment: { updateMany: updateManyMock },
+    } as unknown as PrismaService;
+    const publisher = new OrderPaidPublisherService(
+      prisma,
+      {} as unknown as ConfigService<AppEnvConfig, true>,
+    );
+    jest.spyOn(publisher, 'renewClaimLease').mockImplementation(async () => {
+      if (releaseFirst) {
+        setTimeout(() => releaseFirst(), 20);
+      }
+      return false;
+    });
+
+    const publishedIds: string[] = [];
+    const channel = makeFakeChannel((opts, cb) => {
+      publishedIds.push(opts.messageId ?? '');
+      releaseFirst = () => cb(null);
+    });
+    jest
+      .spyOn(publisher as unknown as { ensureConfirmChannel: () => Promise<ConfirmChannel> }, 'ensureConfirmChannel')
+      .mockResolvedValue(channel);
+
+    const summary = await publisher.publishPendingBatch(20, {
+      leaseSeconds: 60,
+      leaseRenewIntervalMs: 10,
+      confirmTimeoutMs: 5_000,
+    });
+
+    // Neither lost payment should be finalized, and payment 2 must NEVER start publishing.
+    expect(summary).toEqual({ claimed: 2, published: 0, failed: 0 });
+    expect(publishedIds).toEqual([PAYMENT_ROW.order_paid_message_id]);
+    expect(updateManyMock).not.toHaveBeenCalled();
+  });
+
+  it('prevents overlapping publishPendingBatch executions when @Interval races a post-commit nudge', async () => {
+    let activeClaims = 0;
+    let maxConcurrentClaims = 0;
+    let txCount = 0;
+    const updateManyMock = jest.fn(async () => ({ count: 1 }));
+
+    const prisma = {
+      $transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) => {
+        activeClaims += 1;
+        maxConcurrentClaims = Math.max(maxConcurrentClaims, activeClaims);
+        txCount += 1;
+        const rows = txCount === 1 ? [PAYMENT_ROW] : [];
+        try {
+          await new Promise((r) => setTimeout(r, 25));
+          return await cb({
+            $queryRaw: jest.fn(async () => rows),
+            $executeRaw: jest.fn(async () => rows.length),
+          });
+        } finally {
+          activeClaims -= 1;
+        }
+      }),
+      $executeRaw: jest.fn(async () => 1),
+      payment: { updateMany: updateManyMock },
+    } as unknown as PrismaService;
+    const publisher = new OrderPaidPublisherService(
+      prisma,
+      {} as unknown as ConfigService<AppEnvConfig, true>,
+    );
+
+    const channel = makeFakeChannel((_opts, cb) => {
+      setTimeout(() => cb(null), 30);
+    });
+    jest
+      .spyOn(publisher as unknown as { ensureConfirmChannel: () => Promise<ConfirmChannel> }, 'ensureConfirmChannel')
+      .mockResolvedValue(channel);
+
+    const [nudgeA, tickB, nudgeC] = await Promise.all([
+      publisher.publishPendingBatch(10, { leaseRenewIntervalMs: 0 }),
+      publisher.handleScheduledPublish().then(() => 'tick-done'),
+      publisher.publishPendingBatch(10, { leaseRenewIntervalMs: 0 }),
+    ]);
+
+    expect(maxConcurrentClaims).toBe(1);
+    expect(tickB).toBe('tick-done');
+    expect(nudgeA).toEqual({ claimed: 1, published: 1, failed: 0 });
+    expect(nudgeC).toEqual(nudgeA);
+    expect(updateManyMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('shares a single ensureConfirmChannel initialization across concurrent callers and recovers after failure', async () => {
+    const publisher = new OrderPaidPublisherService(
+      {} as unknown as PrismaService,
+      {} as unknown as ConfigService<AppEnvConfig, true>,
+    );
+    const channel1 = makeFakeChannel((_opts, cb) => cb(null));
+    let attempts = 0;
+
+    const initSpy = jest
+      .spyOn(
+        publisher as unknown as { initializeConfirmChannel: () => Promise<ConfirmChannel> },
+        'initializeConfirmChannel',
+      )
+      .mockImplementation(async () => {
+        attempts += 1;
+        await new Promise((r) => setTimeout(r, 25));
+        if (attempts === 1) {
+          throw new Error('broker temporarily unreachable');
+        }
+        (publisher as unknown as { channel: ConfirmChannel }).channel = channel1;
+        return channel1;
+      });
+
+    const firstWave = await Promise.allSettled([
+      (publisher as unknown as { ensureConfirmChannel: () => Promise<ConfirmChannel> }).ensureConfirmChannel(),
+      (publisher as unknown as { ensureConfirmChannel: () => Promise<ConfirmChannel> }).ensureConfirmChannel(),
+      (publisher as unknown as { ensureConfirmChannel: () => Promise<ConfirmChannel> }).ensureConfirmChannel(),
+    ]);
+    expect(initSpy).toHaveBeenCalledTimes(1);
+    expect(firstWave.every((r) => r.status === 'rejected')).toBe(true);
+
+    const secondWave = await Promise.all([
+      (publisher as unknown as { ensureConfirmChannel: () => Promise<ConfirmChannel> }).ensureConfirmChannel(),
+      (publisher as unknown as { ensureConfirmChannel: () => Promise<ConfirmChannel> }).ensureConfirmChannel(),
+    ]);
+    expect(initSpy).toHaveBeenCalledTimes(2);
+    expect(secondWave[0]).toBe(channel1);
+    expect(secondWave[1]).toBe(channel1);
+  });
+
+  it('never lets an older channel reset or close a newer active channel or reject its confirms', async () => {
+    const publisher = new OrderPaidPublisherService(
+      {} as unknown as PrismaService,
+      {} as unknown as ConfigService<AppEnvConfig, true>,
+    );
+    const oldChannel = makeFakeChannel(() => undefined);
+    const newChannel = makeFakeChannel(() => undefined);
+    const newCloseSpy = jest.spyOn(newChannel, 'close');
+
+    (publisher as unknown as { channel: ConfirmChannel }).channel = newChannel;
+
+    const oldPromise = (
+      publisher as unknown as {
+        publishMandatoryWithConfirm: (c: ConfirmChannel, m: unknown, t: number) => Promise<void>;
+      }
+    ).publishMandatoryWithConfirm(
+      oldChannel,
+      baseService.buildEnvelope({
+        ...PAYMENT_ROW,
+        order_paid_message_id: '12121212-1212-4121-8121-121212121212',
+      }),
+      5_000,
+    );
+
+    const newPromise = (
+      publisher as unknown as {
+        publishMandatoryWithConfirm: (c: ConfirmChannel, m: unknown, t: number) => Promise<void>;
+      }
+    ).publishMandatoryWithConfirm(
+      newChannel,
+      baseService.buildEnvelope({
+        ...PAYMENT_ROW,
+        order_paid_message_id: '34343434-3434-4343-8343-343434343434',
+      }),
+      5_000,
+    );
+
+    await (
+      publisher as unknown as {
+        resetBrokerHandles: (r?: Error, expected?: ConfirmChannel) => Promise<void>;
+      }
+    ).resetBrokerHandles(new Error('old channel failed'), oldChannel);
+
+    await expect(oldPromise).rejects.toThrow('old channel failed');
+    expect((publisher as unknown as { channel: ConfirmChannel | null }).channel).toBe(newChannel);
+    expect(newCloseSpy).not.toHaveBeenCalled();
+
+    // Clean up newPromise via full reset (simulating shutdown)
+    await (
+      publisher as unknown as {
+        resetBrokerHandles: (r?: Error) => Promise<void>;
+      }
+    ).resetBrokerHandles(new Error('shutdown'));
+    await expect(newPromise).rejects.toThrow('shutdown');
+  });
 });

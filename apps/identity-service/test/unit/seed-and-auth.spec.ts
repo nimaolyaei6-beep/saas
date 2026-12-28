@@ -1,7 +1,10 @@
-import { UnauthorizedException } from '@nestjs/common';
+import { jest } from '@jest/globals';
+import { HttpStatus, type ExecutionContext } from '@nestjs/common';
 import type { ConfigService } from '@nestjs/config';
-import type { ExecutionContext } from '@nestjs/common';
-import { validateSeedEnv } from '../../prisma/seed.js';
+import type { PrismaClient } from '../../generated/prisma/client.js';
+import { seedPlans, seedPlatformAdmin, validateSeedEnv } from '../../prisma/seed.js';
+import { ERROR_CODES } from '../../src/common/constants/error-codes.js';
+import { AppException } from '../../src/common/exceptions/app.exception.js';
 import { InternalServiceKeyGuard } from '../../src/internal/guards/internal-service-key.guard.js';
 import type { AppEnvConfig } from '../../src/config/env.validation.js';
 
@@ -56,7 +59,105 @@ describe('Identity seed validation and internal auth guard', () => {
     ).toThrow(/SEED_PLAN_PRO_MAX_ACTIVE_EVENTS/);
   });
 
-  it('verifies InternalServiceKeyGuard rejects missing or invalid keys and accepts exact match', () => {
+  it('rejects regular USER or suspended PLATFORM_ADMIN during seedPlatformAdmin and stays idempotent for ACTIVE admin', async () => {
+    const admin = {
+      fullName: 'Platform Admin',
+      phone: '+989120000000',
+      password: 'StrongAdminPassword!123',
+    };
+
+    const userUpdate = jest.fn();
+    const userCreate = jest.fn();
+
+    await expect(
+      seedPlatformAdmin(
+        {
+          user: {
+            findUnique: jest.fn(async () => ({ id: 'u1', systemRole: 'USER', status: 'ACTIVE' })),
+            update: userUpdate,
+            create: userCreate,
+          },
+        } as unknown as PrismaClient,
+        admin,
+      ),
+    ).rejects.toThrow(/non-admin user.*Refusing to auto-promote/i);
+
+    await expect(
+      seedPlatformAdmin(
+        {
+          user: {
+            findUnique: jest.fn(async () => ({
+              id: 'u2',
+              systemRole: 'PLATFORM_ADMIN',
+              status: 'SUSPENDED',
+            })),
+            update: userUpdate,
+            create: userCreate,
+          },
+        } as unknown as PrismaClient,
+        admin,
+      ),
+    ).rejects.toThrow(/SUSPENDED/i);
+
+    await expect(
+      seedPlatformAdmin(
+        {
+          user: {
+            findUnique: jest.fn(async () => ({
+              id: 'u3',
+              systemRole: 'PLATFORM_ADMIN',
+              status: 'ACTIVE',
+            })),
+            update: userUpdate,
+            create: userCreate,
+          },
+        } as unknown as PrismaClient,
+        admin,
+      ),
+    ).resolves.toBeUndefined();
+
+    expect(userUpdate).not.toHaveBeenCalled();
+    expect(userCreate).not.toHaveBeenCalled();
+  });
+
+  it('rejects inactive existing Basic plan in seedPlans and idempotently skips active plan', async () => {
+    const planCreate = jest.fn();
+    const planUpdate = jest.fn();
+    const plans = [
+      { name: 'Basic', price: 100000, maxActiveEvents: 5, maxCampaignsPerMonth: 10 },
+    ];
+
+    await expect(
+      seedPlans(
+        {
+          plan: {
+            findUnique: jest.fn(async () => ({ id: 'p1', status: 'INACTIVE' })),
+            create: planCreate,
+            update: planUpdate,
+          },
+        } as unknown as PrismaClient,
+        plans,
+      ),
+    ).rejects.toThrow(/Basic.*INACTIVE/i);
+
+    await expect(
+      seedPlans(
+        {
+          plan: {
+            findUnique: jest.fn(async () => ({ id: 'p1', status: 'ACTIVE' })),
+            create: planCreate,
+            update: planUpdate,
+          },
+        } as unknown as PrismaClient,
+        plans,
+      ),
+    ).resolves.toBeUndefined();
+
+    expect(planCreate).not.toHaveBeenCalled();
+    expect(planUpdate).not.toHaveBeenCalled();
+  });
+
+  it('verifies InternalServiceKeyGuard throws AppException(401) for missing/invalid keys and accepts exact match', () => {
     const guard = new InternalServiceKeyGuard({
       get: () => 'ab7f8e9d0c1b2a3f4e5d6c7b8a9f0e1d',
     } as unknown as ConfigService<AppEnvConfig, true>);
@@ -70,8 +171,20 @@ describe('Identity seed validation and internal auth guard', () => {
         }),
       }) as unknown as ExecutionContext;
 
-    expect(() => guard.canActivate(makeCtx())).toThrow(UnauthorizedException);
-    expect(() => guard.canActivate(makeCtx('wrong-key'))).toThrow(UnauthorizedException);
+    for (const ctx of [makeCtx(), makeCtx('wrong-key')]) {
+      let caught: unknown;
+      try {
+        guard.canActivate(ctx);
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(AppException);
+      expect(caught).toMatchObject({
+        status: HttpStatus.UNAUTHORIZED,
+        code: ERROR_CODES.INVALID_INTERNAL_SERVICE_KEY,
+      });
+    }
+
     expect(guard.canActivate(makeCtx('ab7f8e9d0c1b2a3f4e5d6c7b8a9f0e1d'))).toBe(true);
   });
 });

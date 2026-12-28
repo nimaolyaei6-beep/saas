@@ -8,9 +8,12 @@ FROM node:26-bookworm-slim AS builder
 
 WORKDIR /app
 
-# Copy workspace manifests first for deterministic dependency caching
+# Copy all workspace manifests first so npm ci can validate the full workspace graph
 COPY package.json package-lock.json tsconfig.base.json ./
+COPY packages/messaging-contracts/package.json packages/messaging-contracts/
+COPY apps/identity-service/package.json apps/identity-service/
 COPY apps/event-management-service/package.json apps/event-management-service/
+COPY apps/ticketing-service/package.json apps/ticketing-service/
 
 # Install exact lockfile-pinned dependencies (including local Prisma 7 CLI)
 RUN npm ci --workspace=@event-saas/event-management-service --include-workspace-root

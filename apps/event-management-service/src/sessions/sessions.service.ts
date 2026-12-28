@@ -826,15 +826,26 @@ export class SessionsService {
     sessionId: string,
     claimToken: string,
     expectedOp: SessionPendingOperation,
-  ): { stop: () => Promise<void> } {
+    intervalMs = LIFECYCLE_LEASE_RENEW_INTERVAL_MS,
+  ): { stop: () => Promise<void>; isOwnershipLost: () => boolean } {
     let stopped = false;
+    let ownershipLost = false;
     let inFlight: Promise<void> | null = null;
     const timer = setInterval(() => {
-      if (stopped || inFlight) {
+      if (stopped || ownershipLost || inFlight) {
         return;
       }
       inFlight = this.renewSessionClaimLease(sessionId, claimToken, expectedOp)
-        .then(() => undefined)
+        .then((renewed) => {
+          if (!renewed) {
+            ownershipLost = true;
+            stopped = true;
+            clearInterval(timer);
+            this.logger.warn(
+              `Session ${sessionId} (${expectedOp}) lease renewal returned false; claim ownership lost.`,
+            );
+          }
+        })
         .catch((error: unknown) => {
           this.logger.warn(
             `Session ${sessionId} lease renewal failed: ${sanitizeErrorMessage(error)}`,
@@ -843,10 +854,11 @@ export class SessionsService {
         .finally(() => {
           inFlight = null;
         });
-    }, LIFECYCLE_LEASE_RENEW_INTERVAL_MS);
+    }, intervalMs);
     timer.unref?.();
 
     return {
+      isOwnershipLost: () => ownershipLost,
       stop: async () => {
         stopped = true;
         clearInterval(timer);
@@ -870,15 +882,36 @@ export class SessionsService {
       'INIT_INVENTORY',
     );
     try {
-      const syncResult = await this.ticketingClient.syncSessionInventory([
-        { sessionId, seats },
-      ]);
+      const syncResult = await this.ticketingClient.syncSessionInventory(
+        [{ sessionId, seats }],
+        { shouldContinue: () => !heartbeat.isOwnershipLost() },
+      );
+      if (heartbeat.isOwnershipLost()) {
+        throw new AppException(
+          ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
+          'Session inventory initialization lease ownership was lost while syncing',
+          HttpStatus.CONFLICT,
+        );
+      }
       this.ticketingClient.assertAllSessionsSynced([sessionId], syncResult);
     } catch (error) {
-      await this.recordSessionPendingFailure(sessionId, 'INIT_INVENTORY', claimToken, error);
+      if (
+        !heartbeat.isOwnershipLost() &&
+        !(error instanceof AppException && error.code === ERROR_CODES.LIFECYCLE_OPERATION_PENDING)
+      ) {
+        await this.recordSessionPendingFailure(sessionId, 'INIT_INVENTORY', claimToken, error);
+      }
       throw error;
     } finally {
       await heartbeat.stop();
+    }
+
+    if (heartbeat.isOwnershipLost()) {
+      throw new AppException(
+        ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
+        'Session inventory initialization could not be finalized because lease ownership was lost',
+        HttpStatus.CONFLICT,
+      );
     }
 
     try {
@@ -931,12 +964,33 @@ export class SessionsService {
       await this.ticketingClient.closeSessionSales(
         [{ sessionId, seats: seatsSnapshot }],
         closeReason,
+        { shouldContinue: () => !heartbeat.isOwnershipLost() },
       );
+      if (heartbeat.isOwnershipLost()) {
+        throw new AppException(
+          ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
+          `Session "${targetOp}" lease ownership was lost while closing sales`,
+          HttpStatus.CONFLICT,
+        );
+      }
     } catch (error) {
-      await this.recordSessionPendingFailure(sessionId, targetOp, claimToken, error);
+      if (
+        !heartbeat.isOwnershipLost() &&
+        !(error instanceof AppException && error.code === ERROR_CODES.LIFECYCLE_OPERATION_PENDING)
+      ) {
+        await this.recordSessionPendingFailure(sessionId, targetOp, claimToken, error);
+      }
       throw error;
     } finally {
       await heartbeat.stop();
+    }
+
+    if (heartbeat.isOwnershipLost()) {
+      throw new AppException(
+        ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
+        `Session "${targetOp}" could not be finalized because lease ownership was lost`,
+        HttpStatus.CONFLICT,
+      );
     }
 
     try {

@@ -1,6 +1,7 @@
 import { jest } from '@jest/globals';
 import { HttpStatus } from '@nestjs/common';
 import type { ConfigService } from '@nestjs/config';
+import type { VerifiedTenantContext } from '../../src/auth/jwt.types.js';
 import { ERROR_CODES } from '../../src/common/constants/error-codes.js';
 import type { AppEnvConfig } from '../../src/config/env.validation.js';
 import type { PrismaService } from '../../src/database/prisma.service.js';
@@ -17,12 +18,14 @@ const VENUE_ID = '55555555-5555-4555-8555-555555555555';
 const SLOT_ID = '66666666-6666-4666-8666-666666666666';
 const SEAT_ID = '77777777-7777-4777-8777-777777777777';
 
-const activeContext = {
+const activeContext: VerifiedTenantContext = {
   tenantId: TENANT_ID,
-  membershipRole: 'OWNER' as const,
-  subscriptionId: 'sub-1',
-  subscriptionStatus: 'ACTIVE' as const,
-  subscriptionEndsAt: new Date(Date.now() + 86_400_000).toISOString(),
+  tenantStatus: 'ACTIVE',
+  isMember: true,
+  memberRole: 'OWNER',
+  subscriptionStatus: 'ACTIVE',
+  startsAt: new Date(Date.now() - 86_400_000).toISOString(),
+  endsAt: new Date(Date.now() + 86_400_000).toISOString(),
   planId: 'plan-1',
   planName: 'Basic',
   maxActiveEvents: 5,
@@ -351,5 +354,188 @@ describe('Event Management saga fencing & strict client checks', () => {
         }),
       }),
     );
+  });
+
+  it('stops heartbeats, marks ownership lost, and refuses finalization when renewEventClaimLease or renewSessionClaimLease returns false', async () => {
+    const eventRenewMock = jest.fn(async () => 0);
+    const eventTxMock = jest.fn();
+    const eventsService = new EventsService(
+      { $executeRaw: eventRenewMock, $transaction: eventTxMock } as unknown as PrismaService,
+      {
+        syncSessionInventory: jest.fn(async (_payload: unknown, opts?: { shouldContinue?: () => boolean }) => {
+          await new Promise((r) => setTimeout(r, 40));
+          expect(opts?.shouldContinue?.()).toBe(false);
+          return {
+            sessions: [{ sessionId: SESSION_ID, status: 'SYNCED', inserted: 1, updated: 0, deleted: 0, preserved: 0 }],
+            batchCount: 1,
+          };
+        }),
+        assertAllSessionsSynced: jest.fn(),
+        closeSessionSales: jest.fn(async (_payload: unknown, _reason: string, opts?: { shouldContinue?: () => boolean }) => {
+          await new Promise((r) => setTimeout(r, 40));
+          expect(opts?.shouldContinue?.()).toBe(false);
+          return makeClosePayload([SESSION_ID]);
+        }),
+      } as unknown as TicketingClientService,
+    );
+
+    const origEventHb = (eventsService as unknown as {
+      startEventLeaseHeartbeat: (id: string, tok: string, op: 'PUBLISH' | 'CANCEL', ms?: number) => unknown;
+    }).startEventLeaseHeartbeat.bind(eventsService);
+    jest
+      .spyOn(
+        eventsService as unknown as {
+          startEventLeaseHeartbeat: (id: string, tok: string, op: 'PUBLISH' | 'CANCEL', ms?: number) => unknown;
+        },
+        'startEventLeaseHeartbeat',
+      )
+      .mockImplementation((id, tok, op) => origEventHb(id, tok, op, 10));
+
+    await expect(
+      (eventsService as unknown as {
+        executeAndFinalizePublish: (
+          tenantId: string,
+          eventId: string,
+          claimToken: string,
+          payload: Array<{ sessionId: string; seats: Array<{ seatId: string; rowLabel: string; seatNumber: number }> }>,
+          expectedIds: string[],
+        ) => Promise<unknown>;
+      }).executeAndFinalizePublish(
+        TENANT_ID,
+        EVENT_ID,
+        'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+        [{ sessionId: SESSION_ID, seats: [{ seatId: SEAT_ID, rowLabel: 'A', seatNumber: 1 }] }],
+        [SESSION_ID],
+      ),
+    ).rejects.toMatchObject({
+      status: HttpStatus.CONFLICT,
+      code: ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
+    });
+
+    await expect(
+      (eventsService as unknown as {
+        executeAndFinalizeCancel: (
+          tenantId: string,
+          eventId: string,
+          claimToken: string,
+          payload: Array<{ sessionId: string; seats: Array<{ seatId: string; rowLabel: string; seatNumber: number }> }>,
+        ) => Promise<unknown>;
+      }).executeAndFinalizeCancel(
+        TENANT_ID,
+        EVENT_ID,
+        'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+        [{ sessionId: SESSION_ID, seats: [{ seatId: SEAT_ID, rowLabel: 'A', seatNumber: 1 }] }],
+      ),
+    ).rejects.toMatchObject({
+      status: HttpStatus.CONFLICT,
+      code: ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
+    });
+    expect(eventTxMock).not.toHaveBeenCalled();
+
+    const sessionRenewMock = jest.fn(async () => 0);
+    const sessionTxMock = jest.fn();
+    const sessionsService = new SessionsService(
+      { $executeRaw: sessionRenewMock, $transaction: sessionTxMock } as unknown as PrismaService,
+      {
+        syncSessionInventory: jest.fn(async (_payload: unknown, opts?: { shouldContinue?: () => boolean }) => {
+          await new Promise((r) => setTimeout(r, 40));
+          expect(opts?.shouldContinue?.()).toBe(false);
+          return {
+            sessions: [{ sessionId: SESSION_ID, status: 'SYNCED', inserted: 1, updated: 0, deleted: 0, preserved: 0 }],
+            batchCount: 1,
+          };
+        }),
+        assertAllSessionsSynced: jest.fn(),
+        closeSessionSales: jest.fn(async (_payload: unknown, _reason: string, opts?: { shouldContinue?: () => boolean }) => {
+          await new Promise((r) => setTimeout(r, 40));
+          expect(opts?.shouldContinue?.()).toBe(false);
+          return makeClosePayload([SESSION_ID]);
+        }),
+      } as unknown as TicketingClientService,
+    );
+
+    const origSessionHb = (sessionsService as unknown as {
+      startSessionLeaseHeartbeat: (id: string, tok: string, op: 'INIT_INVENTORY' | 'CANCEL' | 'COMPLETE', ms?: number) => unknown;
+    }).startSessionLeaseHeartbeat.bind(sessionsService);
+    jest
+      .spyOn(
+        sessionsService as unknown as {
+          startSessionLeaseHeartbeat: (id: string, tok: string, op: 'INIT_INVENTORY' | 'CANCEL' | 'COMPLETE', ms?: number) => unknown;
+        },
+        'startSessionLeaseHeartbeat',
+      )
+      .mockImplementation((id, tok, op) => origSessionHb(id, tok, op, 10));
+
+    for (const fn of [
+      () =>
+        (sessionsService as unknown as {
+          executeAndFinalizeInitInventory: (t: string, e: string, s: string, c: string, seats: unknown[]) => Promise<unknown>;
+        }).executeAndFinalizeInitInventory(TENANT_ID, EVENT_ID, SESSION_ID, 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', []),
+      () =>
+        (sessionsService as unknown as {
+          executeAndFinalizeSessionTransition: (t: string, e: string, s: string, c: string, st: 'CANCELLED' | 'COMPLETED', seats: unknown[]) => Promise<unknown>;
+        }).executeAndFinalizeSessionTransition(TENANT_ID, EVENT_ID, SESSION_ID, 'dddddddd-dddd-4ddd-8ddd-dddddddddddd', 'CANCELLED', []),
+      () =>
+        (sessionsService as unknown as {
+          executeAndFinalizeSessionTransition: (t: string, e: string, s: string, c: string, st: 'CANCELLED' | 'COMPLETED', seats: unknown[]) => Promise<unknown>;
+        }).executeAndFinalizeSessionTransition(TENANT_ID, EVENT_ID, SESSION_ID, 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee', 'COMPLETED', []),
+    ]) {
+      await expect(fn()).rejects.toMatchObject({
+        status: HttpStatus.CONFLICT,
+        code: ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
+      });
+    }
+    expect(sessionTxMock).not.toHaveBeenCalled();
+  });
+
+  it('prevents TicketingClientService from starting a second HTTP batch once shouldContinue returns false', async () => {
+    const fetchSpy = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        success: true,
+        data: {
+          sessions: Array.from({ length: 200 }, (_, i) => ({
+            sessionId: `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`,
+            status: 'SYNCED',
+            inserted: 1,
+            updated: 0,
+            deleted: 0,
+            preserved: 0,
+          })),
+        },
+      }),
+    } as Response);
+
+    try {
+      const client = new TicketingClientService({
+        get: (key: string) =>
+          key === 'TICKETING_SERVICE_URL'
+            ? 'http://127.0.0.1:3003'
+            : key === 'INTERNAL_SERVICE_KEY'
+              ? 'test-key-1234567890'
+              : 5_000,
+      } as unknown as ConfigService<AppEnvConfig, true>);
+
+      const sessions = Array.from({ length: 201 }, (_, i) => ({
+        sessionId: `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`,
+        seats: [{ seatId: SEAT_ID, rowLabel: 'A', seatNumber: 1 }],
+      }));
+      let batchCalls = 0;
+      await expect(
+        client.syncSessionInventory(sessions, {
+          shouldContinue: () => {
+            batchCalls += 1;
+            return batchCalls === 1;
+          },
+        }),
+      ).rejects.toMatchObject({
+        status: HttpStatus.CONFLICT,
+        code: ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });

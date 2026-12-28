@@ -53,4 +53,16 @@ export class PrismaService
       return null;
     }
   }
+
+  async getDatabaseClusterId(): Promise<string | null> {
+    try {
+      const rows = await this.$queryRaw<Array<{ system_identifier: string }>>`
+        SELECT system_identifier::text AS system_identifier FROM pg_control_system()
+      `;
+      const id = rows[0]?.system_identifier;
+      return typeof id === 'string' && id.length > 0 ? id : null;
+    } catch {
+      return null;
+    }
+  }
 }

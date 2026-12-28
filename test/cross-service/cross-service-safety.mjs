@@ -139,13 +139,23 @@ async function loadPgClient() {
   return pgMod.Client;
 }
 
-async function queryCurrentDatabaseNameDefault(connectionString) {
+async function queryCurrentDatabaseIdentityDefault(connectionString) {
   const Client = await loadPgClient();
   const client = new Client({ connectionString, connectionTimeoutMillis: 5_000 });
   await client.connect();
   try {
     const result = await client.query('SELECT current_database()::text AS db_name');
-    return result.rows[0]?.db_name ?? null;
+    const dbName = result.rows[0]?.db_name ?? null;
+    let clusterId = null;
+    try {
+      const clusterRes = await client.query(
+        'SELECT system_identifier::text AS system_identifier FROM pg_control_system()',
+      );
+      clusterId = clusterRes.rows[0]?.system_identifier ?? null;
+    } catch {
+      clusterId = null;
+    }
+    return { dbName, clusterId };
   } finally {
     await client.end().catch(() => undefined);
   }
@@ -169,13 +179,16 @@ async function fetchHealthDefault(serviceUrl) {
  * Fail-closed verification executed BEFORE any state-changing HTTP request.
  * Verifies:
  * 1. Explicit opt-in + non-production NODE_ENV + explicit URLs + distinct *_test DB names.
- * 2. Actual PostgreSQL database names via SELECT current_database().
+ * 2. Actual PostgreSQL database names via SELECT current_database() (and cluster
+ *    system_identifier via pg_control_system() when permitted).
  * 3. Running services' /health endpoints report database="up" AND matching databaseName
- *    (services must be started with NODE_ENV=test so /health exposes databaseName).
+ *    (and matching databaseClusterId when readable; services must be started with
+ *    NODE_ENV=test so /health exposes test identity metadata).
  */
 export async function verifyCrossServiceSafety(env = process.env, deps = {}) {
   const config = validateCrossServiceTestConfig(env);
-  const queryDbName = deps.queryCurrentDatabaseName ?? queryCurrentDatabaseNameDefault;
+  const queryDbIdentity = deps.queryCurrentDatabaseIdentity;
+  const queryDbName = deps.queryCurrentDatabaseName;
   const fetchHealth = deps.fetchHealth ?? fetchHealthDefault;
   const log = deps.log ?? console.log;
 
@@ -188,7 +201,20 @@ export async function verifyCrossServiceSafety(env = process.env, deps = {}) {
   const verified = {};
 
   for (const entry of entries) {
-    const actualDbName = await queryDbName(entry.db.url);
+    let actualDbName;
+    let actualClusterId = null;
+    if (queryDbIdentity) {
+      const identity = await queryDbIdentity(entry.db.url);
+      actualDbName = identity?.dbName ?? null;
+      actualClusterId = identity?.clusterId ?? null;
+    } else if (queryDbName) {
+      actualDbName = await queryDbName(entry.db.url);
+    } else {
+      const identity = await queryCurrentDatabaseIdentityDefault(entry.db.url);
+      actualDbName = identity.dbName;
+      actualClusterId = identity.clusterId;
+    }
+
     assertValidTestDatabaseName(actualDbName, `${entry.label} actual DB`);
     if (actualDbName !== entry.db.dbName) {
       throw new Error(
@@ -217,17 +243,31 @@ export async function verifyCrossServiceSafety(env = process.env, deps = {}) {
       );
     }
 
+    const serviceReportedClusterId =
+      typeof health.body?.databaseClusterId === 'string' &&
+      health.body.databaseClusterId.length > 0
+        ? health.body.databaseClusterId
+        : null;
+
+    if (actualClusterId && serviceReportedClusterId && actualClusterId !== serviceReportedClusterId) {
+      throw new Error(
+        `[SAFETY REFUSAL] ${entry.label} databaseClusterId "${serviceReportedClusterId}" does not match verified test DB cluster "${actualClusterId}" (same database name on a different PostgreSQL cluster).`,
+      );
+    }
+
     verified[entry.key] = {
       url: entry.url,
       databaseName: serviceReportedDb,
+      clusterId: actualClusterId && serviceReportedClusterId ? serviceReportedClusterId : null,
+      clusterVerified: Boolean(actualClusterId && serviceReportedClusterId),
     };
   }
 
   log('[cross-service-test] Verified isolated test environment:');
   log(`  NODE_ENV: ${config.nodeEnv}`);
-  log(`  Identity: ${verified.identity.url} -> ${verified.identity.databaseName}`);
-  log(`  Event:    ${verified.event.url} -> ${verified.event.databaseName}`);
-  log(`  Ticketing:${verified.ticketing.url} -> ${verified.ticketing.databaseName}`);
+  log(`  Identity: ${verified.identity.url} -> ${verified.identity.databaseName} (clusterVerified=${verified.identity.clusterVerified})`);
+  log(`  Event:    ${verified.event.url} -> ${verified.event.databaseName} (clusterVerified=${verified.event.clusterVerified})`);
+  log(`  Ticketing:${verified.ticketing.url} -> ${verified.ticketing.databaseName} (clusterVerified=${verified.ticketing.clusterVerified})`);
 
   return { config, verified };
 }

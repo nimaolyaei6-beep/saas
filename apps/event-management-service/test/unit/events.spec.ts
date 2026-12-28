@@ -423,6 +423,7 @@ describe('EventsService', () => {
       retireSessionInventory: jest.fn(),
     } as unknown as TicketingClientService;
 
+    let capturedClaimToken: string | null = null;
     const tx1 = {
       $queryRaw: jest.fn(async () => makeLockedEventRow('PUBLISHED')),
       seat: {
@@ -436,14 +437,17 @@ describe('EventsService', () => {
         ]),
       },
       event: {
-        update: jest.fn(async () => {
+        update: jest.fn(async ({ data }: { data: { pendingOperationClaimToken?: string } }) => {
+          capturedClaimToken = data.pendingOperationClaimToken ?? null;
           callOrder.push('tx1.markPendingCancel');
           return makeEventRow({ status: 'PUBLISHED', pendingOperation: 'CANCEL' });
         }),
       },
     };
     const tx2 = {
-      $queryRaw: jest.fn(async () => makeLockedEventRow('PUBLISHED', 'CANCEL')),
+      $queryRaw: jest.fn(async () =>
+        makeLockedEventRow('PUBLISHED', 'CANCEL', 0, capturedClaimToken),
+      ),
       session: {
         updateMany: jest.fn(async () => {
           callOrder.push('tx2.session.updateMany');

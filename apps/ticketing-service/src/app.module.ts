@@ -23,6 +23,7 @@ import { SessionSeatsModule } from './session-seats/session-seats.module.js';
       isGlobal: true,
       validate: validateEnv,
       cache: true,
+      envFilePath: ['.env', '../../.env'],
     }),
     ScheduleModule.forRoot(),
     DatabaseModule,

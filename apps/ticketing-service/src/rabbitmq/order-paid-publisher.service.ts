@@ -68,6 +68,7 @@ interface PendingPaymentOutboxRow {
 }
 
 interface InFlightPublish {
+  channel: ConfirmChannel;
   returnedReason: string | null;
   settled: boolean;
   timer: NodeJS.Timeout;
@@ -87,13 +88,21 @@ export interface PublishBatchOptions {
   confirmTimeoutMs?: number;
 }
 
+interface BatchLeaseHeartbeat {
+  isOwnershipLost: (paymentId: string) => boolean;
+  markReleased: (paymentId: string) => void;
+  stop: () => Promise<void>;
+}
+
 @Injectable()
 export class OrderPaidPublisherService implements OnModuleDestroy {
   private readonly logger = new Logger(OrderPaidPublisherService.name);
   private connection: ChannelModel | null = null;
   private channel: ConfirmChannel | null = null;
+  private channelInitPromise: Promise<ConfirmChannel> | null = null;
+  private activeBatchPromise: Promise<PublishBatchSummary> | null = null;
+  private rerunRequested = false;
   private readonly inFlightPublishes = new Map<string, InFlightPublish>();
-  private isPublishing = false;
   private isShuttingDown = false;
 
   constructor(
@@ -111,10 +120,9 @@ export class OrderPaidPublisherService implements OnModuleDestroy {
    */
   @Interval('publish-order-paid-events', OUTBOX_PUBLISH_INTERVAL_MS)
   async handleScheduledPublish(): Promise<void> {
-    if (this.isShuttingDown || this.isPublishing) {
+    if (this.isShuttingDown || this.activeBatchPromise) {
       return;
     }
-    this.isPublishing = true;
     try {
       await this.publishPendingBatch();
     } catch (error) {
@@ -122,22 +130,69 @@ export class OrderPaidPublisherService implements OnModuleDestroy {
       this.logger.error(
         `OrderPaid publisher tick failed: ${redactSensitiveText(msg)}`,
       );
-    } finally {
-      this.isPublishing = false;
     }
+  }
+
+  /**
+   * Single-flight coordinator for publishing pending OrderPaid messages.
+   * Overlapping calls (e.g., @Interval tick racing a post-commit payOrder() nudge)
+   * share the active run instead of opening competing batch loops or duplicate publishes.
+   */
+  async publishPendingBatch(
+    limit = OUTBOX_BATCH_SIZE,
+    options: PublishBatchOptions = {},
+  ): Promise<PublishBatchSummary> {
+    if (this.isShuttingDown) {
+      return { claimed: 0, published: 0, failed: 0 };
+    }
+
+    if (this.activeBatchPromise) {
+      this.rerunRequested = true;
+      return this.activeBatchPromise;
+    }
+
+    const run = this.executeSingleFlightBatches(limit, options).finally(() => {
+      if (this.activeBatchPromise === run) {
+        this.activeBatchPromise = null;
+      }
+    });
+    this.activeBatchPromise = run;
+    return run;
+  }
+
+  private async executeSingleFlightBatches(
+    limit: number,
+    options: PublishBatchOptions,
+  ): Promise<PublishBatchSummary> {
+    const total: PublishBatchSummary = { claimed: 0, published: 0, failed: 0 };
+
+    while (!this.isShuttingDown) {
+      this.rerunRequested = false;
+      const pass = await this.runPublishBatch(limit, options);
+      total.claimed += pass.claimed;
+      total.published += pass.published;
+      total.failed += pass.failed;
+
+      if (!this.rerunRequested || pass.claimed === 0) {
+        break;
+      }
+    }
+
+    return total;
   }
 
   /**
    * Claims due successful payments with unpublished OrderPaid messages using
    * FOR UPDATE SKIP LOCKED and a unique claimToken + lease expiration on each row.
-   * Renews the active claim lease via heartbeat while publishing, publishes with
-   * persistent + mandatory delivery and ConfirmChannel confirms, and fences ALL
-   * finalization / failure updates on `orderPaidClaimToken` + `orderPaidPublishedAt: null`
-   * so a stale worker can never overwrite a newer owner or double-mark completion.
+   * Maintains a single heartbeat renewing ALL remaining claimed payments in the batch
+   * so queued items never lose their lease while waiting for earlier confirms.
+   * Tracks `renewClaimLease` returning false per payment: once ownership is lost, no
+   * new publication is initiated and no state update overwrites the new owner.
+   * Delivers at-least-once semantics via persistent + mandatory ConfirmChannel publishes.
    */
-  async publishPendingBatch(
-    limit = OUTBOX_BATCH_SIZE,
-    options: PublishBatchOptions = {},
+  private async runPublishBatch(
+    limit: number,
+    options: PublishBatchOptions,
   ): Promise<PublishBatchSummary> {
     const leaseSeconds = options.leaseSeconds ?? OUTBOX_LEASE_SECONDS;
     const leaseRenewIntervalMs =
@@ -154,80 +209,122 @@ export class OrderPaidPublisherService implements OnModuleDestroy {
     let published = 0;
     let failed = 0;
 
-    for (const row of claimed) {
-      const heartbeat = this.startClaimLeaseHeartbeat(
-        row.payment_id,
-        claimToken,
-        leaseSeconds,
-        leaseRenewIntervalMs,
-      );
+    const heartbeat = this.startBatchLeaseHeartbeat(
+      claimed.map((row) => row.payment_id),
+      claimToken,
+      leaseSeconds,
+      leaseRenewIntervalMs,
+    );
 
-      try {
-        const message = this.buildEnvelope(row);
-        const channel = await this.ensureConfirmChannel();
-        await this.publishMandatoryWithConfirm(channel, message, confirmTimeoutMs);
-
-        const finalized = await this.prisma.payment.updateMany({
-          where: {
-            id: row.payment_id,
-            orderPaidClaimToken: claimToken,
-            orderPaidPublishedAt: null,
-          },
-          data: {
-            orderPaidPublishedAt: new Date(),
-            orderPaidNextPublishAt: null,
-            orderPaidLastError: null,
-            orderPaidClaimToken: null,
-            orderPaidClaimExpiresAt: null,
-          },
-        });
-
-        if (finalized.count === 1) {
-          published += 1;
-        } else {
-          this.logger.warn(
-            `Stale OrderPaid owner ${claimToken} skipped finalization for payment ${row.payment_id} (ownership changed or already published).`,
-          );
-        }
-      } catch (error) {
-        failed += 1;
-        const nextAttempts = row.order_paid_publish_attempts + 1;
-        const backoffMs = computePublishBackoffMs(nextAttempts);
-        const sanitizedError = redactSensitiveText(
-          error instanceof Error ? error.message : String(error),
-        ).slice(0, 1000);
-
-        this.logger.warn(
-          `Failed to publish OrderPaid message ${row.order_paid_message_id} (attempt ${nextAttempts}, retrying in ${backoffMs}ms): ${sanitizedError}`,
-        );
-
-        const updated = await this.prisma.payment.updateMany({
-          where: {
-            id: row.payment_id,
-            orderPaidClaimToken: claimToken,
-            orderPaidPublishedAt: null,
-          },
-          data: {
-            orderPaidPublishAttempts: nextAttempts,
-            orderPaidNextPublishAt: new Date(Date.now() + backoffMs),
-            orderPaidLastError: sanitizedError,
-            orderPaidClaimToken: null,
-            orderPaidClaimExpiresAt: null,
-          },
-        });
-
-        if (updated.count !== 1) {
-          this.logger.warn(
-            `Stale OrderPaid owner ${claimToken} skipped failure update for payment ${row.payment_id} (ownership changed or already published).`,
-          );
+    try {
+      for (const row of claimed) {
+        if (this.isShuttingDown || heartbeat.isOwnershipLost(row.payment_id)) {
+          heartbeat.markReleased(row.payment_id);
+          if (heartbeat.isOwnershipLost(row.payment_id)) {
+            this.logger.warn(
+              `OrderPaid owner ${claimToken} lost lease for payment ${row.payment_id} before publishing; skipping.`,
+            );
+          }
+          continue;
         }
 
-        await this.resetBrokerHandles(
-          error instanceof Error ? error : new Error(sanitizedError),
-        );
-      } finally {
-        await heartbeat.stop();
+        let usedChannel: ConfirmChannel | null = null;
+        try {
+          const message = this.buildEnvelope(row);
+          const channel = await this.ensureConfirmChannel();
+
+          if (this.isShuttingDown || heartbeat.isOwnershipLost(row.payment_id)) {
+            this.logger.warn(
+              `OrderPaid owner ${claimToken} lost lease for payment ${row.payment_id} before broker publish; skipping.`,
+            );
+            continue;
+          }
+
+          usedChannel = channel;
+          await this.publishMandatoryWithConfirm(channel, message, confirmTimeoutMs);
+
+          if (heartbeat.isOwnershipLost(row.payment_id)) {
+            this.logger.warn(
+              `Stale OrderPaid owner ${claimToken} skipped finalization for payment ${row.payment_id} (lease renewal reported ownership lost while publish was in flight).`,
+            );
+            continue;
+          }
+
+          const finalized = await this.prisma.payment.updateMany({
+            where: {
+              id: row.payment_id,
+              orderPaidClaimToken: claimToken,
+              orderPaidPublishedAt: null,
+            },
+            data: {
+              orderPaidPublishedAt: new Date(),
+              orderPaidNextPublishAt: null,
+              orderPaidLastError: null,
+              orderPaidClaimToken: null,
+              orderPaidClaimExpiresAt: null,
+            },
+          });
+
+          if (finalized.count === 1) {
+            published += 1;
+          } else {
+            this.logger.warn(
+              `Stale OrderPaid owner ${claimToken} skipped finalization for payment ${row.payment_id} (ownership changed or already published).`,
+            );
+          }
+        } catch (error) {
+          if (heartbeat.isOwnershipLost(row.payment_id)) {
+            this.logger.warn(
+              `Stale OrderPaid owner ${claimToken} skipped failure update for payment ${row.payment_id} (ownership lost).`,
+            );
+            continue;
+          }
+
+          failed += 1;
+          const nextAttempts = row.order_paid_publish_attempts + 1;
+          const backoffMs = computePublishBackoffMs(nextAttempts);
+          const sanitizedError = redactSensitiveText(
+            error instanceof Error ? error.message : String(error),
+          ).slice(0, 1000);
+
+          this.logger.warn(
+            `Failed to publish OrderPaid message ${row.order_paid_message_id} (attempt ${nextAttempts}, retrying in ${backoffMs}ms): ${sanitizedError}`,
+          );
+
+          const updated = await this.prisma.payment.updateMany({
+            where: {
+              id: row.payment_id,
+              orderPaidClaimToken: claimToken,
+              orderPaidPublishedAt: null,
+            },
+            data: {
+              orderPaidPublishAttempts: nextAttempts,
+              orderPaidNextPublishAt: new Date(Date.now() + backoffMs),
+              orderPaidLastError: sanitizedError,
+              orderPaidClaimToken: null,
+              orderPaidClaimExpiresAt: null,
+            },
+          });
+
+          if (updated.count !== 1) {
+            this.logger.warn(
+              `Stale OrderPaid owner ${claimToken} skipped failure update for payment ${row.payment_id} (ownership changed or already published).`,
+            );
+          }
+
+          // Only reset the specific channel instance that failed — never invalidate a newer channel.
+          if (usedChannel) {
+            await this.resetBrokerHandles(
+              error instanceof Error ? error : new Error(sanitizedError),
+              usedChannel,
+            );
+          }
+        } finally {
+          heartbeat.markReleased(row.payment_id);
+        }
       }
+    } finally {
+      await heartbeat.stop();
     }
 
     return { claimed: claimed.length, published, failed };
@@ -302,31 +399,56 @@ export class OrderPaidPublisherService implements OnModuleDestroy {
     return Number(renewed) === 1;
   }
 
-  private startClaimLeaseHeartbeat(
-    paymentId: string,
+  private startBatchLeaseHeartbeat(
+    paymentIds: readonly string[],
     claimToken: string,
     leaseSeconds: number,
     intervalMs: number,
-  ): { stop: () => Promise<void> } {
-    if (intervalMs <= 0) {
-      return { stop: async () => undefined };
+  ): BatchLeaseHeartbeat {
+    const activeIds = new Set<string>(paymentIds);
+    const lostIds = new Set<string>();
+
+    if (intervalMs <= 0 || activeIds.size === 0) {
+      return {
+        isOwnershipLost: (id) => lostIds.has(id),
+        markReleased: (id) => {
+          activeIds.delete(id);
+        },
+        stop: async () => undefined,
+      };
     }
 
     let stopped = false;
     let inFlight: Promise<void> | null = null;
 
     const timer = setInterval(() => {
-      if (stopped || inFlight) {
+      if (stopped || inFlight || activeIds.size === 0) {
         return;
       }
-      inFlight = this.renewClaimLease(paymentId, claimToken, leaseSeconds)
+      const snapshot = [...activeIds];
+      inFlight = Promise.all(
+        snapshot.map(async (paymentId) => {
+          if (!activeIds.has(paymentId) || stopped) {
+            return;
+          }
+          try {
+            const ok = await this.renewClaimLease(paymentId, claimToken, leaseSeconds);
+            if (!ok) {
+              lostIds.add(paymentId);
+              activeIds.delete(paymentId);
+              this.logger.warn(
+                `OrderPaid lease renewal returned false for payment ${paymentId}; marking ownership lost.`,
+              );
+            }
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : String(error);
+            this.logger.warn(
+              `OrderPaid lease renewal failed for payment ${paymentId}: ${redactSensitiveText(msg)}`,
+            );
+          }
+        }),
+      )
         .then(() => undefined)
-        .catch((error: unknown) => {
-          const msg = error instanceof Error ? error.message : String(error);
-          this.logger.warn(
-            `OrderPaid lease renewal failed for payment ${paymentId}: ${redactSensitiveText(msg)}`,
-          );
-        })
         .finally(() => {
           inFlight = null;
         });
@@ -334,6 +456,10 @@ export class OrderPaidPublisherService implements OnModuleDestroy {
     timer.unref?.();
 
     return {
+      isOwnershipLost: (id) => lostIds.has(id),
+      markReleased: (id) => {
+        activeIds.delete(id);
+      },
       stop: async () => {
         stopped = true;
         clearInterval(timer);
@@ -403,50 +529,103 @@ export class OrderPaidPublisherService implements OnModuleDestroy {
       return this.channel;
     }
 
+    if (this.channelInitPromise) {
+      return this.channelInitPromise;
+    }
+
+    const initPromise = this.initializeConfirmChannel().finally(() => {
+      if (this.channelInitPromise === initPromise) {
+        this.channelInitPromise = null;
+      }
+    });
+    this.channelInitPromise = initPromise;
+    return initPromise;
+  }
+
+  private async initializeConfirmChannel(): Promise<ConfirmChannel> {
     const rabbitMqUrl = this.configService.get('RABBITMQ_URL', { infer: true });
     const connection = await connect(rabbitMqUrl, { timeout: 5_000 });
+    let createdChannel: ConfirmChannel | null = null;
+
     connection.on('error', (err) => {
       this.logger.warn(
         `RabbitMQ connection error: ${redactSensitiveText(err?.message ?? 'unknown')}`,
       );
-      this.rejectAllInFlight(
-        err instanceof Error ? err : new Error('RabbitMQ connection error'),
-      );
-      this.channel = null;
-      this.connection = null;
+      if (createdChannel) {
+        this.rejectInFlightForChannel(
+          createdChannel,
+          err instanceof Error ? err : new Error('RabbitMQ connection error'),
+        );
+      }
+      if (this.channel === createdChannel) {
+        this.channel = null;
+      }
+      if (this.connection === connection) {
+        this.connection = null;
+      }
     });
     connection.on('close', () => {
-      this.rejectAllInFlight(new Error('RabbitMQ connection closed before confirmation'));
-      this.channel = null;
-      this.connection = null;
+      if (createdChannel) {
+        this.rejectInFlightForChannel(
+          createdChannel,
+          new Error('RabbitMQ connection closed before confirmation'),
+        );
+      }
+      if (this.channel === createdChannel) {
+        this.channel = null;
+      }
+      if (this.connection === connection) {
+        this.connection = null;
+      }
     });
 
-    const channel = await connection.createConfirmChannel();
-    channel.on('error', (err) => {
-      this.logger.warn(
-        `RabbitMQ confirm channel error: ${redactSensitiveText(err?.message ?? 'unknown')}`,
-      );
-      this.rejectAllInFlight(
-        err instanceof Error ? err : new Error('RabbitMQ confirm channel error'),
-      );
-      this.channel = null;
-    });
-    channel.on('close', () => {
-      this.rejectAllInFlight(new Error('RabbitMQ confirm channel closed before confirmation'));
-      this.channel = null;
-    });
-    channel.on('return', (msg: BrokerReturnedMessage) => {
-      this.handleReturnedMessage(msg);
-    });
+    try {
+      const channel = await connection.createConfirmChannel();
+      createdChannel = channel;
 
-    await this.assertOrderPaidTopology(channel);
+      channel.on('error', (err) => {
+        this.logger.warn(
+          `RabbitMQ confirm channel error: ${redactSensitiveText(err?.message ?? 'unknown')}`,
+        );
+        this.rejectInFlightForChannel(
+          channel,
+          err instanceof Error ? err : new Error('RabbitMQ confirm channel error'),
+        );
+        if (this.channel === channel) {
+          this.channel = null;
+        }
+      });
+      channel.on('close', () => {
+        this.rejectInFlightForChannel(
+          channel,
+          new Error('RabbitMQ confirm channel closed before confirmation'),
+        );
+        if (this.channel === channel) {
+          this.channel = null;
+        }
+      });
+      channel.on('return', (msg: BrokerReturnedMessage) => {
+        this.handleReturnedMessage(msg, channel);
+      });
 
-    this.connection = connection;
-    this.channel = channel;
-    return channel;
+      await this.assertOrderPaidTopology(channel);
+
+      this.connection = connection;
+      this.channel = channel;
+      return channel;
+    } catch (error) {
+      if (createdChannel) {
+        await createdChannel.close().catch(() => undefined);
+      }
+      await connection.close().catch(() => undefined);
+      throw error;
+    }
   }
 
-  private handleReturnedMessage(msg: BrokerReturnedMessage): void {
+  private handleReturnedMessage(
+    msg: BrokerReturnedMessage,
+    sourceChannel?: ConfirmChannel,
+  ): void {
     const messageId = msg?.properties?.messageId;
     const replyCode = msg?.fields?.replyCode ?? 312;
     const replyText = msg?.fields?.replyText ?? 'NO_ROUTE';
@@ -454,7 +633,7 @@ export class OrderPaidPublisherService implements OnModuleDestroy {
 
     if (typeof messageId === 'string' && messageId.length > 0) {
       const pending = this.inFlightPublishes.get(messageId);
-      if (pending) {
+      if (pending && (!sourceChannel || pending.channel === sourceChannel)) {
         pending.returnedReason = reason;
         if (!pending.settled) {
           pending.settled = true;
@@ -467,7 +646,11 @@ export class OrderPaidPublisherService implements OnModuleDestroy {
     }
 
     // Defensive fallback if broker returned a message without a correlated messageId.
-    this.rejectAllInFlight(new Error(reason));
+    if (sourceChannel) {
+      this.rejectInFlightForChannel(sourceChannel, new Error(reason));
+    } else {
+      this.rejectAllInFlight(new Error(reason));
+    }
   }
 
   private publishMandatoryWithConfirm(
@@ -495,6 +678,7 @@ export class OrderPaidPublisherService implements OnModuleDestroy {
       timer.unref?.();
 
       const entry: InFlightPublish = {
+        channel,
         returnedReason: null,
         settled: false,
         timer,
@@ -523,7 +707,9 @@ export class OrderPaidPublisherService implements OnModuleDestroy {
             }
             entry.settled = true;
             clearTimeout(entry.timer);
-            this.inFlightPublishes.delete(messageId);
+            if (this.inFlightPublishes.get(messageId) === entry) {
+              this.inFlightPublishes.delete(messageId);
+            }
 
             if (err) {
               entry.reject(
@@ -546,13 +732,29 @@ export class OrderPaidPublisherService implements OnModuleDestroy {
         if (!entry.settled) {
           entry.settled = true;
           clearTimeout(entry.timer);
-          this.inFlightPublishes.delete(messageId);
+          if (this.inFlightPublishes.get(messageId) === entry) {
+            this.inFlightPublishes.delete(messageId);
+          }
           entry.reject(
             syncError instanceof Error ? syncError : new Error(String(syncError)),
           );
         }
       }
     });
+  }
+
+  private rejectInFlightForChannel(channel: ConfirmChannel, error: Error): void {
+    for (const [messageId, entry] of this.inFlightPublishes.entries()) {
+      if (entry.channel !== channel) {
+        continue;
+      }
+      if (!entry.settled) {
+        entry.settled = true;
+        clearTimeout(entry.timer);
+        entry.reject(error);
+      }
+      this.inFlightPublishes.delete(messageId);
+    }
   }
 
   private rejectAllInFlight(error: Error): void {
@@ -566,7 +768,29 @@ export class OrderPaidPublisherService implements OnModuleDestroy {
     }
   }
 
-  private async resetBrokerHandles(reason?: Error): Promise<void> {
+  private async resetBrokerHandles(
+    reason?: Error,
+    expectedChannel?: ConfirmChannel,
+  ): Promise<void> {
+    if (expectedChannel) {
+      if (reason) {
+        this.rejectInFlightForChannel(expectedChannel, reason);
+      }
+      // Never close or clear handles that were already replaced by a newer channel instance.
+      if (this.channel !== expectedChannel) {
+        return;
+      }
+      const connection = this.connection;
+      this.channel = null;
+      this.connection = null;
+
+      await expectedChannel.close().catch(() => undefined);
+      if (connection) {
+        await connection.close().catch(() => undefined);
+      }
+      return;
+    }
+
     if (reason) {
       this.rejectAllInFlight(reason);
     }

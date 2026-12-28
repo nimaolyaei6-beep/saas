@@ -802,15 +802,26 @@ export class EventsService {
     eventId: string,
     claimToken: string,
     expectedOp: EventPendingOperation,
-  ): { stop: () => Promise<void> } {
+    intervalMs = LIFECYCLE_LEASE_RENEW_INTERVAL_MS,
+  ): { stop: () => Promise<void>; isOwnershipLost: () => boolean } {
     let stopped = false;
+    let ownershipLost = false;
     let inFlight: Promise<void> | null = null;
     const timer = setInterval(() => {
-      if (stopped || inFlight) {
+      if (stopped || ownershipLost || inFlight) {
         return;
       }
       inFlight = this.renewEventClaimLease(eventId, claimToken, expectedOp)
-        .then(() => undefined)
+        .then((renewed) => {
+          if (!renewed) {
+            ownershipLost = true;
+            stopped = true;
+            clearInterval(timer);
+            this.logger.warn(
+              `Event ${eventId} (${expectedOp}) lease renewal returned false; claim ownership lost.`,
+            );
+          }
+        })
         .catch((error: unknown) => {
           this.logger.warn(
             `Event ${eventId} lease renewal failed: ${sanitizeErrorMessage(error)}`,
@@ -819,10 +830,11 @@ export class EventsService {
         .finally(() => {
           inFlight = null;
         });
-    }, LIFECYCLE_LEASE_RENEW_INTERVAL_MS);
+    }, intervalMs);
     timer.unref?.();
 
     return {
+      isOwnershipLost: () => ownershipLost,
       stop: async () => {
         stopped = true;
         clearInterval(timer);
@@ -856,13 +868,36 @@ export class EventsService {
 
     const heartbeat = this.startEventLeaseHeartbeat(eventId, claimToken, 'PUBLISH');
     try {
-      const syncResult = await this.ticketingClient.syncSessionInventory(inventoryPayload);
+      const syncResult = await this.ticketingClient.syncSessionInventory(
+        inventoryPayload,
+        { shouldContinue: () => !heartbeat.isOwnershipLost() },
+      );
+      if (heartbeat.isOwnershipLost()) {
+        throw new AppException(
+          ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
+          'Event publish lease ownership was lost while synchronizing inventory',
+          HttpStatus.CONFLICT,
+        );
+      }
       this.ticketingClient.assertAllSessionsSynced(expectedSessionIds, syncResult);
     } catch (error) {
-      await this.recordEventPendingFailure(eventId, 'PUBLISH', claimToken, error);
+      if (
+        !heartbeat.isOwnershipLost() &&
+        !(error instanceof AppException && error.code === ERROR_CODES.LIFECYCLE_OPERATION_PENDING)
+      ) {
+        await this.recordEventPendingFailure(eventId, 'PUBLISH', claimToken, error);
+      }
       throw error;
     } finally {
       await heartbeat.stop();
+    }
+
+    if (heartbeat.isOwnershipLost()) {
+      throw new AppException(
+        ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
+        'Event publish could not be finalized because lease ownership was lost',
+        HttpStatus.CONFLICT,
+      );
     }
 
     try {
@@ -910,12 +945,34 @@ export class EventsService {
     if (closePayload.length > 0) {
       const heartbeat = this.startEventLeaseHeartbeat(eventId, claimToken, 'CANCEL');
       try {
-        await this.ticketingClient.closeSessionSales(closePayload, 'EVENT_CANCELLED');
+        await this.ticketingClient.closeSessionSales(closePayload, 'EVENT_CANCELLED', {
+          shouldContinue: () => !heartbeat.isOwnershipLost(),
+        });
+        if (heartbeat.isOwnershipLost()) {
+          throw new AppException(
+            ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
+            'Event cancellation lease ownership was lost while closing sales',
+            HttpStatus.CONFLICT,
+          );
+        }
       } catch (error) {
-        await this.recordEventPendingFailure(eventId, 'CANCEL', claimToken, error);
+        if (
+          !heartbeat.isOwnershipLost() &&
+          !(error instanceof AppException && error.code === ERROR_CODES.LIFECYCLE_OPERATION_PENDING)
+        ) {
+          await this.recordEventPendingFailure(eventId, 'CANCEL', claimToken, error);
+        }
         throw error;
       } finally {
         await heartbeat.stop();
+      }
+
+      if (heartbeat.isOwnershipLost()) {
+        throw new AppException(
+          ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
+          'Event cancellation could not be finalized because lease ownership was lost',
+          HttpStatus.CONFLICT,
+        );
       }
     }
 

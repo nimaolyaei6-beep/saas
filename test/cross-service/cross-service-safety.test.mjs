@@ -159,4 +159,63 @@ describe('Cross-service integration safety guards', () => {
     assert.ok(logs.some((l) => l.includes('event_db_test')));
     assert.ok(logs.some((l) => l.includes('ticketing_db_test')));
   });
+
+  it('refuses when direct DB and service /health report the same DB name on different PostgreSQL clusters', async () => {
+    await assert.rejects(
+      () =>
+        verifyCrossServiceSafety(makeValidEnv(), {
+          queryCurrentDatabaseIdentity: async (url) => ({
+            dbName: new URL(url).pathname.slice(1),
+            clusterId: 'cluster-test-001',
+          }),
+          fetchHealth: async (url) => {
+            const port = new URL(url).port;
+            const dbMap = {
+              '3001': 'identity_db_test',
+              '3002': 'event_db_test',
+              '3003': 'ticketing_db_test',
+            };
+            return {
+              ok: true,
+              status: 200,
+              body: {
+                status: 'ok',
+                database: 'up',
+                databaseName: dbMap[port],
+                databaseClusterId: port === '3003' ? 'cluster-other-999' : 'cluster-test-001',
+              },
+            };
+          },
+          log: () => undefined,
+        }),
+      /different PostgreSQL cluster/i,
+    );
+
+    const matched = await verifyCrossServiceSafety(makeValidEnv(), {
+      queryCurrentDatabaseIdentity: async (url) => ({
+        dbName: new URL(url).pathname.slice(1),
+        clusterId: 'cluster-test-001',
+      }),
+      fetchHealth: async (url) => {
+        const port = new URL(url).port;
+        const dbMap = {
+          '3001': 'identity_db_test',
+          '3002': 'event_db_test',
+          '3003': 'ticketing_db_test',
+        };
+        return {
+          ok: true,
+          status: 200,
+          body: {
+            status: 'ok',
+            database: 'up',
+            databaseName: dbMap[port],
+            databaseClusterId: 'cluster-test-001',
+          },
+        };
+      },
+      log: () => undefined,
+    });
+    assert.equal(matched.verified.ticketing.clusterVerified, true);
+  });
 });
