@@ -14,8 +14,8 @@
     "start": "node dist/src/main.js",
     "start:dev": "npm run build && node dist/src/main.js",
     "start:prod": "node dist/src/main.js",
-    "test": "NODE_OPTIONS=--experimental-vm-modules jest --config jest.config.cjs",
-    "test:integration": "NODE_OPTIONS=--experimental-vm-modules jest --config test/jest-integration.json --runInBand",
+    "test": "node --experimental-vm-modules ../../node_modules/jest/bin/jest.js --config jest.config.cjs",
+    "test:integration": "node --experimental-vm-modules ../../node_modules/jest/bin/jest.js --config test/jest-integration.json --runInBand",
     "clean": "rm -rf dist"
   },
   "dependencies": {
