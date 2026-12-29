@@ -346,6 +346,36 @@ services:
     networks:
       - event-saas-network
 
+  # Independent HTTP API Gateway (single entry point for the future Frontend).
+  # Contains no database, no RabbitMQ connection, and no shared secrets.
+  api-gateway:
+    build:
+      context: .
+      dockerfile: apps/api-gateway/Dockerfile
+    container_name: event-saas-api-gateway
+    restart: unless-stopped
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      API_GATEWAY_PORT: ${API_GATEWAY_PORT:-3000}
+      API_GATEWAY_TIMEOUT_MS: ${API_GATEWAY_TIMEOUT_MS:-10000}
+      API_GATEWAY_IDENTITY_URL: ${API_GATEWAY_IDENTITY_URL:-http://identity-service:${IDENTITY_PORT:-3001}}
+      API_GATEWAY_EVENT_MANAGEMENT_URL: ${API_GATEWAY_EVENT_MANAGEMENT_URL:-http://event-management-service:${EVENT_MANAGEMENT_PORT:-3002}}
+      API_GATEWAY_TICKETING_URL: ${API_GATEWAY_TICKETING_URL:-http://ticketing-service:${TICKETING_PORT:-3003}}
+      API_GATEWAY_AUDIENCE_URL: ${API_GATEWAY_AUDIENCE_URL:-http://audience-service:${AUDIENCE_PORT:-3004}}
+      API_GATEWAY_NOTIFICATION_URL: ${API_GATEWAY_NOTIFICATION_URL:-http://notification-service:${NOTIFICATION_PORT:-3005}}
+      CORS_ORIGINS: ${CORS_ORIGINS:-}
+      SWAGGER_ENABLED: ${SWAGGER_ENABLED:-false}
+    ports:
+      - "${API_GATEWAY_PORT:-3000}:${API_GATEWAY_PORT:-3000}"
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:' + (process.env.API_GATEWAY_PORT || 3000) + '/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))\""]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      - event-saas-network
+
 volumes:
   identity_postgres_data:
   event_postgres_data:
