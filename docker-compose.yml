@@ -282,11 +282,76 @@ services:
     networks:
       - event-saas-network
 
+  # Dedicated PostgreSQL database owned exclusively by Notification Service.
+  notification-postgres:
+    image: postgres:17-alpine
+    container_name: event-saas-notification-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${NOTIFICATION_POSTGRES_USER:-notification_app}
+      POSTGRES_PASSWORD: ${NOTIFICATION_POSTGRES_PASSWORD:?NOTIFICATION_POSTGRES_PASSWORD must be set in .env}
+      POSTGRES_DB: ${NOTIFICATION_POSTGRES_DB:-notification_db}
+    ports:
+      - "${NOTIFICATION_POSTGRES_PORT:-5436}:5432"
+    volumes:
+      - notification_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${NOTIFICATION_POSTGRES_USER:-notification_app} -d ${NOTIFICATION_POSTGRES_DB:-notification_db}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - event-saas-network
+
+  # Independent Notification Microservice (depends ONLY on notification-postgres).
+  notification-service:
+    build:
+      context: .
+      dockerfile: apps/notification-service/Dockerfile
+    container_name: event-saas-notification-service
+    restart: unless-stopped
+    depends_on:
+      notification-postgres:
+        condition: service_healthy
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      NOTIFICATION_PORT: ${NOTIFICATION_PORT:-3005}
+      NOTIFICATION_DATABASE_URL: ${NOTIFICATION_DOCKER_DATABASE_URL:-}
+      NOTIFICATION_POSTGRES_HOST: notification-postgres
+      NOTIFICATION_POSTGRES_PORT: 5432
+      NOTIFICATION_POSTGRES_USER: ${NOTIFICATION_POSTGRES_USER:-notification_app}
+      NOTIFICATION_POSTGRES_PASSWORD: ${NOTIFICATION_POSTGRES_PASSWORD:?NOTIFICATION_POSTGRES_PASSWORD must be set in .env}
+      NOTIFICATION_POSTGRES_DB: ${NOTIFICATION_POSTGRES_DB:-notification_db}
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set in .env}
+      INTERNAL_SERVICE_KEY: ${INTERNAL_SERVICE_KEY:?INTERNAL_SERVICE_KEY must be set in .env}
+      IDENTITY_SERVICE_URL: http://identity-service:${IDENTITY_PORT:-3001}
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: 5672
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER:-saas_broker}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS:?RABBITMQ_DEFAULT_PASS must be set in .env}
+      RABBITMQ_VHOST: ${RABBITMQ_VHOST:-}
+      SERVICE_HTTP_TIMEOUT_MS: ${SERVICE_HTTP_TIMEOUT_MS:-5000}
+      SMS_MOCK_SIMULATION_MODE: ${SMS_MOCK_SIMULATION_MODE:-SUCCESS}
+      CORS_ORIGINS: ${CORS_ORIGINS:-}
+      SWAGGER_ENABLED: ${SWAGGER_ENABLED:-false}
+    ports:
+      - "${NOTIFICATION_PORT:-3005}:${NOTIFICATION_PORT:-3005}"
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:' + (process.env.NOTIFICATION_PORT || 3005) + '/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))\""]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      - event-saas-network
+
 volumes:
   identity_postgres_data:
   event_postgres_data:
   ticketing_postgres_data:
   audience_postgres_data:
+  notification_postgres_data:
   rabbitmq_data:
 
 networks:

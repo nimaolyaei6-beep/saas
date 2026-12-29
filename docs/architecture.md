@@ -8,7 +8,7 @@
 |---|---|---|
 | اپلیکیشن و پردازش (Runtime) | یک اپلیکیشن NestJS واحد | اپلیکیشن‌های مستقل NestJS با `main.ts` و Process مجزا |
 | بیلد و استقرار (Deploy) | دیپلوی واحد | هر سرویس `Dockerfile`، `package.json` و چرخه دیپلوی مستقل دارد |
-| پایگاه داده | یک دیتابیس مشترک با Foreign Key بین ماژول‌ها | **Database per Service**: `identity_db` برای Identity، `event_db` برای Event Management، `ticketing_db` برای Ticketing و `audience_db` برای Audience & Marketing |
+| پایگاه داده | یک دیتابیس مشترک با Foreign Key بین ماژول‌ها | **Database per Service**: `identity_db` برای Identity، `event_db` برای Event Management، `ticketing_db` برای Ticketing، `audience_db` برای Audience & Marketing و `notification_db` برای Notification |
 | ارتباط بین سرویس‌ها | فراخوانی مستقیم در حافظه | REST داخلی (`x-internal-service-key` / `Authorization: Bearer`) یا پیام‌های RabbitMQ (`saas.events` با فیلد `data`) |
 | تحمل خطا (Fault Isolation) | خطای یک ماژول کل سیستم را متوقف می‌کند | قطع بودن سرویس Identity یا Event Management باعث Fail-Closed شدن درخواست‌های وابسته (`503`) بدون نشت داده می‌شود |
 
@@ -18,7 +18,7 @@
 2. **Event Management Service** *(پیاده‌سازی‌شده)* — مالک `event_db`، پورت `3002` (هاست DB: `5433`)
 3. **Ticketing Service** *(پیاده‌سازی‌شده)* — مالک `ticketing_db`، پورت `3003` (هاست DB: `5434`)
 4. **Audience & Marketing Service** *(پیاده‌سازی‌شده)* — مالک `audience_db`، پورت `3004` (هاست DB: `5435`)
-5. Notification Service *(آینده)* — مالک `notification_db`
+5. **Notification Service** *(پیاده‌سازی‌شده)* — مالک `notification_db`، پورت `3005` (هاست DB: `5436`)
 
 ---
 
@@ -60,7 +60,7 @@
 - **REST داخلی با Event Management:** بررسی وضعیت انتشار، برنامه‌ریزی و `salesEligible` سانس در Waitlist و مالکیت Tenant برای مشاهده لیست انتظار.
 - **REST داخلی با Ticketing:** بررسی دقیق موجودی صندلی‌های سانس برای تایید وضعیت تماماً فروخته‌شده (`sold-out`) پیش از ثبت Waitlist.
 - **RabbitMQ (مصرف):** صف‌های ماندگار اختصاصی `audience.order.paid.v1.queue` (کلید `ticketing.order.paid.v1`) و `audience.campaign.delivery-result.v1.queue` (کلید `notification.campaign.delivery-result.v1`) با `ConfirmChannel` برای انتشار مطمئن retry، DLX `audience.dlx` و DLQهای اختصاصی.
-- **RabbitMQ (انتشار):** انتشار `CampaignMessageRequested` v1 (کلید `audience.campaign.message-requested.v1`) با `ConfirmChannel`، `persistent: true` و `mandatory: true` برای سرویس آینده **Notification Service** (سرویس Notification هنوز پیاده‌سازی نشده است).
+- **RabbitMQ (انتشار):** انتشار `CampaignMessageRequested` v1 (کلید `audience.campaign.message-requested.v1`) با `ConfirmChannel`، `persistent: true` و `mandatory: true` برای سرویس **Notification Service**.
 
 APIهای REST سرویس ۴ (`/api/v1`):
 - CRM: `GET /tenants/:tenantId/audience/customers`، `/:userId`، `/:userId/purchases`
@@ -69,6 +69,31 @@ APIهای REST سرویس ۴ (`/api/v1`):
 - Waitlist (مشتری): `POST/DELETE /sessions/:sessionId/waitlist`
 - Waitlist (برگزارکننده): `GET /tenants/:tenantId/sessions/:sessionId/waitlist`
 - Health: `GET /health`
+
+### ۵. Notification Service (`notification_db`، پورت `3005`)
+میکروسرویس مستقل NestJS برای اعلان‌های درون‌برنامه‌ای (`IN_APP`)، شبیه‌سازی محلی پیامک (`SMS_MOCK`) و نگهداری تاریخچه تلاش‌های تحویل. این سرویس با **Audience & Marketing Service** کاملاً مستقل است و دیتابیس جداگانه دارد.
+
+شامل دقیقاً **۲ جدول اصلی** (بدون Inbox، Outbox، Idempotency یا هیچ جدول سوم دیگری):
+- `notifications`: `id` (UUID)، `tenant_id` (UUID nullable)، `recipient_user_id` (UUID)، `title` (`VARCHAR(255)`)، `message` (`TEXT`)، `channel` (`IN_APP` | `SMS_MOCK`)، `status` (`PENDING` | `SUCCESS` | `FAILED`)، `created_at` و `read_at` (nullable با قید `CHECK` که `read_at` برای `SMS_MOCK` همیشه `NULL` بماند).
+- `delivery_attempts`: `id` (UUID)، `notification_id` (Foreign Key به `notifications` بدون قید `UNIQUE`)، `status` (`SUCCESS` | `FAILED`)، `attempted_at` و `result_message`.
+
+یکپارچه‌سازی‌ها و رفتار کلیدی سرویس ۵:
+- **Idempotency قطعی با UUIDv5:** با namespace ثابت `86000293-8ba7-45b2-b2f6-0090edffd437`:
+  - `OrderPaid`: `order-paid:v1:{tenantId}:{orderId}`
+  - اعلان کمپین: `campaign-notification:v1:{tenantId}:{campaignId}:{recipientUserId}`
+  - شناسه پیام خروجی `CampaignDeliveryResult`: `campaign-delivery-result:v1:{tenantId}:{campaignId}:{recipientUserId}`
+  - درج اتمی با `INSERT ... ON CONFLICT ("id") DO NOTHING RETURNING "id"` و بررسی تطابق فیلدهای تغییرناپذیر در تحویل‌های تکراری.
+- **RabbitMQ (مصرف):** صف‌های ماندگار اختصاصی `notification.order.paid.v1.queue` (کلید `ticketing.order.paid.v1`) و `notification.campaign.message-requested.v1.queue` (کلید `audience.campaign.message-requested.v1`)، با DLX اختصاصی `notification.dlx`، retry محدود تا ۳ بار (`x-notification-retry-count`) و `ConfirmChannel`.
+- **RabbitMQ (انتشار):** انتشار `CampaignDeliveryResult` v1 (کلید `notification.campaign.delivery-result.v1`) فقط با وضعیت نهایی `SUCCESS` یا `FAILED`، `producer = notification-service`، `persistent: true`، `mandatory: true` و بازسازی بدون تکرار ارسال در صورت خطای انتشار پس از commit.
+- **REST داخلی با Identity:** تایید HS256 JWT همراه با فراخوانی زنده `GET /api/v1/auth/me` و بررسی نقش `OWNER`/`MANAGER` از `POST /api/v1/internal/tenants/:tenantId/context` (هر دو Fail-Closed).
+- **SMS_MOCK:** صرفاً شبیه‌سازی قطعی و محلی با `SMS_MOCK_SIMULATION_MODE` (`SUCCESS` | `FAIL_ALWAYS` | `FAIL_FIRST_TWO_THEN_SUCCESS`) و حداکثر ۳ تلاش کل؛ بدون هیچ اتصال به سرویس پیامک واقعی، بله، ایمیل یا Push.
+
+APIهای REST سرویس ۵ (`/api/v1`):
+- مشتری: `GET /notifications`، `GET /notifications/unread`، `PATCH /notifications/:notificationId/read` (فقط `IN_APP` کاربر احراز هویت‌شده؛ حفظ `read_at` اولیه؛ پشتیبانی از UUIDv5)
+- برگزارکننده: `GET /tenants/:tenantId/campaigns/:campaignId/recipients/:recipientUserId/delivery-attempts` (فقط `OWNER`/`MANAGER` فعال Tenant)
+- Health: `GET /health`
+
+موارد پیاده‌سازی‌نشده: API Gateway، Frontend، ارسال واقعی پیامک/ایمیل/Push و یکپارچه‌سازی با سرویس‌های پیام‌رسان خارجی.
 
 ---
 

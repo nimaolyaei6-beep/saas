@@ -60,12 +60,24 @@
     "prisma:validate:audience": "npm --workspace=@event-saas/audience-marketing-service run prisma:validate",
     "prisma:migrate:dev:audience": "npm --workspace=@event-saas/audience-marketing-service run prisma:migrate:dev",
     "prisma:migrate:deploy:audience": "npm --workspace=@event-saas/audience-marketing-service run prisma:migrate:deploy",
-    "build:all": "npm run build:contracts && npm run build:identity && npm run build:event && npm run build:ticketing && npm run build:audience",
-    "typecheck:all": "npm run lint && npm run typecheck:event && npm run typecheck:ticketing && npm run typecheck:audience",
-    "test:all": "npm run test && npm run test:event && npm run test:ticketing && npm run test:audience",
+    "build:notification": "npm --workspace=@event-saas/notification-service run build",
+    "start:notification": "npm --workspace=@event-saas/notification-service run start:prod",
+    "dev:notification": "npm --workspace=@event-saas/notification-service run start:dev",
+    "lint:notification": "npm --workspace=@event-saas/notification-service run typecheck",
+    "typecheck:notification": "npm --workspace=@event-saas/notification-service run typecheck",
+    "test:notification": "npm --workspace=@event-saas/notification-service run test",
+    "test:integration:notification": "npm --workspace=@event-saas/notification-service run test:integration",
+    "test:rabbitmq:notification": "npm --workspace=@event-saas/notification-service run test:rabbitmq",
+    "prisma:generate:notification": "npm --workspace=@event-saas/notification-service run prisma:generate",
+    "prisma:validate:notification": "npm --workspace=@event-saas/notification-service run prisma:validate",
+    "prisma:migrate:dev:notification": "npm --workspace=@event-saas/notification-service run prisma:migrate:dev",
+    "prisma:migrate:deploy:notification": "npm --workspace=@event-saas/notification-service run prisma:migrate:deploy",
+    "build:all": "npm run build:contracts && npm run build:identity && npm run build:event && npm run build:ticketing && npm run build:audience && npm run build:notification",
+    "typecheck:all": "npm run build:contracts && npm run lint && npm run typecheck:event && npm run typecheck:ticketing && npm run typecheck:audience && npm run typecheck:notification",
+    "test:all": "npm run build:contracts && npm run test && npm run test:event && npm run test:ticketing && npm run test:audience && npm run test:notification",
     "test:integration:event": "npm --workspace=@event-saas/event-management-service run test:integration",
     "test:integration:cross-service": "node --test test/cross-service/cross-service.integration.test.mjs",
-    "test:integration:all": "npm run test:integration:event && npm run test:integration:ticketing && npm run test:integration:audience && npm run test:integration:cross-service"
+    "test:integration:all": "npm run test:integration:event && npm run test:integration:ticketing && npm run test:integration:audience && npm run test:integration:notification && npm run test:integration:cross-service"
   },
   "devDependencies": {
     "@jest/globals": "30.0.0"

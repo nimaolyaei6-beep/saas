@@ -1,0 +1,55 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum NotificationChannel {
+  IN_APP
+  SMS_MOCK
+}
+
+enum NotificationStatus {
+  PENDING
+  SUCCESS
+  FAILED
+}
+
+enum DeliveryAttemptStatus {
+  SUCCESS
+  FAILED
+}
+
+model Notification {
+  id              String              @id @db.Uuid
+  tenantId        String?             @map("tenant_id") @db.Uuid
+  recipientUserId String              @map("recipient_user_id") @db.Uuid
+  title           String              @db.VarChar(255)
+  message         String              @db.Text
+  channel         NotificationChannel
+  status          NotificationStatus
+  createdAt       DateTime            @default(now()) @map("created_at") @db.Timestamptz(6)
+  readAt          DateTime?           @map("read_at") @db.Timestamptz(6)
+
+  deliveryAttempts DeliveryAttempt[]
+
+  @@index([recipientUserId, channel, createdAt(sort: Desc)], map: "notifications_recipient_channel_created_idx")
+  @@index([tenantId, createdAt(sort: Desc)], map: "notifications_tenant_created_idx")
+  @@map("notifications")
+}
+
+model DeliveryAttempt {
+  id             String                @id @db.Uuid
+  notificationId String                @map("notification_id") @db.Uuid
+  status         DeliveryAttemptStatus
+  attemptedAt    DateTime              @default(now()) @map("attempted_at") @db.Timestamptz(6)
+  resultMessage  String                @map("result_message") @db.Text
+
+  notification Notification @relation(fields: [notificationId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+
+  @@index([notificationId, attemptedAt(sort: Asc)], map: "delivery_attempts_notification_attempted_idx")
+  @@map("delivery_attempts")
+}

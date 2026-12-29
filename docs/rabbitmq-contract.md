@@ -93,7 +93,24 @@
 
 ## الزامات Queue و Consumerها
 
-- هر Consumer آینده باید یک **Queue ماندگار (`durable: true`) اختصاصی** برای خود تعریف کند و به `saas.events` با Routing Key مورد نیاز Bind شود.
+- هر Consumer باید یک **Queue ماندگار (`durable: true`) اختصاصی** برای خود تعریف کند و به `saas.events` با Routing Key مورد نیاز Bind شود.
 - تأیید پیام (`ACK`) فقط پس از پردازش موفق و ذخیره در دیتابیس Consumer انجام شود.
 - Consumerها باید **Idempotent** باشند و `messageId`های تکراری را بی‌اثر پردازش کنند.
 - برای خطاهای موقت، سیاست **Retry محدود** و برای پیام‌های ناموفق دائمی، **Dead Letter Queue (DLQ)** تنظیم شود.
+
+---
+
+## توپولوژی پیاده‌سازی‌شده `notification-service`
+
+- **DLX اختصاصی:** `notification.dlx` (`direct`, `durable: true`)
+- **هدر Retry:** `x-notification-retry-count` (حداکثر ۳ تلاش مجدد پس از تحویل اولیه با انتشار تاییدشده روی صف اصلی و `mandatory: true`)
+
+| صف اصلی (`durable: true`) | Exchange | Routing Key | صف DLQ (`durable: true`) |
+|---|---|---|---|
+| `notification.order.paid.v1.queue` | `saas.events` | `ticketing.order.paid.v1` | `notification.order.paid.v1.dlq` |
+| `notification.campaign.message-requested.v1.queue` | `saas.events` | `audience.campaign.message-requested.v1` | `notification.campaign.message-requested.v1.dlq` |
+
+- **کانال‌های مجاز در `notification-service`:** فقط `IN_APP` و `SMS_MOCK`. مقادیر قدیمی قرارداد (`EMAIL`، `SMS`، `PUSH`) بدون تغییر دادن پکیج قرارداد مشترک به DLQ هدایت می‌شوند.
+- **انتشار `CampaignDeliveryResult` v1:** از روی وضعیت ماندگار `notifications` و `delivery_attempts` با `ConfirmChannel`، `persistent: true`، `mandatory: true`، `producer = notification-service`، `status` فقط `SUCCESS` یا `FAILED`، `occurredAt` و `attemptedAt` برابر با زمان آخرین تلاش ثبت‌شده، و `messageId` قطعی UUIDv5 مشتق از `campaign-delivery-result:v1:{tenantId}:{campaignId}:{recipientUserId}`.
+- **خطای انتشار نتیجه پس از commit:** پیام ورودی `CampaignMessageRequested` بدون `ACK` باقی می‌ماند، کانال بازیافت می‌شود و در تحویل مجدد بدون اجرای دوباره `SMS_MOCK` و بدون درج تلاش جدید، نتیجه یکسان مجدداً منتشر می‌شود.
+- **شکست شبیه‌سازی‌شده `SMS_MOCK`:** یک نتیجه کسب‌وکار معتبر است (`status = FAILED`) و به DLQ ارسال نمی‌شود.
