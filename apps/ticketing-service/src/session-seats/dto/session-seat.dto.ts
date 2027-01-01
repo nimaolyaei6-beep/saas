@@ -56,6 +56,27 @@ export class SessionInventoryItemDto {
   @IsUUID('4')
   sessionId!: string;
 
+  @ApiPropertyOptional({ minimum: 1, description: 'Authoritative Event Management session revision' })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(MAX_PG_INTEGER)
+  sessionRevision?: number;
+
+  @ApiPropertyOptional({ format: 'uuid', description: 'Owning UPDATE operation ID when syncing under an active gate' })
+  @IsOptional()
+  @IsUUID('4')
+  gateOperationId?: string;
+
+  @ApiPropertyOptional({ minimum: 1, description: 'Monotonic fencing token for the active UPDATE gate owner' })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(MAX_PG_INTEGER)
+  gateFencingToken?: number;
+
   @ApiProperty({ type: [SeatSnapshotDto], maxItems: MAX_SEATS_PER_SESSION })
   @IsArray()
   @ArrayMinSize(1)
@@ -138,4 +159,82 @@ export class SessionInventorySummaryBatchRequestDto {
   @ArrayUnique()
   @IsUUID('4', { each: true })
   sessionIds!: string[];
+}
+
+export class AcquireUpdateGateDto {
+  @ApiProperty({ format: 'uuid', description: 'Stable operation ID for the UPDATE saga' })
+  @IsUUID('4')
+  operationId!: string;
+
+  @ApiProperty({ minimum: 1, description: 'Monotonic owner fencing token per operationId' })
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(MAX_PG_INTEGER)
+  fencingToken!: number;
+
+  @ApiProperty({ minimum: 1, description: 'Base session revision expected before update' })
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(MAX_PG_INTEGER)
+  expectedRevision!: number;
+
+  @ApiPropertyOptional({
+    minimum: 1,
+    description: 'Target revision allowed when reclaiming an already EM_UPDATED operation',
+  })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(MAX_PG_INTEGER)
+  alreadySyncedTargetRevision?: number;
+}
+
+export class SyncAcceptedRevisionDto {
+  @ApiProperty({ format: 'uuid', description: 'Stable operation ID holding the active gate' })
+  @IsUUID('4')
+  operationId!: string;
+
+  @ApiProperty({ minimum: 1, description: 'Monotonic owner fencing token matching active gate' })
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(MAX_PG_INTEGER)
+  fencingToken!: number;
+
+  @ApiProperty({ minimum: 1, description: 'Previous revision before this update' })
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(MAX_PG_INTEGER)
+  expectedRevision!: number;
+
+  @ApiProperty({ minimum: 1, description: 'New accepted session revision to persist while gated' })
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(MAX_PG_INTEGER)
+  newRevision!: number;
+}
+
+export class ReleaseUpdateGateDto {
+  @ApiProperty({ format: 'uuid', description: 'Stable operation ID releasing the active gate' })
+  @IsUUID('4')
+  operationId!: string;
+
+  @ApiProperty({ minimum: 1, description: 'Monotonic owner fencing token matching active gate' })
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(MAX_PG_INTEGER)
+  fencingToken!: number;
+
+  @ApiProperty({ minimum: 1, description: 'Expected authoritative accepted revision before release' })
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(MAX_PG_INTEGER)
+  expectedRevision!: number;
 }

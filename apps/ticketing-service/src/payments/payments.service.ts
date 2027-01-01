@@ -14,7 +14,11 @@ import { formatBigInt } from '../common/utils/money.util.js';
 import { PrismaService } from '../database/prisma.service.js';
 import { EventManagementClientService } from '../event-management-client/event-management-client.service.js';
 import { OrderPaidPublisherService } from '../rabbitmq/order-paid-publisher.service.js';
-import { expirePendingOrdersTx } from '../session-seats/session-seats.service.js';
+import {
+  assertReservationAllowedByControl,
+  expirePendingOrdersTx,
+  lockSessionReservationControlTx,
+} from '../session-seats/session-seats.service.js';
 import {
   PAYMENT_PROVIDER,
   type MockPaymentOutcome,
@@ -113,6 +117,9 @@ export class PaymentsService {
 
     const txOutcome: PayOrderTxOutcome = await this.prisma.$transaction(async (tx) => {
       await acquireSessionAdvisoryLocks(tx, [existingOrder.sessionId]);
+
+      const control = await lockSessionReservationControlTx(tx, existingOrder.sessionId);
+      assertReservationAllowedByControl(control, context.sessionRevision);
 
       const [lockedOrder] = await tx.$queryRaw<
         Array<{

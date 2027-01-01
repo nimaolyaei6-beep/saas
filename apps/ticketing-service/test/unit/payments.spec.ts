@@ -30,6 +30,7 @@ function makeEventClient(overrides: Record<string, unknown> = {}) {
       sessionStatus: 'SCHEDULED',
       eventPendingOperation: null,
       sessionPendingOperation: null,
+      sessionRevision: 1,
       salesEligible: true,
       venueId: '77777777-7777-4777-8777-777777777777',
       venueName: 'Arena',
@@ -56,6 +57,18 @@ describe('PaymentsService', () => {
       $queryRaw: jest
         .fn<() => Promise<unknown>>()
         .mockResolvedValueOnce([{ locked: '' }])
+        .mockResolvedValueOnce([
+          {
+            session_id: SESSION_ID,
+            accepted_revision: 1,
+            active_gate_operation_id: null,
+            active_gate_fencing_token: null,
+            active_gate_acquired_at: null,
+            last_synced_operation_id: null,
+            last_released_operation_id: null,
+            last_released_fencing_token: null,
+          },
+        ])
         .mockResolvedValueOnce([
           {
             id: ORDER_ID,
@@ -148,6 +161,18 @@ describe('PaymentsService', () => {
       $queryRaw: jest
         .fn<() => Promise<unknown>>()
         .mockResolvedValueOnce([{ locked: '' }])
+        .mockResolvedValueOnce([
+          {
+            session_id: SESSION_ID,
+            accepted_revision: 1,
+            active_gate_operation_id: null,
+            active_gate_fencing_token: null,
+            active_gate_acquired_at: null,
+            last_synced_operation_id: null,
+            last_released_operation_id: null,
+            last_released_fencing_token: null,
+          },
+        ])
         .mockResolvedValueOnce([
           {
             id: ORDER_ID,

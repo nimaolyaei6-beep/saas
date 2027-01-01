@@ -119,3 +119,19 @@ model Payment {
   @@index([status, orderPaidPublishedAt, orderPaidNextPublishAt], map: "payments_outbox_pending_idx")
   @@map("payments")
 }
+
+model SessionReservationControl {
+  sessionId                String    @id @map("session_id") @db.Uuid
+  acceptedRevision         Int       @default(1) @map("accepted_revision")
+  activeGateOperationId    String?   @map("active_gate_operation_id") @db.Uuid
+  activeGateFencingToken   Int?      @map("active_gate_fencing_token")
+  activeGateAcquiredAt     DateTime? @map("active_gate_acquired_at") @db.Timestamptz(6)
+  lastSyncedOperationId    String?   @map("last_synced_operation_id") @db.Uuid
+  lastReleasedOperationId  String?   @map("last_released_operation_id") @db.Uuid
+  lastReleasedFencingToken Int?      @map("last_released_fencing_token")
+  createdAt                DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt                DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@map("session_reservation_controls")
+}
+

@@ -102,6 +102,6 @@ export async function resetTicketingDatabase(
   }
 
   await prisma.$executeRawUnsafe(
-    'TRUNCATE TABLE order_items, payments, session_seats, orders RESTART IDENTITY CASCADE;',
+    'TRUNCATE TABLE order_items, payments, session_seats, session_reservation_controls, orders RESTART IDENTITY CASCADE;',
   );
 }

@@ -21,6 +21,7 @@ export type EventPendingOperation = (typeof EVENT_PENDING_OPERATIONS)[number];
 
 export const SESSION_PENDING_OPERATIONS = [
   'INIT_INVENTORY',
+  'UPDATE',
   'CANCEL',
   'COMPLETE',
 ] as const;

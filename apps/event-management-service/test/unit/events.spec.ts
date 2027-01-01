@@ -255,7 +255,7 @@ describe('EventsService', () => {
         .fn<() => Promise<unknown>>()
         .mockResolvedValueOnce([{ locked: '' }])
         .mockResolvedValueOnce(makeLockedEventRow('DRAFT')),
-      session: { findMany: jest.fn(async () => [{ id: SESSION_ID, venueId: VENUE_ID }]) },
+      session: { findMany: jest.fn(async () => [{ id: SESSION_ID, venueId: VENUE_ID, revision: 1 }]) },
       event: { count: countMock, update: jest.fn() },
     };
     await expect(
@@ -306,7 +306,7 @@ describe('EventsService', () => {
         .fn<() => Promise<unknown>>()
         .mockResolvedValueOnce([{ locked: '' }])
         .mockResolvedValueOnce(makeLockedEventRow('DRAFT')),
-      session: { findMany: jest.fn(async () => [{ id: SESSION_ID, venueId: VENUE_ID }]) },
+      session: { findMany: jest.fn(async () => [{ id: SESSION_ID, venueId: VENUE_ID, revision: 3 }]) },
       seat: {
         findMany: jest.fn(async () => [
           { id: SEAT_ID, venueId: VENUE_ID, rowLabel: 'A', seatNumber: 1 },
@@ -368,6 +368,15 @@ describe('EventsService', () => {
       'assertSynced',
       'tx2.finalizePublished',
     ]);
+    expect(ticketingBelowLimit.syncSessionInventory).toHaveBeenCalledWith(
+      [
+        expect.objectContaining({
+          sessionId: SESSION_ID,
+          sessionRevision: 3,
+        }),
+      ],
+      expect.anything(),
+    );
   });
 
   it('keeps Event DRAFT with recorded failure when Ticketing returns CLOSED_SKIPPED during publish', async () => {
@@ -382,7 +391,7 @@ describe('EventsService', () => {
         .fn<() => Promise<unknown>>()
         .mockResolvedValueOnce([{ locked: '' }])
         .mockResolvedValueOnce(makeLockedEventRow('DRAFT')),
-      session: { findMany: jest.fn(async () => [{ id: SESSION_ID, venueId: VENUE_ID }]) },
+      session: { findMany: jest.fn(async () => [{ id: SESSION_ID, venueId: VENUE_ID, revision: 1 }]) },
       seat: {
         findMany: jest.fn(async () => [
           { id: SEAT_ID, venueId: VENUE_ID, rowLabel: 'A', seatNumber: 1 },
@@ -979,6 +988,162 @@ describe('EventsService', () => {
       distinct: ['city'],
       orderBy: { city: 'asc' },
     });
+  });
+
+  it('rejects cancelEvent with 409 LIFECYCLE_OPERATION_PENDING when any scheduled session has pending UPDATE', async () => {
+    const ticketing = makeMockTicketingClient();
+    const tx = {
+      $queryRaw: jest.fn(async () => makeLockedEventRow('PUBLISHED')),
+      session: {
+        findMany: jest.fn(async () => [
+          { id: SESSION_ID, venueId: VENUE_ID, pendingOperation: 'UPDATE' },
+        ]),
+      },
+      event: { update: jest.fn() },
+    };
+
+    await expect(
+      new EventsService(makeMockPrisma(tx), ticketing, makeMockPosterStorage()).cancelEvent(
+        TENANT_ID,
+        EVENT_ID,
+      ),
+    ).rejects.toMatchObject({
+      status: HttpStatus.CONFLICT,
+      code: ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
+    });
+    expect(tx.event.update).not.toHaveBeenCalled();
+    expect(ticketing.closeSessionSales).not.toHaveBeenCalled();
+  });
+
+  it('filters public events inclusively by fromDate/toDate, combines city+date on the same session, and reuses identical where clause for findMany and count', async () => {
+    const makePrismaForList = (total = 1) => {
+      const findMany = jest.fn(async (_args: unknown) => [makeEventRow({ status: 'PUBLISHED' })]);
+      const count = jest.fn(async (_args: unknown) => total);
+      const prisma = {
+        $transaction: jest.fn(async (ops: Promise<unknown>[]) => Promise.all(ops)),
+        event: { findMany, count },
+      } as unknown as PrismaService;
+      return { prisma, findMany, count };
+    };
+
+    // No date filters -> no sessions.some filter
+    {
+      const { prisma, findMany, count } = makePrismaForList(0);
+      const service = new EventsService(prisma, makeMockTicketingClient(), makeMockPosterStorage());
+      const res = await service.listPublishedEvents({ page: 2, limit: 5 });
+      const findWhere = (findMany.mock.calls[0]?.[0] as { where: Record<string, unknown> }).where;
+      const countWhere = (count.mock.calls[0]?.[0] as { where: Record<string, unknown> }).where;
+      expect(findWhere).toEqual(countWhere);
+      expect(findWhere).not.toHaveProperty('sessions');
+      expect(res).toMatchObject({ total: 0, page: 2, limit: 5, totalPages: 1 });
+    }
+
+    // Only fromDate
+    {
+      const { prisma, findMany, count } = makePrismaForList(7);
+      const service = new EventsService(prisma, makeMockTicketingClient(), makeMockPosterStorage());
+      const res = await service.listPublishedEvents({ fromDate: '2027-01-05', page: 1, limit: 3 });
+      const findWhere = (findMany.mock.calls[0]?.[0] as { where: Record<string, unknown> }).where;
+      const countWhere = (count.mock.calls[0]?.[0] as { where: Record<string, unknown> }).where;
+      expect(findWhere).toEqual(countWhere);
+      expect(findWhere).toEqual({
+        status: 'PUBLISHED',
+        pendingOperation: null,
+        sessions: {
+          some: {
+            status: 'SCHEDULED',
+            pendingOperation: null,
+            sessionDate: { gte: new Date('2027-01-05T00:00:00.000Z') },
+          },
+        },
+      });
+      expect(res).toMatchObject({ total: 7, page: 1, limit: 3, totalPages: 3 });
+    }
+
+    // Only toDate
+    {
+      const { prisma, findMany, count } = makePrismaForList(1);
+      const service = new EventsService(prisma, makeMockTicketingClient(), makeMockPosterStorage());
+      await service.listPublishedEvents({ toDate: '2027-01-20', page: 1, limit: 10 });
+      const findWhere = (findMany.mock.calls[0]?.[0] as { where: Record<string, unknown> }).where;
+      const countWhere = (count.mock.calls[0]?.[0] as { where: Record<string, unknown> }).where;
+      expect(findWhere).toEqual(countWhere);
+      expect(findWhere).toEqual({
+        status: 'PUBLISHED',
+        pendingOperation: null,
+        sessions: {
+          some: {
+            status: 'SCHEDULED',
+            pendingOperation: null,
+            sessionDate: { lte: new Date('2027-01-20T00:00:00.000Z') },
+          },
+        },
+      });
+    }
+
+    // Both fromDate + toDate + city + category + search: same individual session predicate
+    {
+      const { prisma, findMany, count } = makePrismaForList(12);
+      const service = new EventsService(prisma, makeMockTicketingClient(), makeMockPosterStorage());
+      const res = await service.listPublishedEvents({
+        fromDate: '2027-01-05',
+        toDate: '2027-01-05',
+        city: ' Tehran ',
+        category: 'CONCERT',
+        search: ' Gala ',
+        page: 2,
+        limit: 5,
+      });
+      const findWhere = (findMany.mock.calls[0]?.[0] as { where: Record<string, unknown> }).where;
+      const countWhere = (count.mock.calls[0]?.[0] as { where: Record<string, unknown> }).where;
+      expect(findWhere).toEqual(countWhere);
+      expect(findWhere).toEqual({
+        status: 'PUBLISHED',
+        pendingOperation: null,
+        category: 'CONCERT',
+        title: { contains: 'Gala', mode: 'insensitive' },
+        sessions: {
+          some: {
+            status: 'SCHEDULED',
+            pendingOperation: null,
+            venue: { city: { equals: 'Tehran', mode: 'insensitive' } },
+            sessionDate: {
+              gte: new Date('2027-01-05T00:00:00.000Z'),
+              lte: new Date('2027-01-05T00:00:00.000Z'),
+            },
+          },
+        },
+      });
+      expect(res).toMatchObject({ total: 12, page: 2, limit: 5, totalPages: 3 });
+    }
+  });
+
+  it('rejects malformed, impossible, or reversed fromDate/toDate ranges with 400 VALIDATION_ERROR without querying DB', async () => {
+    const findMany = jest.fn();
+    const count = jest.fn();
+    const prisma = {
+      $transaction: jest.fn(),
+      event: { findMany, count },
+    } as unknown as PrismaService;
+    const service = new EventsService(prisma, makeMockTicketingClient(), makeMockPosterStorage());
+
+    for (const badQuery of [
+      { fromDate: '2027-01-20', toDate: '2027-01-05' },
+      { fromDate: '2027-1-5' },
+      { toDate: '2027-01-20T00:00:00Z' },
+      { fromDate: '2027-02-30' },
+      { toDate: '2027-04-31' },
+      { fromDate: ' 2027-01-05' },
+      { fromDate: '2027-01-05' as unknown as string, toDate: 123 as unknown as string },
+    ]) {
+      await expect(service.listPublishedEvents(badQuery)).rejects.toMatchObject({
+        status: HttpStatus.BAD_REQUEST,
+      });
+    }
+
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+    expect(findMany).not.toHaveBeenCalled();
+    expect(count).not.toHaveBeenCalled();
   });
 });
 

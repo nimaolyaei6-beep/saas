@@ -37,3 +37,8 @@ export type OrderItem = Prisma.OrderItemModel
  * 
  */
 export type Payment = Prisma.PaymentModel
+/**
+ * Model SessionReservationControl
+ * 
+ */
+export type SessionReservationControl = Prisma.SessionReservationControlModel

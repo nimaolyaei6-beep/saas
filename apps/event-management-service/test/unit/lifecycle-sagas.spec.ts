@@ -1217,4 +1217,235 @@ describe('Event Management saga fencing & strict client checks', () => {
       await runOperationScenario(op, 'resolve', 'resolve');
     }
   });
+
+  it('strictly validates inspectSessionsInventoryBatch against unexpected, duplicate, omitted, and inconsistent seat counts', async () => {
+    const client = new TicketingClientService({
+      get: (key: string) =>
+        key === 'TICKETING_SERVICE_URL'
+          ? 'http://127.0.0.1:3003'
+          : key === 'INTERNAL_SERVICE_KEY'
+            ? 'test-key-1234567890'
+            : 5_000,
+    } as unknown as ConfigService<AppEnvConfig, true>);
+
+    const mockFetch = (sessions: unknown[]) =>
+      jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ success: true, data: { sessions } }),
+      } as Response);
+
+    try {
+      mockFetch([
+        {
+          sessionId: SESSION_ID,
+          totalSeats: 10,
+          soldSeats: 2,
+          activeReservedSeats: 3,
+          availableSeats: 5,
+        },
+      ]);
+      const valid = await client.inspectSessionsInventoryBatch([SESSION_ID]);
+      expect(valid.sessions).toEqual([
+        {
+          sessionId: SESSION_ID,
+          totalSeats: 10,
+          soldSeats: 2,
+          activeReservedSeats: 3,
+          availableSeats: 5,
+        },
+      ]);
+
+      // Unexpected sessionId
+      mockFetch([
+        {
+          sessionId: SESSION_ID_2,
+          totalSeats: 10,
+          soldSeats: 0,
+          activeReservedSeats: 0,
+          availableSeats: 10,
+        },
+      ]);
+      await expect(client.inspectSessionsInventoryBatch([SESSION_ID])).rejects.toMatchObject({
+        status: HttpStatus.SERVICE_UNAVAILABLE,
+        code: ERROR_CODES.TICKETING_SERVICE_UNAVAILABLE,
+      });
+
+      // Duplicate sessionId
+      mockFetch([
+        makeEmptyInventory(SESSION_ID),
+        makeEmptyInventory(SESSION_ID),
+      ]);
+      await expect(client.inspectSessionsInventoryBatch([SESSION_ID])).rejects.toMatchObject({
+        status: HttpStatus.SERVICE_UNAVAILABLE,
+        code: ERROR_CODES.TICKETING_SERVICE_UNAVAILABLE,
+      });
+
+      // Missing requested sessionId
+      mockFetch([]);
+      await expect(client.inspectSessionsInventoryBatch([SESSION_ID])).rejects.toMatchObject({
+        status: HttpStatus.SERVICE_UNAVAILABLE,
+        code: ERROR_CODES.TICKETING_SERVICE_UNAVAILABLE,
+      });
+
+      // Sum mismatch (sold + activeReserved + available !== total)
+      mockFetch([
+        {
+          sessionId: SESSION_ID,
+          totalSeats: 10,
+          soldSeats: 2,
+          activeReservedSeats: 2,
+          availableSeats: 5,
+        },
+      ]);
+      await expect(client.inspectSessionsInventoryBatch([SESSION_ID])).rejects.toMatchObject({
+        status: HttpStatus.SERVICE_UNAVAILABLE,
+        code: ERROR_CODES.TICKETING_SERVICE_UNAVAILABLE,
+      });
+    } finally {
+      jest.restoreAllMocks();
+    }
+  });
+
+  it('calls Ticketing update-gate endpoints cleanly and preserves known upstream 409 conflict codes in details.upstreamCode', async () => {
+    const client = new TicketingClientService({
+      get: (key: string) =>
+        key === 'TICKETING_SERVICE_URL'
+          ? 'http://127.0.0.1:3003'
+          : key === 'INTERNAL_SERVICE_KEY'
+            ? 'test-key-1234567890'
+            : 5_000,
+    } as unknown as ConfigService<AppEnvConfig, true>);
+
+    const opId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+
+    try {
+      const fetchSpy = jest
+        .spyOn(globalThis, 'fetch')
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            data: {
+              sessionId: SESSION_ID,
+              operationId: opId,
+              fencingToken: 1,
+              acceptedRevision: 1,
+              acquired: true,
+              alreadyHeld: false,
+            },
+          }),
+        } as Response)
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            data: {
+              sessionId: SESSION_ID,
+              operationId: opId,
+              fencingToken: 1,
+              acceptedRevision: 2,
+              alreadySynced: false,
+            },
+          }),
+        } as Response)
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            data: {
+              sessionId: SESSION_ID,
+              operationId: opId,
+              fencingToken: 1,
+              acceptedRevision: 2,
+              released: true,
+              alreadyReleased: false,
+            },
+          }),
+        } as Response)
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 409,
+          json: async () => ({
+            success: false,
+            error: {
+              code: 'STALE_GATE_OWNER',
+              message: 'Gate ownership changed',
+            },
+          }),
+        } as Response)
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 409,
+          json: async () => ({
+            success: false,
+            error: {
+              code: 'UNKNOWN_FUTURE_CODE',
+              message: 'Conflict',
+            },
+          }),
+        } as Response);
+
+      const acquired = await client.acquireSessionUpdateGate(SESSION_ID, {
+        operationId: opId,
+        fencingToken: 1,
+        expectedRevision: 1,
+        alreadySyncedTargetRevision: 2,
+      });
+      expect(acquired.acquired).toBe(true);
+      expect(String(fetchSpy.mock.calls[0][0])).toBe(
+        `http://127.0.0.1:3003/api/v1/internal/sessions/${SESSION_ID}/update-gate/acquire`,
+      );
+
+      const synced = await client.syncSessionAcceptedRevision(SESSION_ID, {
+        operationId: opId,
+        fencingToken: 1,
+        expectedRevision: 1,
+        newRevision: 2,
+      });
+      expect(synced.acceptedRevision).toBe(2);
+      expect(String(fetchSpy.mock.calls[1][0])).toBe(
+        `http://127.0.0.1:3003/api/v1/internal/sessions/${SESSION_ID}/update-gate/sync-revision`,
+      );
+
+      const released = await client.releaseSessionUpdateGate(SESSION_ID, {
+        operationId: opId,
+        fencingToken: 1,
+        expectedRevision: 2,
+      });
+      expect(released.released).toBe(true);
+      expect(String(fetchSpy.mock.calls[2][0])).toBe(
+        `http://127.0.0.1:3003/api/v1/internal/sessions/${SESSION_ID}/update-gate/release`,
+      );
+
+      await expect(
+        client.acquireSessionUpdateGate(SESSION_ID, {
+          operationId: opId,
+          fencingToken: 1,
+          expectedRevision: 1,
+        }),
+      ).rejects.toMatchObject({
+        status: HttpStatus.CONFLICT,
+        code: ERROR_CODES.CONFLICT,
+        details: { upstreamCode: 'STALE_GATE_OWNER' },
+      });
+
+      await expect(
+        client.releaseSessionUpdateGate(SESSION_ID, {
+          operationId: opId,
+          fencingToken: 1,
+          expectedRevision: 2,
+        }),
+      ).rejects.toMatchObject({
+        status: HttpStatus.CONFLICT,
+        code: ERROR_CODES.CONFLICT,
+        details: undefined,
+      });
+    } finally {
+      jest.restoreAllMocks();
+    }
+  });
 });

@@ -54,7 +54,8 @@ export const ModelName = {
   SessionSeat: 'SessionSeat',
   Order: 'Order',
   OrderItem: 'OrderItem',
-  Payment: 'Payment'
+  Payment: 'Payment',
+  SessionReservationControl: 'SessionReservationControl'
 } as const
 
 export type ModelName = (typeof ModelName)[keyof typeof ModelName]
@@ -139,6 +140,22 @@ export const PaymentScalarFieldEnum = {
 } as const
 
 export type PaymentScalarFieldEnum = (typeof PaymentScalarFieldEnum)[keyof typeof PaymentScalarFieldEnum]
+
+
+export const SessionReservationControlScalarFieldEnum = {
+  sessionId: 'sessionId',
+  acceptedRevision: 'acceptedRevision',
+  activeGateOperationId: 'activeGateOperationId',
+  activeGateFencingToken: 'activeGateFencingToken',
+  activeGateAcquiredAt: 'activeGateAcquiredAt',
+  lastSyncedOperationId: 'lastSyncedOperationId',
+  lastReleasedOperationId: 'lastReleasedOperationId',
+  lastReleasedFencingToken: 'lastReleasedFencingToken',
+  createdAt: 'createdAt',
+  updatedAt: 'updatedAt'
+} as const
+
+export type SessionReservationControlScalarFieldEnum = (typeof SessionReservationControlScalarFieldEnum)[keyof typeof SessionReservationControlScalarFieldEnum]
 
 
 export const SortOrder = {

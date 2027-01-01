@@ -28,6 +28,9 @@ const EXPECTED_INTERNAL_ENDPOINTS = [
   'ticketing POST /api/v1/internal/sessions/:sessionId/retire-inventory',
   'ticketing GET /api/v1/internal/sessions/:sessionId/inventory-summary',
   'ticketing POST /api/v1/internal/sessions/inventory-summary',
+  'ticketing POST /api/v1/internal/sessions/:sessionId/update-gate/acquire',
+  'ticketing POST /api/v1/internal/sessions/:sessionId/update-gate/sync-revision',
+  'ticketing POST /api/v1/internal/sessions/:sessionId/update-gate/release',
 ];
 
 function collectControllerFiles(dir: string): string[] {

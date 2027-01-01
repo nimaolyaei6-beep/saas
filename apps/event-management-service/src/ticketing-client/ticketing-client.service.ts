@@ -20,6 +20,9 @@ export interface TicketingSeatSnapshot {
 
 export interface TicketingSessionInventoryPayload {
   sessionId: string;
+  sessionRevision?: number;
+  gateOperationId?: string;
+  gateFencingToken?: number;
   seats: TicketingSeatSnapshot[];
 }
 
@@ -62,8 +65,64 @@ export interface SessionInventorySummary {
   availableSeats: number;
 }
 
+export interface AcquireSessionUpdateGateResult {
+  sessionId: string;
+  operationId: string;
+  fencingToken: number;
+  acceptedRevision: number;
+  acquired: boolean;
+  alreadyHeld: boolean;
+}
+
+export interface SyncSessionAcceptedRevisionResult {
+  sessionId: string;
+  operationId: string;
+  fencingToken: number;
+  acceptedRevision: number;
+  alreadySynced: boolean;
+}
+
+export interface ReleaseSessionUpdateGateResult {
+  sessionId: string;
+  operationId: string;
+  fencingToken: number;
+  acceptedRevision: number;
+  released: boolean;
+  alreadyReleased: boolean;
+}
+
+const KNOWN_TICKETING_CONFLICT_CODES = [
+  'SESSION_UPDATE_GATE_CONFLICT',
+  'STALE_GATE_OWNER',
+  'SESSION_REVISION_MISMATCH',
+  'SESSION_NOT_SALEABLE',
+  'SESSION_SALES_CLOSED',
+  'INVENTORY_HISTORY_CONFLICT',
+] as const;
+
+export type TicketingConflictCode = (typeof KNOWN_TICKETING_CONFLICT_CODES)[number];
+
+export function getUpstreamTicketingConflictCode(error: unknown): TicketingConflictCode | null {
+  if (!(error instanceof AppException) || error.code !== ERROR_CODES.CONFLICT) {
+    return null;
+  }
+  const details = error.details as Record<string, unknown> | undefined;
+  const code = details?.upstreamCode;
+  if (
+    typeof code === 'string' &&
+    (KNOWN_TICKETING_CONFLICT_CODES as readonly string[]).includes(code)
+  ) {
+    return code as TicketingConflictCode;
+  }
+  return null;
+}
+
 function isNonNegativeInt(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0;
+}
+
+function isPositiveSafeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1;
 }
 
 function createAbortError(): Error {
@@ -355,10 +414,10 @@ export class TicketingClientService {
         }
         const rec = entry as Record<string, unknown>;
         const sid = typeof rec.sessionId === 'string' ? rec.sessionId : '';
-        if (!sid) {
+        if (!sid || !chunk.includes(sid) || byId.has(sid)) {
           throw new AppException(
             ERROR_CODES.TICKETING_SERVICE_UNAVAILABLE,
-            'Received inventory summary entry without sessionId from Ticketing Service',
+            'Received unexpected or duplicate inventory summary entry from Ticketing Service',
             HttpStatus.SERVICE_UNAVAILABLE,
           );
         }
@@ -379,6 +438,122 @@ export class TicketingClientService {
     return { sessions: aggregated };
   }
 
+  async acquireSessionUpdateGate(
+    sessionId: string,
+    payload: {
+      operationId: string;
+      fencingToken: number;
+      expectedRevision: number;
+      alreadySyncedTargetRevision?: number;
+    },
+  ): Promise<AcquireSessionUpdateGateResult> {
+    const data = await this.sendInternalRequest(
+      `/api/v1/internal/sessions/${encodeURIComponent(sessionId)}/update-gate/acquire`,
+      'POST',
+      payload,
+      'acquire-session-update-gate',
+    );
+    if (
+      data.sessionId !== sessionId ||
+      data.operationId !== payload.operationId ||
+      data.fencingToken !== payload.fencingToken ||
+      !isPositiveSafeInt(data.acceptedRevision) ||
+      typeof data.acquired !== 'boolean' ||
+      data.acquired !== true ||
+      typeof data.alreadyHeld !== 'boolean'
+    ) {
+      throw new AppException(
+        ERROR_CODES.TICKETING_SERVICE_UNAVAILABLE,
+        'Received invalid update gate acquisition response from Ticketing Service',
+        HttpStatus.SERVICE_UNAVAILABLE,
+      );
+    }
+    return {
+      sessionId: data.sessionId,
+      operationId: data.operationId,
+      fencingToken: data.fencingToken,
+      acceptedRevision: data.acceptedRevision,
+      acquired: data.acquired,
+      alreadyHeld: data.alreadyHeld,
+    };
+  }
+
+  async syncSessionAcceptedRevision(
+    sessionId: string,
+    payload: {
+      operationId: string;
+      fencingToken: number;
+      expectedRevision: number;
+      newRevision: number;
+    },
+  ): Promise<SyncSessionAcceptedRevisionResult> {
+    const data = await this.sendInternalRequest(
+      `/api/v1/internal/sessions/${encodeURIComponent(sessionId)}/update-gate/sync-revision`,
+      'POST',
+      payload,
+      'sync-session-accepted-revision',
+    );
+    if (
+      data.sessionId !== sessionId ||
+      data.operationId !== payload.operationId ||
+      data.fencingToken !== payload.fencingToken ||
+      data.acceptedRevision !== payload.newRevision ||
+      typeof data.alreadySynced !== 'boolean'
+    ) {
+      throw new AppException(
+        ERROR_CODES.TICKETING_SERVICE_UNAVAILABLE,
+        'Received invalid accepted revision sync response from Ticketing Service',
+        HttpStatus.SERVICE_UNAVAILABLE,
+      );
+    }
+    return {
+      sessionId: data.sessionId,
+      operationId: data.operationId,
+      fencingToken: data.fencingToken,
+      acceptedRevision: data.acceptedRevision,
+      alreadySynced: data.alreadySynced,
+    };
+  }
+
+  async releaseSessionUpdateGate(
+    sessionId: string,
+    payload: {
+      operationId: string;
+      fencingToken: number;
+      expectedRevision: number;
+    },
+  ): Promise<ReleaseSessionUpdateGateResult> {
+    const data = await this.sendInternalRequest(
+      `/api/v1/internal/sessions/${encodeURIComponent(sessionId)}/update-gate/release`,
+      'POST',
+      payload,
+      'release-session-update-gate',
+    );
+    if (
+      data.sessionId !== sessionId ||
+      data.operationId !== payload.operationId ||
+      data.fencingToken !== payload.fencingToken ||
+      data.acceptedRevision !== payload.expectedRevision ||
+      typeof data.released !== 'boolean' ||
+      data.released !== true ||
+      typeof data.alreadyReleased !== 'boolean'
+    ) {
+      throw new AppException(
+        ERROR_CODES.TICKETING_SERVICE_UNAVAILABLE,
+        'Received invalid update gate release response from Ticketing Service',
+        HttpStatus.SERVICE_UNAVAILABLE,
+      );
+    }
+    return {
+      sessionId: data.sessionId,
+      operationId: data.operationId,
+      fencingToken: data.fencingToken,
+      acceptedRevision: data.acceptedRevision,
+      released: data.released,
+      alreadyReleased: data.alreadyReleased,
+    };
+  }
+
   private parseInventorySummaryItem(
     data: Record<string, unknown>,
     expectedSessionId: string,
@@ -388,7 +563,8 @@ export class TicketingClientService {
       !isNonNegativeInt(data.totalSeats) ||
       !isNonNegativeInt(data.soldSeats) ||
       !isNonNegativeInt(data.activeReservedSeats) ||
-      !isNonNegativeInt(data.availableSeats)
+      !isNonNegativeInt(data.availableSeats) ||
+      data.soldSeats + data.activeReservedSeats + data.availableSeats !== data.totalSeats
     ) {
       throw new AppException(
         ERROR_CODES.TICKETING_SERVICE_UNAVAILABLE,
@@ -585,6 +761,7 @@ export class TicketingClientService {
 
       if (response.status === HttpStatus.CONFLICT) {
         let message = 'Ticketing Service rejected the inventory operation due to a conflict';
+        let upstreamCode: string | undefined;
         try {
           const parsed = (await readJsonWithAbort(response, controller.signal)) as Record<
             string,
@@ -594,10 +771,21 @@ export class TicketingClientService {
           if (typeof errObj?.message === 'string') {
             message = errObj.message;
           }
+          if (
+            typeof errObj?.code === 'string' &&
+            (KNOWN_TICKETING_CONFLICT_CODES as readonly string[]).includes(errObj.code)
+          ) {
+            upstreamCode = errObj.code;
+          }
         } catch {
           // Keep default conflict message
         }
-        throw new AppException(ERROR_CODES.CONFLICT, message, HttpStatus.CONFLICT);
+        throw new AppException(
+          ERROR_CODES.CONFLICT,
+          message,
+          HttpStatus.CONFLICT,
+          upstreamCode ? { upstreamCode } : undefined,
+        );
       }
 
       if (!response.ok) {

@@ -23,6 +23,7 @@ function makeEventClient(overrides: Record<string, unknown> = {}) {
       sessionStatus: 'SCHEDULED',
       eventPendingOperation: null,
       sessionPendingOperation: null,
+      sessionRevision: 1,
       salesEligible: true,
       venueId: '77777777-7777-4777-8777-777777777777',
       venueName: 'Hall',
@@ -49,6 +50,12 @@ describe('SessionSeatsService', () => {
             salesClosed: false,
           },
         ]),
+      },
+      sessionReservationControl: {
+        findUnique: jest.fn(async () => ({
+          acceptedRevision: 1,
+          activeGateOperationId: null,
+        })),
       },
     } as unknown as PrismaService;
 
@@ -81,7 +88,21 @@ describe('SessionSeatsService', () => {
 
   it('refuses to reopen a session with salesClosed tombstones during delayed syncInventory', async () => {
     const tx = {
-      $queryRaw: jest.fn(async () => [{ locked: '' }]),
+      $queryRaw: jest
+        .fn<() => Promise<unknown>>()
+        .mockResolvedValueOnce([{ locked: '' }])
+        .mockResolvedValueOnce([
+          {
+            session_id: SESSION_ID,
+            accepted_revision: 1,
+            active_gate_operation_id: null,
+            active_gate_fencing_token: null,
+            active_gate_acquired_at: null,
+            last_synced_operation_id: null,
+            last_released_operation_id: null,
+            last_released_fencing_token: null,
+          },
+        ]),
       sessionSeat: {
         findMany: jest.fn(async () => [
           {
@@ -127,7 +148,21 @@ describe('SessionSeatsService', () => {
 
   it('rejects deleting obsolete seats referenced by order history with 409 INVENTORY_HISTORY_CONFLICT', async () => {
     const tx = {
-      $queryRaw: jest.fn(async () => [{ locked: '' }]),
+      $queryRaw: jest
+        .fn<() => Promise<unknown>>()
+        .mockResolvedValueOnce([{ locked: '' }])
+        .mockResolvedValueOnce([
+          {
+            session_id: SESSION_ID,
+            accepted_revision: 1,
+            active_gate_operation_id: null,
+            active_gate_fencing_token: null,
+            active_gate_acquired_at: null,
+            last_synced_operation_id: null,
+            last_released_operation_id: null,
+            last_released_fencing_token: null,
+          },
+        ]),
       sessionSeat: {
         findMany: jest.fn(async () => [
           {
@@ -239,6 +274,12 @@ describe('SessionSeatsService', () => {
           },
         ]),
       },
+      sessionReservationControl: {
+        findUnique: jest.fn(async () => ({
+          acceptedRevision: 1,
+          activeGateOperationId: null,
+        })),
+      },
     } as unknown as PrismaService;
 
     const pendingRes = await new SessionSeatsService(
@@ -288,5 +329,426 @@ describe('SessionSeatsService', () => {
     });
     const errors = await validate(overflowDto);
     expect(errors.some((e) => e.property === 'seatNumber')).toBe(true);
+  });
+
+  it('reports salesOpen: false when reservation control is missing, gated, or has mismatched acceptedRevision', async () => {
+    const seats = [
+      {
+        id: 'ss-1',
+        seatId: SEAT_1,
+        rowLabelSnapshot: 'A',
+        seatNumberSnapshot: 1,
+        status: 'AVAILABLE',
+        salesClosed: false,
+      },
+    ];
+    for (const control of [
+      null,
+      { acceptedRevision: 1, activeGateOperationId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' },
+      { acceptedRevision: 2, activeGateOperationId: null },
+    ]) {
+      const prisma = {
+        sessionSeat: { findMany: jest.fn(async () => seats) },
+        sessionReservationControl: { findUnique: jest.fn(async () => control) },
+      } as unknown as PrismaService;
+      const res = await new SessionSeatsService(
+        prisma,
+        makeEventClient({ sessionRevision: 1 }),
+      ).getPublicSessionSeats(SESSION_ID);
+      expect(res.salesOpen).toBe(false);
+    }
+  });
+
+  it('honors update gate ownership in syncInventory and initializes control row without downgrading revision', async () => {
+    const opA = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const opB = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+
+    const makeBaseControl = (overrides: Record<string, unknown> = {}) => ({
+      session_id: SESSION_ID,
+      accepted_revision: 1,
+      active_gate_operation_id: null,
+      active_gate_fencing_token: null,
+      active_gate_acquired_at: null,
+      last_synced_operation_id: null,
+      last_released_operation_id: null,
+      last_released_fencing_token: null,
+      ...overrides,
+    });
+
+    // Rejects ungated sync while gate active
+    const txGatedReject = {
+      $queryRaw: jest
+        .fn<() => Promise<unknown>>()
+        .mockResolvedValueOnce([{ locked: '' }])
+        .mockResolvedValueOnce([
+          makeBaseControl({ active_gate_operation_id: opA, active_gate_fencing_token: 1 }),
+        ]),
+      sessionSeat: { findMany: jest.fn() },
+    };
+    await expect(
+      new SessionSeatsService(
+        { $transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) => cb(txGatedReject)) } as unknown as PrismaService,
+        makeEventClient(),
+      ).syncInventory({
+        sessions: [{ sessionId: SESSION_ID, seats: [{ seatId: SEAT_1, rowLabel: 'A', seatNumber: 1 }] }],
+      }),
+    ).rejects.toMatchObject({
+      status: HttpStatus.CONFLICT,
+      code: ERROR_CODES.SESSION_UPDATE_GATE_CONFLICT,
+    });
+
+    // Rejects wrong operationId / wrong fencing token
+    const txWrongOp = {
+      $queryRaw: jest
+        .fn<() => Promise<unknown>>()
+        .mockResolvedValueOnce([{ locked: '' }])
+        .mockResolvedValueOnce([
+          makeBaseControl({ active_gate_operation_id: opA, active_gate_fencing_token: 2 }),
+        ]),
+      sessionSeat: { findMany: jest.fn() },
+    };
+    await expect(
+      new SessionSeatsService(
+        { $transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) => cb(txWrongOp)) } as unknown as PrismaService,
+        makeEventClient(),
+      ).syncInventory({
+        sessions: [
+          {
+            sessionId: SESSION_ID,
+            gateOperationId: opB,
+            gateFencingToken: 2,
+            seats: [{ seatId: SEAT_1, rowLabel: 'A', seatNumber: 1 }],
+          },
+        ],
+      }),
+    ).rejects.toMatchObject({
+      status: HttpStatus.CONFLICT,
+      code: ERROR_CODES.SESSION_UPDATE_GATE_CONFLICT,
+    });
+
+    const txWrongToken = {
+      $queryRaw: jest
+        .fn<() => Promise<unknown>>()
+        .mockResolvedValueOnce([{ locked: '' }])
+        .mockResolvedValueOnce([
+          makeBaseControl({ active_gate_operation_id: opA, active_gate_fencing_token: 2 }),
+        ]),
+      sessionSeat: { findMany: jest.fn() },
+    };
+    await expect(
+      new SessionSeatsService(
+        { $transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) => cb(txWrongToken)) } as unknown as PrismaService,
+        makeEventClient(),
+      ).syncInventory({
+        sessions: [
+          {
+            sessionId: SESSION_ID,
+            gateOperationId: opA,
+            gateFencingToken: 1,
+            seats: [{ seatId: SEAT_1, rowLabel: 'A', seatNumber: 1 }],
+          },
+        ],
+      }),
+    ).rejects.toMatchObject({
+      status: HttpStatus.CONFLICT,
+      code: ERROR_CODES.STALE_GATE_OWNER,
+    });
+
+    // Initializes missing control row on first sync
+    const createControl = jest.fn(async () => ({}));
+    const txInit = {
+      $queryRaw: jest
+        .fn<() => Promise<unknown>>()
+        .mockResolvedValueOnce([{ locked: '' }])
+        .mockResolvedValueOnce([]),
+      sessionSeat: {
+        findMany: jest.fn(async () => []),
+        createMany: jest.fn(async () => ({ count: 1 })),
+        update: jest.fn(),
+        deleteMany: jest.fn(),
+      },
+      sessionReservationControl: {
+        create: createControl,
+        update: jest.fn(),
+      },
+    };
+    await new SessionSeatsService(
+      { $transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) => cb(txInit)) } as unknown as PrismaService,
+      makeEventClient(),
+    ).syncInventory({
+      sessions: [
+        {
+          sessionId: SESSION_ID,
+          sessionRevision: 3,
+          seats: [{ seatId: SEAT_1, rowLabel: 'A', seatNumber: 1 }],
+        },
+      ],
+    });
+    expect(createControl).toHaveBeenCalledWith({
+      data: { sessionId: SESSION_ID, acceptedRevision: 3 },
+    });
+
+    // Never downgrades acceptedRevision on ungated sync
+    const updateControl = jest.fn(async () => ({}));
+    const txNoDowngrade = {
+      $queryRaw: jest
+        .fn<() => Promise<unknown>>()
+        .mockResolvedValueOnce([{ locked: '' }])
+        .mockResolvedValueOnce([makeBaseControl({ accepted_revision: 5 })]),
+      sessionSeat: {
+        findMany: jest.fn(async () => []),
+        createMany: jest.fn(async () => ({ count: 1 })),
+        update: jest.fn(),
+        deleteMany: jest.fn(),
+      },
+      sessionReservationControl: {
+        create: jest.fn(),
+        update: updateControl,
+      },
+    };
+    await new SessionSeatsService(
+      { $transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) => cb(txNoDowngrade)) } as unknown as PrismaService,
+      makeEventClient(),
+    ).syncInventory({
+      sessions: [
+        {
+          sessionId: SESSION_ID,
+          sessionRevision: 2,
+          seats: [{ seatId: SEAT_1, rowLabel: 'A', seatNumber: 1 }],
+        },
+      ],
+    });
+    expect(updateControl).not.toHaveBeenCalled();
+  });
+
+  it('acquires, advances acceptedRevision, and releases update gates with fencing protection including newer reconciler epoch release', async () => {
+    const opA = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const opB = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const dbNow = new Date('2027-01-02T12:00:00.000Z');
+
+    const makeControlRow = (overrides: Record<string, unknown> = {}) => ({
+      session_id: SESSION_ID,
+      accepted_revision: 1,
+      active_gate_operation_id: null,
+      active_gate_fencing_token: null,
+      active_gate_acquired_at: null,
+      last_synced_operation_id: null,
+      last_released_operation_id: null,
+      last_released_fencing_token: null,
+      ...overrides,
+    });
+
+    // Acquire fresh gate
+    const acqUpdate = jest.fn(async () => ({}));
+    const txAcq = {
+      $queryRaw: jest
+        .fn<() => Promise<unknown>>()
+        .mockResolvedValueOnce([{ locked: '' }])
+        .mockResolvedValueOnce([{ db_now: dbNow }])
+        .mockResolvedValueOnce([makeControlRow()]),
+      sessionReservationControl: { update: acqUpdate },
+    };
+    const acqRes = await new SessionSeatsService(
+      { $transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) => cb(txAcq)) } as unknown as PrismaService,
+      makeEventClient(),
+    ).acquireUpdateGate(SESSION_ID, { operationId: opA, fencingToken: 1, expectedRevision: 1 });
+    expect(acqRes).toEqual({
+      sessionId: SESSION_ID,
+      operationId: opA,
+      fencingToken: 1,
+      acceptedRevision: 1,
+      acquired: true,
+      alreadyHeld: false,
+    });
+    expect(acqUpdate).toHaveBeenCalledTimes(1);
+
+    // Acquire conflict with different operationId
+    const txAcqConflict = {
+      $queryRaw: jest
+        .fn<() => Promise<unknown>>()
+        .mockResolvedValueOnce([{ locked: '' }])
+        .mockResolvedValueOnce([{ db_now: dbNow }])
+        .mockResolvedValueOnce([
+          makeControlRow({ active_gate_operation_id: opA, active_gate_fencing_token: 1 }),
+        ]),
+      sessionReservationControl: { update: jest.fn() },
+    };
+    await expect(
+      new SessionSeatsService(
+        { $transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) => cb(txAcqConflict)) } as unknown as PrismaService,
+        makeEventClient(),
+      ).acquireUpdateGate(SESSION_ID, { operationId: opB, fencingToken: 1, expectedRevision: 1 }),
+    ).rejects.toMatchObject({
+      status: HttpStatus.CONFLICT,
+      code: ERROR_CODES.SESSION_UPDATE_GATE_CONFLICT,
+    });
+
+    // Reacquire same op with higher fencingToken advances token
+    const tokenBumpUpdate = jest.fn(async () => ({}));
+    const txReacq = {
+      $queryRaw: jest
+        .fn<() => Promise<unknown>>()
+        .mockResolvedValueOnce([{ locked: '' }])
+        .mockResolvedValueOnce([{ db_now: dbNow }])
+        .mockResolvedValueOnce([
+          makeControlRow({ active_gate_operation_id: opA, active_gate_fencing_token: 1 }),
+        ]),
+      sessionReservationControl: { update: tokenBumpUpdate },
+    };
+    const reacqRes = await new SessionSeatsService(
+      { $transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) => cb(txReacq)) } as unknown as PrismaService,
+      makeEventClient(),
+    ).acquireUpdateGate(SESSION_ID, { operationId: opA, fencingToken: 2, expectedRevision: 1 });
+    expect(reacqRes.alreadyHeld).toBe(true);
+    expect(tokenBumpUpdate).toHaveBeenCalledWith({
+      where: { sessionId: SESSION_ID },
+      data: { activeGateFencingToken: 2 },
+    });
+
+    // Sync revision rejects non-monotonic newRevision <= expectedRevision
+    await expect(
+      new SessionSeatsService(
+        { $transaction: jest.fn() } as unknown as PrismaService,
+        makeEventClient(),
+      ).syncAcceptedRevision(SESSION_ID, {
+        operationId: opA,
+        fencingToken: 2,
+        expectedRevision: 2,
+        newRevision: 2,
+      }),
+    ).rejects.toMatchObject({
+      status: HttpStatus.BAD_REQUEST,
+      code: ERROR_CODES.VALIDATION_ERROR,
+    });
+
+    // Sync revision succeeds for matching owner
+    const syncRevUpdate = jest.fn(async () => ({}));
+    const txSyncRev = {
+      $queryRaw: jest
+        .fn<() => Promise<unknown>>()
+        .mockResolvedValueOnce([{ locked: '' }])
+        .mockResolvedValueOnce([
+          makeControlRow({ active_gate_operation_id: opA, active_gate_fencing_token: 2 }),
+        ]),
+      sessionReservationControl: { update: syncRevUpdate },
+    };
+    const syncRevRes = await new SessionSeatsService(
+      { $transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) => cb(txSyncRev)) } as unknown as PrismaService,
+      makeEventClient(),
+    ).syncAcceptedRevision(SESSION_ID, {
+      operationId: opA,
+      fencingToken: 2,
+      expectedRevision: 1,
+      newRevision: 2,
+    });
+    expect(syncRevRes.acceptedRevision).toBe(2);
+    expect(syncRevRes.alreadySynced).toBe(false);
+
+    // Release rejects strictly lower stale fencing token
+    const txRelStale = {
+      $queryRaw: jest
+        .fn<() => Promise<unknown>>()
+        .mockResolvedValueOnce([{ locked: '' }])
+        .mockResolvedValueOnce([
+          makeControlRow({
+            accepted_revision: 2,
+            active_gate_operation_id: opA,
+            active_gate_fencing_token: 2,
+          }),
+        ]),
+      sessionReservationControl: { update: jest.fn() },
+    };
+    await expect(
+      new SessionSeatsService(
+        { $transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) => cb(txRelStale)) } as unknown as PrismaService,
+        makeEventClient(),
+      ).releaseUpdateGate(SESSION_ID, { operationId: opA, fencingToken: 1, expectedRevision: 2 }),
+    ).rejects.toMatchObject({
+      status: HttpStatus.CONFLICT,
+      code: ERROR_CODES.STALE_GATE_OWNER,
+    });
+
+    // Release allows newer reconciler epoch (fencingToken=3 > active=2) to finish releasing un-released gate
+    const relNewerUpdate = jest.fn(async () => ({}));
+    const txRelNewer = {
+      $queryRaw: jest
+        .fn<() => Promise<unknown>>()
+        .mockResolvedValueOnce([{ locked: '' }])
+        .mockResolvedValueOnce([
+          makeControlRow({
+            accepted_revision: 2,
+            active_gate_operation_id: opA,
+            active_gate_fencing_token: 2,
+            last_synced_operation_id: opA,
+          }),
+        ]),
+      sessionReservationControl: { update: relNewerUpdate },
+    };
+    const relNewerRes = await new SessionSeatsService(
+      { $transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) => cb(txRelNewer)) } as unknown as PrismaService,
+      makeEventClient(),
+    ).releaseUpdateGate(SESSION_ID, { operationId: opA, fencingToken: 3, expectedRevision: 2 });
+    expect(relNewerRes).toEqual({
+      sessionId: SESSION_ID,
+      operationId: opA,
+      fencingToken: 3,
+      acceptedRevision: 2,
+      released: true,
+      alreadyReleased: false,
+    });
+    expect(relNewerUpdate).toHaveBeenCalledWith({
+      where: { sessionId: SESSION_ID },
+      data: {
+        activeGateOperationId: null,
+        activeGateFencingToken: null,
+        activeGateAcquiredAt: null,
+        lastReleasedOperationId: opA,
+        lastReleasedFencingToken: 3,
+      },
+    });
+
+    // Release rejects mismatched revision
+    const txRelMismatch = {
+      $queryRaw: jest
+        .fn<() => Promise<unknown>>()
+        .mockResolvedValueOnce([{ locked: '' }])
+        .mockResolvedValueOnce([
+          makeControlRow({
+            accepted_revision: 1,
+            active_gate_operation_id: opA,
+            active_gate_fencing_token: 2,
+          }),
+        ]),
+      sessionReservationControl: { update: jest.fn() },
+    };
+    await expect(
+      new SessionSeatsService(
+        { $transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) => cb(txRelMismatch)) } as unknown as PrismaService,
+        makeEventClient(),
+      ).releaseUpdateGate(SESSION_ID, { operationId: opA, fencingToken: 2, expectedRevision: 2 }),
+    ).rejects.toMatchObject({
+      status: HttpStatus.CONFLICT,
+      code: ERROR_CODES.SESSION_REVISION_MISMATCH,
+    });
+
+    // Idempotent release retry when already released by same op and >= fencing token
+    const txRelIdemp = {
+      $queryRaw: jest
+        .fn<() => Promise<unknown>>()
+        .mockResolvedValueOnce([{ locked: '' }])
+        .mockResolvedValueOnce([
+          makeControlRow({
+            accepted_revision: 2,
+            last_released_operation_id: opA,
+            last_released_fencing_token: 3,
+          }),
+        ]),
+      sessionReservationControl: { update: jest.fn() },
+    };
+    const relIdempRes = await new SessionSeatsService(
+      { $transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) => cb(txRelIdemp)) } as unknown as PrismaService,
+      makeEventClient(),
+    ).releaseUpdateGate(SESSION_ID, { operationId: opA, fencingToken: 3, expectedRevision: 2 });
+    expect(relIdempRes.alreadyReleased).toBe(true);
   });
 });

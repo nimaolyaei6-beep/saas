@@ -16,9 +16,12 @@ import { InternalServiceKeyGuard } from '../auth/guards/internal-service-key.gua
 import { ResponseMessage } from '../common/decorators/response-message.decorator.js';
 import { INTERNAL_SERVICE_KEY_HEADER } from '../identity-client/identity-client.service.js';
 import {
+  AcquireUpdateGateDto,
   CloseSalesDto,
+  ReleaseUpdateGateDto,
   RetireInventoryDto,
   SessionInventorySummaryBatchRequestDto,
+  SyncAcceptedRevisionDto,
   SyncInventoryDto,
 } from './dto/session-seat.dto.js';
 import { SessionSeatsService } from './session-seats.service.js';
@@ -86,5 +89,44 @@ export class InternalSessionsController {
     @Body() dto: RetireInventoryDto,
   ) {
     return this.sessionSeatsService.retireInventory(sessionId, dto);
+  }
+
+  @Post(':sessionId/update-gate/acquire')
+  @HttpCode(HttpStatus.OK)
+  @ResponseMessage('Session update gate acquired successfully')
+  @ApiOperation({
+    summary: 'Durably acquire per-session reservation gate under the shared session advisory lock',
+  })
+  acquireUpdateGate(
+    @Param('sessionId', new ParseUUIDPipe({ version: '4' })) sessionId: string,
+    @Body() dto: AcquireUpdateGateDto,
+  ) {
+    return this.sessionSeatsService.acquireUpdateGate(sessionId, dto);
+  }
+
+  @Post(':sessionId/update-gate/sync-revision')
+  @HttpCode(HttpStatus.OK)
+  @ResponseMessage('Session accepted revision synchronized successfully')
+  @ApiOperation({
+    summary: 'Advance accepted session revision while the owning update gate remains held',
+  })
+  syncAcceptedRevision(
+    @Param('sessionId', new ParseUUIDPipe({ version: '4' })) sessionId: string,
+    @Body() dto: SyncAcceptedRevisionDto,
+  ) {
+    return this.sessionSeatsService.syncAcceptedRevision(sessionId, dto);
+  }
+
+  @Post(':sessionId/update-gate/release')
+  @HttpCode(HttpStatus.OK)
+  @ResponseMessage('Session update gate released successfully')
+  @ApiOperation({
+    summary: 'Idempotently release per-session reservation gate after verifying revision consistency',
+  })
+  releaseUpdateGate(
+    @Param('sessionId', new ParseUUIDPipe({ version: '4' })) sessionId: string,
+    @Body() dto: ReleaseUpdateGateDto,
+  ) {
+    return this.sessionSeatsService.releaseUpdateGate(sessionId, dto);
   }
 }

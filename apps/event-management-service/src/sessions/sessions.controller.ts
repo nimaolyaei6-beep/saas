@@ -84,7 +84,10 @@ export class SessionsController {
 
   @Patch('sessions/:sessionId')
   @ResponseMessage('Session updated successfully')
-  @ApiOperation({ summary: 'Modify a session (permitted only while parent event is DRAFT and session is SCHEDULED)' })
+  @ApiOperation({
+    summary:
+      'Modify an eligible SCHEDULED session (permitted on DRAFT events, or on PUBLISHED events with zero sold/active-reserved seats)',
+  })
   @ApiOkResponse({ description: 'Updated session' })
   @ApiBadRequestResponse({ type: ApiErrorEnvelopeDto })
   @ApiConflictResponse({ type: ApiErrorEnvelopeDto })

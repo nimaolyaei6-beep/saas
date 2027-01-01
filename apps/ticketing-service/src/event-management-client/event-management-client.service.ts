@@ -33,6 +33,7 @@ export type UpstreamEventPendingOperation =
 
 export const UPSTREAM_SESSION_PENDING_OPERATIONS = [
   'INIT_INVENTORY',
+  'UPDATE',
   'CANCEL',
   'COMPLETE',
 ] as const;
@@ -46,6 +47,7 @@ export interface SessionTicketingContext {
   eventTitle: string;
   eventCategory: EventCategory;
   ticketPrice: string;
+  sessionRevision: number;
   eventStatus: UpstreamEventStatus;
   sessionStatus: UpstreamSessionStatus;
   eventPendingOperation: UpstreamEventPendingOperation | null;
@@ -132,6 +134,13 @@ function validateTicketingContextPayload(
     return null;
   }
   if (!isValidNonNegativeBigIntString(d.ticketPrice)) {
+    return null;
+  }
+  if (
+    typeof d.sessionRevision !== 'number' ||
+    !Number.isSafeInteger(d.sessionRevision) ||
+    d.sessionRevision < 1
+  ) {
     return null;
   }
   if (
@@ -232,6 +241,7 @@ function validateTicketingContextPayload(
     eventTitle: d.eventTitle,
     eventCategory: d.eventCategory as EventCategory,
     ticketPrice: d.ticketPrice,
+    sessionRevision: d.sessionRevision,
     eventStatus: d.eventStatus as UpstreamEventStatus,
     sessionStatus: d.sessionStatus as UpstreamSessionStatus,
     eventPendingOperation,

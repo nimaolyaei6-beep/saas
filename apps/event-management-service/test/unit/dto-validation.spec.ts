@@ -2,6 +2,7 @@ import 'reflect-metadata';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 import { CreateEventDto, UpdateEventDto } from '../../src/events/dto/event.dto.js';
+import { PublicEventQueryDto } from '../../src/events/dto/public-event-query.dto.js';
 import { CreateSessionDto, UpdateSessionDto } from '../../src/sessions/dto/session.dto.js';
 import { CreateTimeSlotDto, UpdateTimeSlotDto } from '../../src/time-slots/dto/time-slot.dto.js';
 import {
@@ -153,5 +154,41 @@ describe('DTO validation (optional vs nullable)', () => {
       seatNumber: i + 1,
     }));
     expect(await expectErrorProps(ReplaceSeatsDto, { seats: seats5001 })).toContain('seats');
+  });
+
+  it('PublicEventQueryDto validates optional YYYY-MM-DD calendar dates for fromDate and toDate', async () => {
+    expect(await expectErrorProps(PublicEventQueryDto, {})).toEqual([]);
+    expect(await expectErrorProps(PublicEventQueryDto, { fromDate: '2027-01-05' })).toEqual([]);
+    expect(await expectErrorProps(PublicEventQueryDto, { toDate: '2027-01-20' })).toEqual([]);
+    expect(
+      await expectErrorProps(PublicEventQueryDto, {
+        fromDate: '2028-02-29',
+        toDate: '2028-03-01',
+      }),
+    ).toEqual([]);
+
+    for (const invalidDate of [
+      '2027-1-5',
+      '05-01-2027',
+      '2027/01/05',
+      '2027-01-05T00:00:00Z',
+      ' 2027-01-05',
+      '2027-01-05 ',
+      '2027-02-29',
+      '2027-02-30',
+      '2027-04-31',
+      '2027-13-01',
+      '2027-00-10',
+      '',
+      null,
+      20270105,
+    ]) {
+      expect(await expectErrorProps(PublicEventQueryDto, { fromDate: invalidDate })).toContain(
+        'fromDate',
+      );
+      expect(await expectErrorProps(PublicEventQueryDto, { toDate: invalidDate })).toContain(
+        'toDate',
+      );
+    }
   });
 });

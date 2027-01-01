@@ -53,6 +53,7 @@ describeIfDb('Ticketing PostgreSQL concurrency & integrity (DB integration, mock
       sessionStatus: 'SCHEDULED',
       eventPendingOperation: null,
       sessionPendingOperation: null,
+      sessionRevision: 1,
       salesEligible: true,
       venueId: randomUUID(),
       venueName: 'Main Hall',

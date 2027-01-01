@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { HttpStatus, Injectable, Logger } from '@nestjs/common';
-import type { EventStatus, Prisma, SessionStatus } from '../../generated/prisma/client.js';
+import { Prisma, type EventStatus, type SessionStatus } from '../../generated/prisma/client.js';
 import { ERROR_CODES } from '../common/constants/error-codes.js';
 import {
   LIFECYCLE_LEASE_RENEW_INTERVAL_MS,
   LIFECYCLE_LEASE_SECONDS,
   MAX_SEATS_PER_SESSION,
+  SESSION_PENDING_OPERATIONS,
   computeLifecycleBackoffMs,
   type SessionPendingOperation,
 } from '../common/constants/inventory-limits.js';
@@ -28,6 +29,7 @@ import {
 import { PrismaService } from '../database/prisma.service.js';
 import {
   TicketingClientService,
+  getUpstreamTicketingConflictCode,
   type TicketingSeatSnapshot,
 } from '../ticketing-client/ticketing-client.service.js';
 import type { InternalTenantSessionsByDateRangeDto } from './dto/internal-batch-session-metadata.dto.js';
@@ -80,11 +82,234 @@ interface LockedSessionRow {
   event_id: string;
   venue_id: string;
   time_slot_id: string;
+  session_date: Date;
+  ticket_price: bigint;
   status: SessionStatus;
+  revision: number;
   pending_operation: string | null;
   pending_operation_attempts: number;
   pending_operation_claim_token: string | null;
   pending_operation_lease_expires_at: Date | null;
+  pending_update_payload: unknown;
+}
+
+const SESSION_PENDING_UPDATE_STAGES = [
+  'PREPARED',
+  'GATE_ACQUIRED',
+  'INVENTORY_SYNCED',
+  'ROLLING_BACK_INVENTORY',
+  'EM_UPDATED',
+  'REVISION_SYNCED',
+  'ABORTING',
+] as const;
+
+export type SessionPendingUpdateStage = (typeof SESSION_PENDING_UPDATE_STAGES)[number];
+
+export interface SessionPendingUpdateFields {
+  venueId: string;
+  timeSlotId: string;
+  sessionDate: string;
+  ticketPrice: string;
+}
+
+export type SessionUpdateAbortCode =
+  | 'SESSION_HAS_TICKET_ACTIVITY'
+  | 'SESSION_SCHEDULE_CONFLICT'
+  | 'SESSION_IMMUTABLE'
+  | 'CONFLICT'
+  | 'VENUE_INACTIVE'
+  | 'TIME_SLOT_INACTIVE'
+  | 'VENUE_NOT_FOUND'
+  | 'TIME_SLOT_NOT_FOUND'
+  | 'INVALID_SEAT_LAYOUT'
+  | 'VENUE_NO_SEATS'
+  | 'VALIDATION_ERROR';
+
+export interface SessionUpdateAbortReason {
+  code: SessionUpdateAbortCode;
+  message: string;
+  details?: unknown;
+}
+
+export interface SessionPendingUpdateRecord {
+  operationId: string;
+  ownerEpoch: number;
+  stage: SessionPendingUpdateStage;
+  baseRevision: number;
+  targetRevision: number;
+  previous: SessionPendingUpdateFields;
+  target: SessionPendingUpdateFields;
+  venueChanged: boolean;
+  previousSeats?: TicketingSeatSnapshot[];
+  targetSeats?: TicketingSeatSnapshot[];
+  abortReason?: SessionUpdateAbortReason;
+}
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const DATE_ONLY_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+const NON_NEGATIVE_INT_STRING_REGEX = /^\d+$/;
+
+const ABORT_CODES_SET = new Set<string>([
+  'SESSION_HAS_TICKET_ACTIVITY',
+  'SESSION_SCHEDULE_CONFLICT',
+  'SESSION_IMMUTABLE',
+  'CONFLICT',
+  'VENUE_INACTIVE',
+  'TIME_SLOT_INACTIVE',
+  'VENUE_NOT_FOUND',
+  'TIME_SLOT_NOT_FOUND',
+  'INVALID_SEAT_LAYOUT',
+  'VENUE_NO_SEATS',
+  'VALIDATION_ERROR',
+]);
+
+function isPositiveSafeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1;
+}
+
+function isKnownSessionPendingOperation(value: string): value is SessionPendingOperation {
+  return (SESSION_PENDING_OPERATIONS as readonly string[]).includes(value);
+}
+
+function parseSeatSnapshotArray(raw: unknown): TicketingSeatSnapshot[] | null {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_SEATS_PER_SESSION) {
+    return null;
+  }
+  const result: TicketingSeatSnapshot[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== 'object' || entry === null) return null;
+    const item = entry as Record<string, unknown>;
+    if (
+      typeof item.seatId !== 'string' ||
+      !UUID_REGEX.test(item.seatId) ||
+      typeof item.rowLabel !== 'string' ||
+      item.rowLabel.trim().length === 0 ||
+      typeof item.seatNumber !== 'number' ||
+      !Number.isSafeInteger(item.seatNumber) ||
+      item.seatNumber < 1
+    ) {
+      return null;
+    }
+    result.push({
+      seatId: item.seatId,
+      rowLabel: item.rowLabel,
+      seatNumber: item.seatNumber,
+    });
+  }
+  return result;
+}
+
+function parseUpdateFields(raw: unknown): SessionPendingUpdateFields | null {
+  if (typeof raw !== 'object' || raw === null) return null;
+  const rec = raw as Record<string, unknown>;
+  if (
+    typeof rec.venueId !== 'string' ||
+    !UUID_REGEX.test(rec.venueId) ||
+    typeof rec.timeSlotId !== 'string' ||
+    !UUID_REGEX.test(rec.timeSlotId) ||
+    typeof rec.sessionDate !== 'string' ||
+    !DATE_ONLY_REGEX.test(rec.sessionDate) ||
+    typeof rec.ticketPrice !== 'string' ||
+    !NON_NEGATIVE_INT_STRING_REGEX.test(rec.ticketPrice)
+  ) {
+    return null;
+  }
+  try {
+    dateStringToPrismaDate(rec.sessionDate);
+  } catch {
+    return null;
+  }
+  return {
+    venueId: rec.venueId,
+    timeSlotId: rec.timeSlotId,
+    sessionDate: rec.sessionDate,
+    ticketPrice: rec.ticketPrice,
+  };
+}
+
+export function parsePendingUpdatePayload(raw: unknown): SessionPendingUpdateRecord | null {
+  if (typeof raw !== 'object' || raw === null) return null;
+  const rec = raw as Record<string, unknown>;
+  if (
+    typeof rec.operationId !== 'string' ||
+    !UUID_REGEX.test(rec.operationId) ||
+    !isPositiveSafeInt(rec.ownerEpoch) ||
+    typeof rec.stage !== 'string' ||
+    !(SESSION_PENDING_UPDATE_STAGES as readonly string[]).includes(rec.stage) ||
+    !isPositiveSafeInt(rec.baseRevision) ||
+    !isPositiveSafeInt(rec.targetRevision) ||
+    rec.targetRevision !== rec.baseRevision + 1 ||
+    typeof rec.venueChanged !== 'boolean'
+  ) {
+    return null;
+  }
+
+  const previous = parseUpdateFields(rec.previous);
+  const target = parseUpdateFields(rec.target);
+  if (!previous || !target) {
+    return null;
+  }
+
+  let previousSeats: TicketingSeatSnapshot[] | undefined;
+  let targetSeats: TicketingSeatSnapshot[] | undefined;
+  if (rec.venueChanged) {
+    const parsedPrev = parseSeatSnapshotArray(rec.previousSeats);
+    const parsedTarget = parseSeatSnapshotArray(rec.targetSeats);
+    if (!parsedPrev || !parsedTarget) {
+      return null;
+    }
+    previousSeats = parsedPrev;
+    targetSeats = parsedTarget;
+  }
+
+  let abortReason: SessionUpdateAbortReason | undefined;
+  if (rec.abortReason !== undefined) {
+    if (typeof rec.abortReason !== 'object' || rec.abortReason === null) {
+      return null;
+    }
+    const ar = rec.abortReason as Record<string, unknown>;
+    if (
+      typeof ar.code !== 'string' ||
+      !ABORT_CODES_SET.has(ar.code) ||
+      typeof ar.message !== 'string'
+    ) {
+      return null;
+    }
+    abortReason = {
+      code: ar.code as SessionUpdateAbortCode,
+      message: ar.message,
+      ...(ar.details !== undefined ? { details: ar.details } : {}),
+    };
+  }
+
+  return {
+    operationId: rec.operationId,
+    ownerEpoch: rec.ownerEpoch,
+    stage: rec.stage as SessionPendingUpdateStage,
+    baseRevision: rec.baseRevision,
+    targetRevision: rec.targetRevision,
+    previous,
+    target,
+    venueChanged: rec.venueChanged,
+    ...(previousSeats ? { previousSeats } : {}),
+    ...(targetSeats ? { targetSeats } : {}),
+    ...(abortReason ? { abortReason } : {}),
+  };
+}
+
+function abortStatusForCode(code: SessionUpdateAbortCode): HttpStatus {
+  switch (code) {
+    case 'VENUE_NOT_FOUND':
+    case 'TIME_SLOT_NOT_FOUND':
+      return HttpStatus.NOT_FOUND;
+    case 'TIME_SLOT_INACTIVE':
+    case 'INVALID_SEAT_LAYOUT':
+    case 'VENUE_NO_SEATS':
+    case 'VALIDATION_ERROR':
+      return HttpStatus.BAD_REQUEST;
+    default:
+      return HttpStatus.CONFLICT;
+  }
 }
 
 const MAX_PG_BIGINT = 9223372036854775807n;
@@ -123,6 +348,7 @@ function clearSessionPendingData(): Prisma.SessionUpdateInput {
     pendingOperationLastError: null,
     pendingOperationClaimToken: null,
     pendingOperationLeaseExpiresAt: null,
+    pendingUpdatePayload: Prisma.DbNull,
   };
 }
 
@@ -226,6 +452,7 @@ export class SessionsService {
 
     return {
       sessionId: session.id,
+      sessionRevision: session.revision ?? 1,
       eventId: session.event.id,
       tenantId: session.event.tenantId,
       eventTitle: session.event.title,
@@ -413,7 +640,13 @@ export class SessionsService {
 
     let prepared:
       | { kind: 'DRAFT_CREATED'; session: SessionResponse }
-      | { kind: 'PENDING_INIT'; sessionId: string; claimToken: string; seats: TicketingSeatSnapshot[] };
+      | {
+          kind: 'PENDING_INIT';
+          sessionId: string;
+          sessionRevision: number;
+          claimToken: string;
+          seats: TicketingSeatSnapshot[];
+        };
 
     try {
       prepared = await this.prisma.$transaction(async (tx) => {
@@ -471,7 +704,13 @@ export class SessionsService {
         }
 
         const seats = await this.loadVenueSeatSnapshots(tx, dto.venueId);
-        return { kind: 'PENDING_INIT' as const, sessionId, claimToken: claimToken!, seats };
+        return {
+          kind: 'PENDING_INIT' as const,
+          sessionId,
+          sessionRevision: created.revision ?? 1,
+          claimToken: claimToken!,
+          seats,
+        };
       });
     } catch (error) {
       if (isUniqueConstraintError(error, 'sessions_event_date_slot_key')) {
@@ -515,12 +754,18 @@ export class SessionsService {
       prepared.sessionId,
       prepared.claimToken,
       prepared.seats,
+      prepared.sessionRevision,
     );
   }
 
   /**
-   * Updates a session using strict lock ordering:
+   * Updates an eligible SCHEDULED session using strict lock ordering:
    * Event -> Venue(s) sorted by UUID -> TimeSlot(s) sorted by UUID -> Session
+   *
+   * - DRAFT event: updates immediately inside a single transaction and bumps revision.
+   * - PUBLISHED event: runs a durable, recoverable, gate-fenced saga with ZERO HTTP calls
+   *   inside open Prisma transactions and monotonic revision fencing (`R -> R+1`).
+   * - All other event/session statuses: rejected with 409 SESSION_IMMUTABLE.
    */
   async updateSession(
     tenantId: string,
@@ -539,8 +784,17 @@ export class SessionsService {
     const parsedPrice =
       dto.ticketPrice !== undefined ? parseNonNegativeBigInt(dto.ticketPrice) : undefined;
 
+    let prepared:
+      | { kind: 'DRAFT_UPDATED'; session: SessionResponse }
+      | {
+          kind: 'PUBLISHED_PREPARED';
+          eventId: string;
+          claimToken: string;
+          payload: SessionPendingUpdateRecord;
+        };
+
     try {
-      return await this.prisma.$transaction(async (tx) => {
+      prepared = await this.prisma.$transaction(async (tx) => {
         const ref = await tx.session.findFirst({
           where: { id: sessionId, event: { tenantId } },
           select: { eventId: true },
@@ -561,10 +815,10 @@ export class SessionsService {
             HttpStatus.CONFLICT,
           );
         }
-        if (event.status !== 'DRAFT') {
+        if (event.status !== 'DRAFT' && event.status !== 'PUBLISHED') {
           throw new AppException(
             ERROR_CODES.SESSION_IMMUTABLE,
-            'Sessions can only be modified while the parent event is DRAFT and the session is SCHEDULED',
+            'Sessions can only be modified while the parent event is DRAFT or PUBLISHED and the session is SCHEDULED',
             HttpStatus.CONFLICT,
           );
         }
@@ -614,31 +868,146 @@ export class SessionsService {
         if (session.status !== 'SCHEDULED') {
           throw new AppException(
             ERROR_CODES.SESSION_IMMUTABLE,
-            'Sessions can only be modified while the parent event is DRAFT and the session is SCHEDULED',
+            'Sessions can only be modified while the parent event is DRAFT or PUBLISHED and the session is SCHEDULED',
             HttpStatus.CONFLICT,
           );
         }
 
-        const data: Prisma.SessionUpdateInput = {};
-        if (venueChanging) {
-          data.venue = { connect: { id: targetVenueId } };
-        }
-        if (timeSlotChanging) {
-          data.timeSlot = { connect: { id: targetTimeSlotId } };
-        }
-        if (parsedDate !== undefined) {
-          data.sessionDate = parsedDate;
-        }
-        if (parsedPrice !== undefined) {
-          data.ticketPrice = parsedPrice;
+        if (event.status === 'DRAFT') {
+          const data: Prisma.SessionUpdateInput = {
+            revision: { increment: 1 },
+          };
+          if (venueChanging) {
+            data.venue = { connect: { id: targetVenueId } };
+          }
+          if (timeSlotChanging) {
+            data.timeSlot = { connect: { id: targetTimeSlotId } };
+          }
+          if (parsedDate !== undefined) {
+            data.sessionDate = parsedDate;
+          }
+          if (parsedPrice !== undefined) {
+            data.ticketPrice = parsedPrice;
+          }
+
+          const updated = await tx.session.update({
+            where: { id: sessionId },
+            data,
+            include: { timeSlot: { select: { startsAt: true, endsAt: true } } },
+          });
+          return { kind: 'DRAFT_UPDATED' as const, session: mapSession(updated) };
         }
 
-        const updated = await tx.session.update({
+        // PUBLISHED event: prepare durable gated UPDATE saga
+        if (!isPositiveSafeInt(session.revision)) {
+          throw new AppException(
+            ERROR_CODES.CONFLICT,
+            'Session revision state is invalid; refusing unsafe update',
+            HttpStatus.CONFLICT,
+          );
+        }
+
+        const previousDateStr = formatDateOnly(session.session_date);
+        const targetDateStr = dto.sessionDate ?? previousDateStr;
+        const targetDateObj = parsedDate ?? dateStringToPrismaDate(previousDateStr);
+        const previousPriceStr = session.ticket_price.toString();
+        const targetPriceStr =
+          parsedPrice !== undefined ? parsedPrice.toString() : previousPriceStr;
+
+        const scheduleChanged =
+          venueChanging ||
+          timeSlotChanging ||
+          targetDateStr !== previousDateStr;
+        if (scheduleChanged) {
+          const conflict = await tx.session.findFirst({
+            where: {
+              id: { not: sessionId },
+              sessionDate: targetDateObj,
+              timeSlotId: targetTimeSlotId,
+              OR: [{ eventId: event.id }, { venueId: targetVenueId }],
+            },
+            select: { id: true, eventId: true, venueId: true },
+          });
+          if (conflict) {
+            throw new AppException(
+              ERROR_CODES.SESSION_SCHEDULE_CONFLICT,
+              'Updated session conflicts with an existing session on the same date and time slot',
+              HttpStatus.CONFLICT,
+            );
+          }
+        }
+
+        let previousSeats: TicketingSeatSnapshot[] | undefined;
+        let targetSeats: TicketingSeatSnapshot[] | undefined;
+        if (venueChanging) {
+          previousSeats = await this.loadVenueSeatSnapshots(tx, session.venue_id);
+          targetSeats = await this.loadVenueSeatSnapshots(tx, targetVenueId);
+          if (previousSeats.length === 0 || targetSeats.length === 0) {
+            throw new AppException(
+              ERROR_CODES.VENUE_NO_SEATS,
+              'Both current and target venues must contain physical seats for a published session update',
+              HttpStatus.BAD_REQUEST,
+            );
+          }
+          if (
+            previousSeats.length > MAX_SEATS_PER_SESSION ||
+            targetSeats.length > MAX_SEATS_PER_SESSION
+          ) {
+            throw new AppException(
+              ERROR_CODES.INVALID_SEAT_LAYOUT,
+              `Venue exceeds the maximum supported limit of ${MAX_SEATS_PER_SESSION} seats per session`,
+              HttpStatus.BAD_REQUEST,
+            );
+          }
+        }
+
+        const now = new Date();
+        const leaseUntil = new Date(now.getTime() + LIFECYCLE_LEASE_SECONDS * 1000);
+        const claimToken = randomUUID();
+        const operationId = randomUUID();
+        const payload: SessionPendingUpdateRecord = {
+          operationId,
+          ownerEpoch: 1,
+          stage: 'PREPARED',
+          baseRevision: session.revision,
+          targetRevision: session.revision + 1,
+          previous: {
+            venueId: session.venue_id,
+            timeSlotId: session.time_slot_id,
+            sessionDate: previousDateStr,
+            ticketPrice: previousPriceStr,
+          },
+          target: {
+            venueId: targetVenueId,
+            timeSlotId: targetTimeSlotId,
+            sessionDate: targetDateStr,
+            ticketPrice: targetPriceStr,
+          },
+          venueChanged: venueChanging,
+          ...(previousSeats ? { previousSeats } : {}),
+          ...(targetSeats ? { targetSeats } : {}),
+        };
+
+        await tx.session.update({
           where: { id: sessionId },
-          data,
-          include: { timeSlot: { select: { startsAt: true, endsAt: true } } },
+          data: {
+            pendingOperation: 'UPDATE',
+            pendingOperationAt: now,
+            pendingOperationAttempts: 0,
+            pendingOperationNextRetryAt: leaseUntil,
+            pendingOperationLastError: null,
+            pendingOperationClaimToken: claimToken,
+            pendingOperationLeaseExpiresAt: leaseUntil,
+            pendingUpdatePayload: payload as unknown as Prisma.InputJsonValue,
+          },
         });
-        return mapSession(updated);
+
+        return {
+          kind: 'PUBLISHED_PREPARED' as const,
+          eventId: event.id,
+          claimToken,
+          payload,
+        };
       });
     } catch (error) {
       if (isUniqueConstraintError(error)) {
@@ -657,6 +1026,19 @@ export class SessionsService {
       }
       throw error;
     }
+
+    if (prepared.kind === 'DRAFT_UPDATED') {
+      return prepared.session;
+    }
+
+    return this.drivePublishedSessionUpdate(
+      tenantId,
+      prepared.eventId,
+      sessionId,
+      prepared.claimToken,
+      prepared.payload,
+      false,
+    );
   }
 
   /**
@@ -840,7 +1222,9 @@ export class SessionsService {
 
   /**
    * Reconciles a single session with a persisted pending_operation
-   * ('INIT_INVENTORY', 'CANCEL', or 'COMPLETE'). Safe to retry across restarts.
+   * ('INIT_INVENTORY', 'UPDATE', 'CANCEL', or 'COMPLETE'). Safe to retry across restarts.
+   * Unknown/unsupported pending_operation values fail closed without mutating session status,
+   * clearing pending state, or releasing any gate.
    */
   async reconcilePendingSession(sessionId: string): Promise<boolean> {
     const claim = await this.prisma.$transaction(async (tx) => {
@@ -850,10 +1234,21 @@ export class SessionsService {
           event_id: string;
           venue_id: string;
           status: SessionStatus;
+          revision?: number;
           pending_operation: string | null;
+          pending_operation_attempts?: number;
+          pending_update_payload?: unknown;
         }>
       >`
-        SELECT id, event_id, venue_id, status, pending_operation
+        SELECT
+          id,
+          event_id,
+          venue_id,
+          status,
+          revision,
+          pending_operation,
+          pending_operation_attempts,
+          pending_update_payload
         FROM sessions
         WHERE id = ${sessionId}::uuid
           AND pending_operation IS NOT NULL
@@ -867,12 +1262,84 @@ export class SessionsService {
         return null;
       }
 
+      if (!isKnownSessionPendingOperation(row.pending_operation)) {
+        const nextAttempts = (row.pending_operation_attempts ?? 0) + 1;
+        await tx.session.update({
+          where: { id: row.id },
+          data: {
+            pendingOperationAttempts: nextAttempts,
+            pendingOperationNextRetryAt: new Date(
+              Date.now() + computeLifecycleBackoffMs(nextAttempts),
+            ),
+            pendingOperationLastError: sanitizeErrorMessage(
+              `Unsupported pending_operation "${row.pending_operation}"; failing closed without changing session status or clearing pending state`,
+            ),
+            pendingOperationClaimToken: null,
+            pendingOperationLeaseExpiresAt: null,
+          },
+        });
+        this.logger.error(
+          `Session ${row.id} has unknown pending_operation "${row.pending_operation}"; failing closed.`,
+        );
+        return null;
+      }
+
       const event = await tx.event.findUnique({
         where: { id: row.event_id },
         select: { tenantId: true, pendingOperation: true },
       });
       if (!event || event.pendingOperation !== null) {
         return null;
+      }
+
+      if (row.pending_operation === 'UPDATE') {
+        const parsedUpdate = parsePendingUpdatePayload(row.pending_update_payload);
+        if (!parsedUpdate) {
+          const nextAttempts = (row.pending_operation_attempts ?? 0) + 1;
+          await tx.session.update({
+            where: { id: row.id },
+            data: {
+              pendingOperationAttempts: nextAttempts,
+              pendingOperationNextRetryAt: new Date(
+                Date.now() + computeLifecycleBackoffMs(nextAttempts),
+              ),
+              pendingOperationLastError: sanitizeErrorMessage(
+                'Session pending UPDATE payload is missing or malformed; failing closed without clearing pending state or releasing gate',
+              ),
+              pendingOperationClaimToken: null,
+              pendingOperationLeaseExpiresAt: null,
+            },
+          });
+          this.logger.error(
+            `Session ${row.id} pending UPDATE has missing or malformed payload; failing closed.`,
+          );
+          return null;
+        }
+
+        const nextPayload: SessionPendingUpdateRecord = {
+          ...parsedUpdate,
+          ownerEpoch: parsedUpdate.ownerEpoch + 1,
+        };
+        const leaseUntil = new Date(Date.now() + LIFECYCLE_LEASE_SECONDS * 1000);
+        const claimToken = randomUUID();
+        await tx.session.update({
+          where: { id: row.id },
+          data: {
+            pendingOperationNextRetryAt: leaseUntil,
+            pendingOperationClaimToken: claimToken,
+            pendingOperationLeaseExpiresAt: leaseUntil,
+            pendingUpdatePayload: nextPayload as unknown as Prisma.InputJsonValue,
+          },
+        });
+
+        return {
+          sessionId: row.id,
+          eventId: row.event_id,
+          tenantId: event.tenantId,
+          claimToken,
+          operation: 'UPDATE' as const,
+          updatePayload: nextPayload,
+        };
       }
 
       const seats = await this.loadVenueSeatSnapshots(tx, row.venue_id);
@@ -892,7 +1359,8 @@ export class SessionsService {
         eventId: row.event_id,
         tenantId: event.tenantId,
         claimToken,
-        operation: row.pending_operation as SessionPendingOperation,
+        operation: row.pending_operation,
+        sessionRevision: row.revision ?? 1,
         seats,
       };
     });
@@ -901,28 +1369,60 @@ export class SessionsService {
       return false;
     }
 
-    if (claim.operation === 'INIT_INVENTORY') {
-      await this.executeAndFinalizeInitInventory(
-        claim.tenantId,
-        claim.eventId,
-        claim.sessionId,
-        claim.claimToken,
-        claim.seats,
-      );
-      return true;
+    switch (claim.operation) {
+      case 'INIT_INVENTORY': {
+        await this.executeAndFinalizeInitInventory(
+          claim.tenantId,
+          claim.eventId,
+          claim.sessionId,
+          claim.claimToken,
+          claim.seats,
+          claim.sessionRevision,
+        );
+        return true;
+      }
+      case 'UPDATE': {
+        await this.drivePublishedSessionUpdate(
+          claim.tenantId,
+          claim.eventId,
+          claim.sessionId,
+          claim.claimToken,
+          claim.updatePayload,
+          true,
+        );
+        return true;
+      }
+      case 'CANCEL': {
+        await this.executeAndFinalizeSessionTransition(
+          claim.tenantId,
+          claim.eventId,
+          claim.sessionId,
+          claim.claimToken,
+          'CANCELLED',
+          claim.seats,
+        );
+        return true;
+      }
+      case 'COMPLETE': {
+        await this.executeAndFinalizeSessionTransition(
+          claim.tenantId,
+          claim.eventId,
+          claim.sessionId,
+          claim.claimToken,
+          'COMPLETED',
+          claim.seats,
+        );
+        return true;
+      }
+      default: {
+        const _exhaustive: never = claim;
+        throw new AppException(
+          ERROR_CODES.CONFLICT,
+          `Unsupported pending session operation: ${String((_exhaustive as { operation?: unknown }).operation)}`,
+          HttpStatus.CONFLICT,
+        );
+      }
     }
-
-    const targetStatus: 'CANCELLED' | 'COMPLETED' =
-      claim.operation === 'CANCEL' ? 'CANCELLED' : 'COMPLETED';
-    await this.executeAndFinalizeSessionTransition(
-      claim.tenantId,
-      claim.eventId,
-      claim.sessionId,
-      claim.claimToken,
-      targetStatus,
-      claim.seats,
-    );
-    return true;
   }
 
   async renewSessionClaimLease(
@@ -993,12 +1493,475 @@ export class SessionsService {
     };
   }
 
+  private async drivePublishedSessionUpdate(
+    tenantId: string,
+    eventId: string,
+    sessionId: string,
+    claimToken: string,
+    initialPayload: SessionPendingUpdateRecord,
+    isReconcile: boolean,
+  ): Promise<SessionResponse> {
+    const heartbeat = this.startSessionLeaseHeartbeat(sessionId, claimToken, 'UPDATE');
+    let state: SessionPendingUpdateRecord = { ...initialPayload };
+    let needsGateOwnershipSync = isReconcile;
+
+    const assertOwned = (): void => {
+      if (heartbeat.isOwnershipLost()) {
+        throw new AppException(
+          ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
+          'Session UPDATE lease ownership was lost',
+          HttpStatus.CONFLICT,
+        );
+      }
+    };
+
+    const persistStage = async (nextState: SessionPendingUpdateRecord): Promise<void> => {
+      assertOwned();
+      await this.prisma.$transaction(async (tx) => {
+        const event = await this.lockEventOrThrow(tx, tenantId, eventId);
+        const session = await this.lockSessionOrThrow(tx, sessionId, eventId);
+        if (
+          event.pendingOperation !== null ||
+          session.pending_operation !== 'UPDATE' ||
+          session.pending_operation_claim_token !== claimToken
+        ) {
+          throw new AppException(
+            ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
+            'Session UPDATE claim ownership changed concurrently',
+            HttpStatus.CONFLICT,
+          );
+        }
+        await tx.session.update({
+          where: { id: sessionId },
+          data: {
+            pendingUpdatePayload: nextState as unknown as Prisma.InputJsonValue,
+          },
+        });
+      });
+      state = nextState;
+    };
+
+    const rethrowStaleIfGateLost = (error: unknown): void => {
+      const upstream = getUpstreamTicketingConflictCode(error);
+      if (upstream === 'STALE_GATE_OWNER' || upstream === 'SESSION_UPDATE_GATE_CONFLICT') {
+        throw new AppException(
+          ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
+          'Session update gate ownership changed concurrently',
+          HttpStatus.CONFLICT,
+          { upstreamCode: upstream },
+        );
+      }
+    };
+
+    try {
+      while (true) {
+        assertOwned();
+
+        switch (state.stage) {
+          case 'PREPARED': {
+            await this.ticketingClient.acquireSessionUpdateGate(sessionId, {
+              operationId: state.operationId,
+              fencingToken: state.ownerEpoch,
+              expectedRevision: state.baseRevision,
+            });
+            needsGateOwnershipSync = false;
+            assertOwned();
+            await persistStage({ ...state, stage: 'GATE_ACQUIRED' });
+            break;
+          }
+
+          case 'GATE_ACQUIRED': {
+            if (needsGateOwnershipSync) {
+              await this.ticketingClient.acquireSessionUpdateGate(sessionId, {
+                operationId: state.operationId,
+                fencingToken: state.ownerEpoch,
+                expectedRevision: state.baseRevision,
+              });
+              needsGateOwnershipSync = false;
+              assertOwned();
+            }
+
+            const batch = await this.ticketingClient.inspectSessionsInventoryBatch([sessionId]);
+            assertOwned();
+            const matching = batch.sessions.filter((item) => item.sessionId === sessionId);
+            if (matching.length !== 1 || matching[0].totalSeats <= 0) {
+              throw new AppException(
+                ERROR_CODES.TICKETING_SERVICE_UNAVAILABLE,
+                'Ticketing Service returned incomplete or empty inventory summary for published session update',
+                HttpStatus.SERVICE_UNAVAILABLE,
+              );
+            }
+            const summary = matching[0];
+            if (summary.soldSeats > 0 || summary.activeReservedSeats > 0) {
+              await persistStage({
+                ...state,
+                stage: 'ABORTING',
+                abortReason: {
+                  code: 'SESSION_HAS_TICKET_ACTIVITY',
+                  message:
+                    'Cannot edit session because it has sold tickets or active reservations',
+                  details: summary,
+                },
+              });
+              break;
+            }
+
+            if (state.venueChanged) {
+              try {
+                const syncResult = await this.ticketingClient.syncSessionInventory(
+                  [
+                    {
+                      sessionId,
+                      seats: state.targetSeats!,
+                      gateOperationId: state.operationId,
+                      gateFencingToken: state.ownerEpoch,
+                    },
+                  ],
+                  { shouldContinue: () => !heartbeat.isOwnershipLost() },
+                );
+                assertOwned();
+                this.ticketingClient.assertAllSessionsSynced([sessionId], syncResult);
+              } catch (error) {
+                rethrowStaleIfGateLost(error);
+                const upstream = getUpstreamTicketingConflictCode(error);
+                if (upstream === 'INVENTORY_HISTORY_CONFLICT') {
+                  await persistStage({
+                    ...state,
+                    stage: 'ABORTING',
+                    abortReason: {
+                      code: 'CONFLICT',
+                      message:
+                        error instanceof Error
+                          ? error.message
+                          : 'Target venue seat layout conflicts with existing ticket history',
+                    },
+                  });
+                  break;
+                }
+                throw error;
+              }
+            }
+
+            await persistStage({ ...state, stage: 'INVENTORY_SYNCED' });
+            break;
+          }
+
+          case 'INVENTORY_SYNCED': {
+            if (needsGateOwnershipSync) {
+              await this.ticketingClient.acquireSessionUpdateGate(sessionId, {
+                operationId: state.operationId,
+                fencingToken: state.ownerEpoch,
+                expectedRevision: state.baseRevision,
+              });
+              needsGateOwnershipSync = false;
+              assertOwned();
+            }
+
+            const nextEmUpdatedState: SessionPendingUpdateRecord = {
+              ...state,
+              stage: 'EM_UPDATED',
+            };
+            try {
+              await this.prisma.$transaction(async (tx) => {
+                const event = await this.lockEventOrThrow(tx, tenantId, eventId);
+                if (event.pendingOperation !== null) {
+                  throw new AppException(
+                    ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
+                    `Event has a pending "${event.pendingOperation}" operation`,
+                    HttpStatus.CONFLICT,
+                  );
+                }
+
+                if (state.venueChanged) {
+                  const orderedVenueIds = sortUniqueIds([
+                    state.previous.venueId,
+                    state.target.venueId,
+                  ]);
+                  const lockedVenues = new Map<string, LockedVenueRow>();
+                  for (const venueId of orderedVenueIds) {
+                    lockedVenues.set(venueId, await this.lockVenueOrThrow(tx, venueId));
+                  }
+                  await this.assertVenueSelectable(
+                    tx,
+                    tenantId,
+                    lockedVenues.get(state.target.venueId)!,
+                  );
+                }
+
+                if (state.target.timeSlotId !== state.previous.timeSlotId) {
+                  const orderedSlotIds = sortUniqueIds([
+                    state.previous.timeSlotId,
+                    state.target.timeSlotId,
+                  ]);
+                  const lockedSlots = new Map<string, LockedTimeSlotRow>();
+                  for (const slotId of orderedSlotIds) {
+                    lockedSlots.set(slotId, await this.lockTimeSlotOrThrow(tx, slotId));
+                  }
+                  this.assertTimeSlotActive(lockedSlots.get(state.target.timeSlotId)!);
+                }
+
+                const session = await this.lockSessionOrThrow(tx, sessionId, eventId);
+                if (
+                  session.pending_operation !== 'UPDATE' ||
+                  session.pending_operation_claim_token !== claimToken
+                ) {
+                  throw new AppException(
+                    ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
+                    'Session UPDATE claim ownership changed concurrently',
+                    HttpStatus.CONFLICT,
+                  );
+                }
+                if (event.status !== 'PUBLISHED' || session.status !== 'SCHEDULED') {
+                  throw new AppException(
+                    ERROR_CODES.SESSION_IMMUTABLE,
+                    'Session or parent event status changed concurrently and is no longer editable',
+                    HttpStatus.CONFLICT,
+                  );
+                }
+                if (session.revision !== state.baseRevision) {
+                  throw new AppException(
+                    ERROR_CODES.CONFLICT,
+                    'Session revision changed concurrently',
+                    HttpStatus.CONFLICT,
+                  );
+                }
+
+                const targetDate = dateStringToPrismaDate(state.target.sessionDate);
+                const targetPrice = parseNonNegativeBigInt(state.target.ticketPrice);
+                const updateData: Prisma.SessionUpdateInput = {
+                  sessionDate: targetDate,
+                  ticketPrice: targetPrice,
+                  revision: state.targetRevision,
+                  pendingUpdatePayload: nextEmUpdatedState as unknown as Prisma.InputJsonValue,
+                };
+                if (state.venueChanged) {
+                  updateData.venue = { connect: { id: state.target.venueId } };
+                }
+                if (state.target.timeSlotId !== state.previous.timeSlotId) {
+                  updateData.timeSlot = { connect: { id: state.target.timeSlotId } };
+                }
+
+                await tx.session.update({
+                  where: { id: sessionId },
+                  data: updateData,
+                });
+              });
+              state = nextEmUpdatedState;
+            } catch (error) {
+              if (
+                error instanceof AppException &&
+                error.code === ERROR_CODES.LIFECYCLE_OPERATION_PENDING
+              ) {
+                throw error;
+              }
+
+              let abortReason: SessionUpdateAbortReason | null = null;
+              if (isUniqueConstraintError(error)) {
+                abortReason = {
+                  code: 'SESSION_SCHEDULE_CONFLICT',
+                  message:
+                    'Updated session conflicts with an existing session on the same date and time slot',
+                };
+              } else if (isCheckConstraintError(error)) {
+                abortReason = {
+                  code: 'VALIDATION_ERROR',
+                  message: 'ticketPrice must not be negative',
+                };
+              } else if (
+                error instanceof AppException &&
+                ABORT_CODES_SET.has(error.code)
+              ) {
+                abortReason = {
+                  code: error.code as SessionUpdateAbortCode,
+                  message: error.message,
+                  ...(error.details !== undefined ? { details: error.details } : {}),
+                };
+              }
+
+              if (!abortReason) {
+                throw error;
+              }
+
+              await persistStage({
+                ...state,
+                stage: state.venueChanged ? 'ROLLING_BACK_INVENTORY' : 'ABORTING',
+                abortReason,
+              });
+            }
+            break;
+          }
+
+          case 'ROLLING_BACK_INVENTORY': {
+            if (needsGateOwnershipSync) {
+              await this.ticketingClient.acquireSessionUpdateGate(sessionId, {
+                operationId: state.operationId,
+                fencingToken: state.ownerEpoch,
+                expectedRevision: state.baseRevision,
+              });
+              needsGateOwnershipSync = false;
+              assertOwned();
+            }
+
+            try {
+              const syncResult = await this.ticketingClient.syncSessionInventory(
+                [
+                  {
+                    sessionId,
+                    seats: state.previousSeats!,
+                    gateOperationId: state.operationId,
+                    gateFencingToken: state.ownerEpoch,
+                  },
+                ],
+                { shouldContinue: () => !heartbeat.isOwnershipLost() },
+              );
+              assertOwned();
+              this.ticketingClient.assertAllSessionsSynced([sessionId], syncResult);
+            } catch (error) {
+              rethrowStaleIfGateLost(error);
+              throw error;
+            }
+
+            await persistStage({ ...state, stage: 'ABORTING' });
+            break;
+          }
+
+          case 'EM_UPDATED': {
+            if (needsGateOwnershipSync) {
+              await this.ticketingClient.acquireSessionUpdateGate(sessionId, {
+                operationId: state.operationId,
+                fencingToken: state.ownerEpoch,
+                expectedRevision: state.baseRevision,
+                alreadySyncedTargetRevision: state.targetRevision,
+              });
+              needsGateOwnershipSync = false;
+              assertOwned();
+            }
+
+            try {
+              await this.ticketingClient.syncSessionAcceptedRevision(sessionId, {
+                operationId: state.operationId,
+                fencingToken: state.ownerEpoch,
+                expectedRevision: state.baseRevision,
+                newRevision: state.targetRevision,
+              });
+              assertOwned();
+            } catch (error) {
+              rethrowStaleIfGateLost(error);
+              throw error;
+            }
+
+            await persistStage({ ...state, stage: 'REVISION_SYNCED' });
+            break;
+          }
+
+          case 'REVISION_SYNCED': {
+            try {
+              await this.ticketingClient.releaseSessionUpdateGate(sessionId, {
+                operationId: state.operationId,
+                fencingToken: state.ownerEpoch,
+                expectedRevision: state.targetRevision,
+              });
+              assertOwned();
+            } catch (error) {
+              rethrowStaleIfGateLost(error);
+              throw error;
+            }
+
+            return await this.prisma.$transaction(async (tx) => {
+              const event = await this.lockEventOrThrow(tx, tenantId, eventId);
+              const session = await this.lockSessionOrThrow(tx, sessionId, eventId);
+              if (
+                event.pendingOperation !== null ||
+                session.pending_operation !== 'UPDATE' ||
+                session.pending_operation_claim_token !== claimToken
+              ) {
+                throw new AppException(
+                  ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
+                  'Session UPDATE could not be finalized because state or ownership changed concurrently',
+                  HttpStatus.CONFLICT,
+                );
+              }
+              const updated = await tx.session.update({
+                where: { id: sessionId },
+                data: clearSessionPendingData(),
+                include: { timeSlot: { select: { startsAt: true, endsAt: true } } },
+              });
+              return mapSession(updated);
+            });
+          }
+
+          case 'ABORTING': {
+            try {
+              await this.ticketingClient.releaseSessionUpdateGate(sessionId, {
+                operationId: state.operationId,
+                fencingToken: state.ownerEpoch,
+                expectedRevision: state.baseRevision,
+              });
+              assertOwned();
+            } catch (error) {
+              rethrowStaleIfGateLost(error);
+              throw error;
+            }
+
+            const cleared = await this.prisma.$transaction(async (tx) => {
+              const event = await this.lockEventOrThrow(tx, tenantId, eventId);
+              const session = await this.lockSessionOrThrow(tx, sessionId, eventId);
+              if (
+                event.pendingOperation !== null ||
+                session.pending_operation !== 'UPDATE' ||
+                session.pending_operation_claim_token !== claimToken
+              ) {
+                throw new AppException(
+                  ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
+                  'Session UPDATE abort could not be finalized because state or ownership changed concurrently',
+                  HttpStatus.CONFLICT,
+                );
+              }
+              const updated = await tx.session.update({
+                where: { id: sessionId },
+                data: clearSessionPendingData(),
+                include: { timeSlot: { select: { startsAt: true, endsAt: true } } },
+              });
+              return mapSession(updated);
+            });
+
+            if (!isReconcile && state.abortReason) {
+              throw new AppException(
+                ERROR_CODES[state.abortReason.code],
+                state.abortReason.message,
+                abortStatusForCode(state.abortReason.code),
+                state.abortReason.details,
+              );
+            }
+            return cleared;
+          }
+        }
+      }
+    } catch (error) {
+      await heartbeat.stop();
+      if (
+        !heartbeat.isOwnershipLost() &&
+        !(
+          error instanceof AppException &&
+          (error.code === ERROR_CODES.LIFECYCLE_OPERATION_PENDING ||
+            (state.stage === 'ABORTING' && ABORT_CODES_SET.has(error.code)))
+        )
+      ) {
+        await this.recordSessionPendingFailure(sessionId, 'UPDATE', claimToken, error);
+      }
+      throw error;
+    } finally {
+      await heartbeat.stop();
+    }
+  }
+
   private async executeAndFinalizeInitInventory(
     tenantId: string,
     eventId: string,
     sessionId: string,
     claimToken: string,
     seats: TicketingSeatSnapshot[],
+    sessionRevision = 1,
   ): Promise<SessionResponse> {
     const heartbeat = this.startSessionLeaseHeartbeat(
       sessionId,
@@ -1007,7 +1970,7 @@ export class SessionsService {
     );
     try {
       const syncResult = await this.ticketingClient.syncSessionInventory(
-        [{ sessionId, seats }],
+        [{ sessionId, sessionRevision, seats }],
         { shouldContinue: () => !heartbeat.isOwnershipLost() },
       );
       if (heartbeat.isOwnershipLost()) {
@@ -1417,11 +2380,15 @@ export class SessionsService {
         event_id,
         venue_id,
         time_slot_id,
+        session_date,
+        ticket_price,
         status,
+        revision,
         pending_operation,
         pending_operation_attempts,
         pending_operation_claim_token,
-        pending_operation_lease_expires_at
+        pending_operation_lease_expires_at,
+        pending_update_payload
       FROM sessions
       WHERE id = ${sessionId}::uuid AND event_id = ${eventId}::uuid
       FOR UPDATE
@@ -1438,6 +2405,7 @@ export class SessionsService {
       ...row,
       pending_operation_claim_token: row.pending_operation_claim_token ?? null,
       pending_operation_lease_expires_at: row.pending_operation_lease_expires_at ?? null,
+      pending_update_payload: row.pending_update_payload ?? null,
     };
   }
 

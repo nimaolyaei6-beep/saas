@@ -77,6 +77,50 @@ describe('Event Management PostgreSQL concurrency & constraints (DB integration,
       })),
     }),
     retireSessionInventory: async () => undefined,
+    acquireSessionUpdateGate: async (
+      sessionId: string,
+      payload: {
+        operationId: string;
+        fencingToken: number;
+        expectedRevision: number;
+      },
+    ) => ({
+      sessionId,
+      operationId: payload.operationId,
+      fencingToken: payload.fencingToken,
+      acceptedRevision: payload.expectedRevision,
+      acquired: true,
+      alreadyHeld: false,
+    }),
+    syncSessionAcceptedRevision: async (
+      sessionId: string,
+      payload: {
+        operationId: string;
+        fencingToken: number;
+        newRevision: number;
+      },
+    ) => ({
+      sessionId,
+      operationId: payload.operationId,
+      fencingToken: payload.fencingToken,
+      acceptedRevision: payload.newRevision,
+      alreadySynced: false,
+    }),
+    releaseSessionUpdateGate: async (
+      sessionId: string,
+      payload: {
+        operationId: string;
+        fencingToken: number;
+        expectedRevision: number;
+      },
+    ) => ({
+      sessionId,
+      operationId: payload.operationId,
+      fencingToken: payload.fencingToken,
+      acceptedRevision: payload.expectedRevision,
+      released: true,
+      alreadyReleased: false,
+    }),
   } as unknown as TicketingClientService;
   const posterStorage = {
     savePoster: async () => ({

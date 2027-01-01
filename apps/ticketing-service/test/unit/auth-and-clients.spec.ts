@@ -195,6 +195,7 @@ describe('Ticketing auth guards and downstream HTTP clients', () => {
           sessionStatus: 'SCHEDULED',
           eventPendingOperation: 'CANCEL',
           sessionPendingOperation: null,
+          sessionRevision: 1,
           salesEligible: false,
           venueId: '77777777-7777-4777-8777-777777777777',
           venueName: 'Hall',
@@ -207,7 +208,73 @@ describe('Ticketing auth guards and downstream HTTP clients', () => {
     } as unknown as Response);
     const parsed = await client.getSessionTicketingContext(SESSION_ID);
     expect(parsed.eventPendingOperation).toBe('CANCEL');
+    expect(parsed.sessionRevision).toBe(1);
     expect(parsed.salesEligible).toBe(false);
+
+    for (const badRevision of [undefined, 0, -1, 1.5, '2']) {
+      jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          success: true,
+          data: {
+            sessionId: SESSION_ID,
+            eventId: '55555555-5555-4555-8555-555555555555',
+            tenantId: TENANT_ID,
+            eventTitle: 'Concert',
+            eventCategory: 'CONCERT',
+            ticketPrice: '150000',
+            eventStatus: 'PUBLISHED',
+            sessionStatus: 'SCHEDULED',
+            eventPendingOperation: null,
+            sessionPendingOperation: null,
+            ...(badRevision === undefined ? {} : { sessionRevision: badRevision }),
+            salesEligible: true,
+            venueId: '77777777-7777-4777-8777-777777777777',
+            venueName: 'Hall',
+            timeSlotId: '88888888-8888-4888-8888-888888888888',
+            slotDate: '2026-12-31',
+            startTime: '19:00',
+            endTime: '21:00',
+          },
+        }),
+      } as unknown as Response);
+      await expect(client.getSessionTicketingContext(SESSION_ID)).rejects.toMatchObject({
+        status: HttpStatus.SERVICE_UNAVAILABLE,
+        code: ERROR_CODES.EVENT_MANAGEMENT_SERVICE_UNAVAILABLE,
+      });
+    }
+
+    jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        success: true,
+        data: {
+          sessionId: SESSION_ID,
+          eventId: '55555555-5555-4555-8555-555555555555',
+          tenantId: TENANT_ID,
+          eventTitle: 'Concert',
+          eventCategory: 'CONCERT',
+          ticketPrice: '150000',
+          eventStatus: 'PUBLISHED',
+          sessionStatus: 'SCHEDULED',
+          eventPendingOperation: null,
+          sessionPendingOperation: 'UPDATE',
+          sessionRevision: 2,
+          salesEligible: false,
+          venueId: '77777777-7777-4777-8777-777777777777',
+          venueName: 'Hall',
+          timeSlotId: '88888888-8888-4888-8888-888888888888',
+          slotDate: '2026-12-31',
+          startTime: '19:00',
+          endTime: '21:00',
+        },
+      }),
+    } as unknown as Response);
+    const updatePending = await client.getSessionTicketingContext(SESSION_ID);
+    expect(updatePending.sessionPendingOperation).toBe('UPDATE');
+    expect(updatePending.sessionRevision).toBe(2);
 
     jest.spyOn(globalThis, 'fetch').mockRejectedValueOnce(new Error('network down'));
     await expect(client.getSessionTicketingContext(SESSION_ID)).rejects.toMatchObject({

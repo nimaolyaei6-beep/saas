@@ -39,6 +39,7 @@ function makeEventClient(overrides: Record<string, unknown> = {}) {
       sessionStatus: 'SCHEDULED',
       eventPendingOperation: null,
       sessionPendingOperation: null,
+      sessionRevision: 1,
       salesEligible: true,
       venueId: '77777777-7777-4777-8777-777777777777',
       venueName: 'Blue Note',
@@ -70,6 +71,18 @@ describe('OrdersService', () => {
       $queryRaw: jest
         .fn<() => Promise<unknown>>()
         .mockResolvedValueOnce([{ locked: '' }])
+        .mockResolvedValueOnce([
+          {
+            session_id: SESSION_ID,
+            accepted_revision: 1,
+            active_gate_operation_id: null,
+            active_gate_fencing_token: null,
+            active_gate_acquired_at: null,
+            last_synced_operation_id: null,
+            last_released_operation_id: null,
+            last_released_fencing_token: null,
+          },
+        ])
         .mockResolvedValueOnce([{ db_now: dbNow, db_expires_at: dbExpiresAt }])
         .mockResolvedValueOnce([{ total_rows: 1n, closed_rows: 0n }])
         .mockResolvedValueOnce([
@@ -162,6 +175,18 @@ describe('OrdersService', () => {
         .fn<() => Promise<unknown>>()
         .mockResolvedValueOnce([{ locked: '' }])
         .mockResolvedValueOnce([
+          {
+            session_id: SESSION_ID,
+            accepted_revision: 1,
+            active_gate_operation_id: null,
+            active_gate_fencing_token: null,
+            active_gate_acquired_at: null,
+            last_synced_operation_id: null,
+            last_released_operation_id: null,
+            last_released_fencing_token: null,
+          },
+        ])
+        .mockResolvedValueOnce([
           { db_now: new Date(), db_expires_at: new Date(Date.now() + 600_000) },
         ])
         .mockResolvedValueOnce([{ total_rows: 1n, closed_rows: 1n }]),
@@ -213,6 +238,156 @@ describe('OrdersService', () => {
       code: ERROR_CODES.SESSION_NOT_SALEABLE,
     });
     expect(prismaNoTx.$transaction).not.toHaveBeenCalled();
+  });
+
+  it('rejects reservation under advisory lock when update gate is active, control is missing/invalid, or fetched revision is stale', async () => {
+    const makeControlTx = (controlRow: Record<string, unknown> | null) => ({
+      $queryRaw: jest
+        .fn<() => Promise<unknown>>()
+        .mockResolvedValueOnce([{ locked: '' }])
+        .mockResolvedValueOnce(controlRow ? [controlRow] : []),
+      order: { findMany: jest.fn(), create: jest.fn() },
+    });
+
+    // Missing control row -> fail closed
+    const txMissing = makeControlTx(null);
+    await expect(
+      new OrdersService(
+        { $transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) => cb(txMissing)) } as unknown as PrismaService,
+        makeEventClient({ sessionRevision: 1 }),
+        makeIdentityClient(),
+      ).createOrder(USER_ID, { sessionId: SESSION_ID, seatIds: [SEAT_1] }),
+    ).rejects.toMatchObject({
+      status: HttpStatus.CONFLICT,
+      code: ERROR_CODES.SESSION_NOT_SALEABLE,
+    });
+    expect(txMissing.order.create).not.toHaveBeenCalled();
+
+    // Active update gate -> 409 SESSION_NOT_SALEABLE
+    const txGated = makeControlTx({
+      session_id: SESSION_ID,
+      accepted_revision: 1,
+      active_gate_operation_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      active_gate_fencing_token: 1,
+      active_gate_acquired_at: new Date(),
+      last_synced_operation_id: null,
+      last_released_operation_id: null,
+      last_released_fencing_token: null,
+    });
+    await expect(
+      new OrdersService(
+        { $transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) => cb(txGated)) } as unknown as PrismaService,
+        makeEventClient({ sessionRevision: 1 }),
+        makeIdentityClient(),
+      ).createOrder(USER_ID, { sessionId: SESSION_ID, seatIds: [SEAT_1] }),
+    ).rejects.toMatchObject({
+      status: HttpStatus.CONFLICT,
+      code: ERROR_CODES.SESSION_NOT_SALEABLE,
+    });
+    expect(txGated.order.create).not.toHaveBeenCalled();
+
+    // Invalid accepted_revision (< 1) -> fail closed
+    const txInvalid = makeControlTx({
+      session_id: SESSION_ID,
+      accepted_revision: 0,
+      active_gate_operation_id: null,
+      active_gate_fencing_token: null,
+      active_gate_acquired_at: null,
+      last_synced_operation_id: null,
+      last_released_operation_id: null,
+      last_released_fencing_token: null,
+    });
+    await expect(
+      new OrdersService(
+        { $transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) => cb(txInvalid)) } as unknown as PrismaService,
+        makeEventClient({ sessionRevision: 1 }),
+        makeIdentityClient(),
+      ).createOrder(USER_ID, { sessionId: SESSION_ID, seatIds: [SEAT_1] }),
+    ).rejects.toMatchObject({
+      status: HttpStatus.CONFLICT,
+      code: ERROR_CODES.SESSION_NOT_SALEABLE,
+    });
+
+    // Stale preflight revision R=1 when control accepted_revision=2 -> 409 SESSION_REVISION_MISMATCH
+    const txStale = makeControlTx({
+      session_id: SESSION_ID,
+      accepted_revision: 2,
+      active_gate_operation_id: null,
+      active_gate_fencing_token: null,
+      active_gate_acquired_at: null,
+      last_synced_operation_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      last_released_operation_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      last_released_fencing_token: 1,
+    });
+    await expect(
+      new OrdersService(
+        { $transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) => cb(txStale)) } as unknown as PrismaService,
+        makeEventClient({ sessionRevision: 1 }),
+        makeIdentityClient(),
+      ).createOrder(USER_ID, { sessionId: SESSION_ID, seatIds: [SEAT_1] }),
+    ).rejects.toMatchObject({
+      status: HttpStatus.CONFLICT,
+      code: ERROR_CODES.SESSION_REVISION_MISMATCH,
+    });
+    expect(txStale.order.create).not.toHaveBeenCalled();
+
+    // Fresh preflight revision R+1=2 matching accepted_revision=2 -> succeeds
+    const dbNow = new Date('2027-01-02T10:00:00.000Z');
+    const dbExpiresAt = new Date('2027-01-02T10:10:00.000Z');
+    const txFresh = {
+      $queryRaw: jest
+        .fn<() => Promise<unknown>>()
+        .mockResolvedValueOnce([{ locked: '' }])
+        .mockResolvedValueOnce([
+          {
+            session_id: SESSION_ID,
+            accepted_revision: 2,
+            active_gate_operation_id: null,
+            active_gate_fencing_token: null,
+            active_gate_acquired_at: null,
+            last_synced_operation_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+            last_released_operation_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+            last_released_fencing_token: 1,
+          },
+        ])
+        .mockResolvedValueOnce([{ db_now: dbNow, db_expires_at: dbExpiresAt }])
+        .mockResolvedValueOnce([{ total_rows: 1n, closed_rows: 0n }])
+        .mockResolvedValueOnce([
+          { id: 'ss-1', seat_id: SEAT_1, status: 'AVAILABLE', sales_closed: false },
+        ]),
+      order: {
+        findMany: jest.fn(async () => []),
+        create: jest.fn(async ({ data }: { data: Record<string, unknown> }) => ({
+          id: ORDER_ID,
+          ...data,
+        })),
+        findUniqueOrThrow: jest.fn(async () => ({
+          id: ORDER_ID,
+          tenantId: TENANT_ID,
+          userId: USER_ID,
+          sessionId: SESSION_ID,
+          eventId: EVENT_ID,
+          eventTitle: 'Jazz Night',
+          eventCategory: 'CONCERT',
+          venueCitySnapshot: 'Tehran',
+          totalAmount: 9007199254740993n,
+          status: 'PENDING_PAYMENT',
+          createdAt: dbNow,
+          updatedAt: dbNow,
+          expiresAt: dbExpiresAt,
+          items: [],
+          payments: [],
+        })),
+      },
+      orderItem: { createMany: jest.fn(async () => ({ count: 1 })) },
+      sessionSeat: { updateMany: jest.fn(async () => ({ count: 1 })) },
+    };
+    const created = await new OrdersService(
+      { $transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) => cb(txFresh)) } as unknown as PrismaService,
+      makeEventClient({ sessionRevision: 2 }),
+      makeIdentityClient(),
+    ).createOrder(USER_ID, { sessionId: SESSION_ID, seatIds: [SEAT_1] });
+    expect(created.status).toBe('PENDING_PAYMENT');
   });
 
   it('returns dedicated organizer order detail with venue/session metadata and excludes expiresAt/transactionRef/failureReason/phone', async () => {

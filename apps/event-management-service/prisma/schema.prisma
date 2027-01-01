@@ -106,6 +106,7 @@ model Session {
   sessionDate                    DateTime      @map("session_date") @db.Date
   ticketPrice                    BigInt        @map("ticket_price") @db.BigInt
   status                         SessionStatus @default(SCHEDULED)
+  revision                       Int           @default(1) @map("revision")
   pendingOperation               String?       @map("pending_operation") @db.VarChar(32)
   pendingOperationAt             DateTime?     @map("pending_operation_at") @db.Timestamptz(6)
   pendingOperationAttempts       Int           @default(0) @map("pending_operation_attempts")
@@ -113,6 +114,7 @@ model Session {
   pendingOperationLastError      String?       @map("pending_operation_last_error") @db.Text
   pendingOperationClaimToken     String?       @map("pending_operation_claim_token") @db.Uuid
   pendingOperationLeaseExpiresAt DateTime?     @map("pending_operation_lease_expires_at") @db.Timestamptz(6)
+  pendingUpdatePayload           Json?         @map("pending_update_payload") @db.JsonB
   createdAt                      DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt                      DateTime      @updatedAt @map("updated_at") @db.Timestamptz(6)
 

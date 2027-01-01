@@ -400,7 +400,8 @@ export const ModelName = {
   SessionSeat: 'SessionSeat',
   Order: 'Order',
   OrderItem: 'OrderItem',
-  Payment: 'Payment'
+  Payment: 'Payment',
+  SessionReservationControl: 'SessionReservationControl'
 } as const
 
 export type ModelName = (typeof ModelName)[keyof typeof ModelName]
@@ -416,7 +417,7 @@ export type TypeMap<ExtArgs extends runtime.Types.Extensions.InternalArgs = runt
     omit: GlobalOmitOptions
   }
   meta: {
-    modelProps: "sessionSeat" | "order" | "orderItem" | "payment"
+    modelProps: "sessionSeat" | "order" | "orderItem" | "payment" | "sessionReservationControl"
     txIsolationLevel: TransactionIsolationLevel
   }
   model: {
@@ -716,6 +717,80 @@ export type TypeMap<ExtArgs extends runtime.Types.Extensions.InternalArgs = runt
         }
       }
     }
+    SessionReservationControl: {
+      payload: Prisma.$SessionReservationControlPayload<ExtArgs>
+      fields: Prisma.SessionReservationControlFieldRefs
+      operations: {
+        findUnique: {
+          args: Prisma.SessionReservationControlFindUniqueArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$SessionReservationControlPayload> | null
+        }
+        findUniqueOrThrow: {
+          args: Prisma.SessionReservationControlFindUniqueOrThrowArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$SessionReservationControlPayload>
+        }
+        findFirst: {
+          args: Prisma.SessionReservationControlFindFirstArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$SessionReservationControlPayload> | null
+        }
+        findFirstOrThrow: {
+          args: Prisma.SessionReservationControlFindFirstOrThrowArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$SessionReservationControlPayload>
+        }
+        findMany: {
+          args: Prisma.SessionReservationControlFindManyArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$SessionReservationControlPayload>[]
+        }
+        create: {
+          args: Prisma.SessionReservationControlCreateArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$SessionReservationControlPayload>
+        }
+        createMany: {
+          args: Prisma.SessionReservationControlCreateManyArgs<ExtArgs>
+          result: BatchPayload
+        }
+        createManyAndReturn: {
+          args: Prisma.SessionReservationControlCreateManyAndReturnArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$SessionReservationControlPayload>[]
+        }
+        delete: {
+          args: Prisma.SessionReservationControlDeleteArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$SessionReservationControlPayload>
+        }
+        update: {
+          args: Prisma.SessionReservationControlUpdateArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$SessionReservationControlPayload>
+        }
+        deleteMany: {
+          args: Prisma.SessionReservationControlDeleteManyArgs<ExtArgs>
+          result: BatchPayload
+        }
+        updateMany: {
+          args: Prisma.SessionReservationControlUpdateManyArgs<ExtArgs>
+          result: BatchPayload
+        }
+        updateManyAndReturn: {
+          args: Prisma.SessionReservationControlUpdateManyAndReturnArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$SessionReservationControlPayload>[]
+        }
+        upsert: {
+          args: Prisma.SessionReservationControlUpsertArgs<ExtArgs>
+          result: runtime.Types.Utils.PayloadToResult<Prisma.$SessionReservationControlPayload>
+        }
+        aggregate: {
+          args: Prisma.SessionReservationControlAggregateArgs<ExtArgs>
+          result: runtime.Types.Utils.Optional<Prisma.AggregateSessionReservationControl>
+        }
+        groupBy: {
+          args: Prisma.SessionReservationControlGroupByArgs<ExtArgs>
+          result: runtime.Types.Utils.Optional<Prisma.SessionReservationControlGroupByOutputType>[]
+        }
+        count: {
+          args: Prisma.SessionReservationControlCountArgs<ExtArgs>
+          result: runtime.Types.Utils.Optional<Prisma.SessionReservationControlCountAggregateOutputType> | number
+        }
+      }
+    }
   }
 } & {
   other: {
@@ -821,6 +896,22 @@ export const PaymentScalarFieldEnum = {
 } as const
 
 export type PaymentScalarFieldEnum = (typeof PaymentScalarFieldEnum)[keyof typeof PaymentScalarFieldEnum]
+
+
+export const SessionReservationControlScalarFieldEnum = {
+  sessionId: 'sessionId',
+  acceptedRevision: 'acceptedRevision',
+  activeGateOperationId: 'activeGateOperationId',
+  activeGateFencingToken: 'activeGateFencingToken',
+  activeGateAcquiredAt: 'activeGateAcquiredAt',
+  lastSyncedOperationId: 'lastSyncedOperationId',
+  lastReleasedOperationId: 'lastReleasedOperationId',
+  lastReleasedFencingToken: 'lastReleasedFencingToken',
+  createdAt: 'createdAt',
+  updatedAt: 'updatedAt'
+} as const
+
+export type SessionReservationControlScalarFieldEnum = (typeof SessionReservationControlScalarFieldEnum)[keyof typeof SessionReservationControlScalarFieldEnum]
 
 
 export const SortOrder = {
@@ -1126,6 +1217,7 @@ export type GlobalOmitConfig = {
   order?: Prisma.OrderOmit
   orderItem?: Prisma.OrderItemOmit
   payment?: Prisma.PaymentOmit
+  sessionReservationControl?: Prisma.SessionReservationControlOmit
 }
 
 /* Types for Logging */

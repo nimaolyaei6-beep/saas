@@ -15,6 +15,7 @@ import { AppException } from '../common/exceptions/app.exception.js';
 import { redactSensitiveText } from '../common/logger/sanitized-logger.js';
 import { computeEventAggregateStatus } from '../common/utils/event-lifecycle.util.js';
 import {
+  dateStringToPrismaDate,
   formatDateOnly,
   formatTimeToHHMM,
 } from '../common/utils/time-format.util.js';
@@ -184,6 +185,56 @@ export class EventsService {
     const searchTerm = query.search?.trim();
     const cityTerm = query.city?.trim();
 
+    const strictDateRegex = /^\d{4}-\d{2}-\d{2}$/;
+    let fromDate: Date | undefined;
+    let toDate: Date | undefined;
+    if (query.fromDate !== undefined) {
+      if (typeof query.fromDate !== 'string' || !strictDateRegex.test(query.fromDate)) {
+        throw new AppException(
+          ERROR_CODES.VALIDATION_ERROR,
+          'fromDate must be in YYYY-MM-DD format',
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+      fromDate = dateStringToPrismaDate(query.fromDate);
+    }
+    if (query.toDate !== undefined) {
+      if (typeof query.toDate !== 'string' || !strictDateRegex.test(query.toDate)) {
+        throw new AppException(
+          ERROR_CODES.VALIDATION_ERROR,
+          'toDate must be in YYYY-MM-DD format',
+          HttpStatus.BAD_REQUEST,
+        );
+      }
+      toDate = dateStringToPrismaDate(query.toDate);
+    }
+    if (fromDate && toDate && fromDate.getTime() > toDate.getTime()) {
+      throw new AppException(
+        ERROR_CODES.VALIDATION_ERROR,
+        'fromDate cannot be after toDate',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const hasSessionFilter = Boolean(cityTerm || fromDate || toDate);
+    const sessionWhere: Prisma.SessionWhereInput = {
+      status: 'SCHEDULED',
+      pendingOperation: null,
+      ...(cityTerm
+        ? {
+            venue: { city: { equals: cityTerm, mode: 'insensitive' } },
+          }
+        : {}),
+      ...(fromDate || toDate
+        ? {
+            sessionDate: {
+              ...(fromDate ? { gte: fromDate } : {}),
+              ...(toDate ? { lte: toDate } : {}),
+            },
+          }
+        : {}),
+    };
+
     const where: Prisma.EventWhereInput = {
       status: 'PUBLISHED',
       pendingOperation: null,
@@ -193,14 +244,10 @@ export class EventsService {
             title: { contains: searchTerm, mode: 'insensitive' },
           }
         : {}),
-      ...(cityTerm
+      ...(hasSessionFilter
         ? {
             sessions: {
-              some: {
-                status: 'SCHEDULED',
-                pendingOperation: null,
-                venue: { city: { equals: cityTerm, mode: 'insensitive' } },
-              },
+              some: sessionWhere,
             },
           }
         : {}),
@@ -597,7 +644,7 @@ export class EventsService {
 
       const scheduledSessions = await tx.session.findMany({
         where: { eventId, status: 'SCHEDULED' },
-        select: { id: true, venueId: true },
+        select: { id: true, venueId: true, revision: true },
         orderBy: { id: 'asc' },
       });
       if (scheduledSessions.length === 0) {
@@ -648,7 +695,11 @@ export class EventsService {
             HttpStatus.BAD_REQUEST,
           );
         }
-        return { sessionId: session.id, seats };
+        return {
+          sessionId: session.id,
+          sessionRevision: session.revision ?? 1,
+          seats,
+        };
       });
 
       const now = new Date();
@@ -719,6 +770,14 @@ export class EventsService {
         select: { id: true, venueId: true, pendingOperation: true },
         orderBy: { id: 'asc' },
       });
+
+      if (scheduledSessions.some((s) => s.pendingOperation === 'UPDATE')) {
+        throw new AppException(
+          ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
+          'One or more sessions have a pending "UPDATE" operation; cannot cancel event until it completes',
+          HttpStatus.CONFLICT,
+        );
+      }
 
       const needsTicketingClose =
         scheduledSessions.length > 0 &&
@@ -903,7 +962,7 @@ export class EventsService {
       const op = row.pending_operation as EventPendingOperation;
       const scheduledSessions = await tx.session.findMany({
         where: { eventId: row.id, status: 'SCHEDULED' },
-        select: { id: true, venueId: true },
+        select: { id: true, venueId: true, revision: true },
         orderBy: { id: 'asc' },
       });
       const venueSeatsMap = await this.loadVenueSeatSnapshots(
@@ -939,6 +998,7 @@ export class EventsService {
     if (claim.operation === 'PUBLISH') {
       const inventoryPayload = claim.scheduledSessions.map((session) => ({
         sessionId: session.id,
+        sessionRevision: session.revision ?? 1,
         seats: claim.venueSeatsMap.get(session.venueId) ?? [],
       }));
       await this.executeAndFinalizePublish(
@@ -1036,7 +1096,11 @@ export class EventsService {
     tenantId: string,
     eventId: string,
     claimToken: string,
-    inventoryPayload: Array<{ sessionId: string; seats: TicketingSeatSnapshot[] }>,
+    inventoryPayload: Array<{
+      sessionId: string;
+      sessionRevision?: number;
+      seats: TicketingSeatSnapshot[];
+    }>,
     expectedSessionIds: string[],
   ): Promise<EventResponse> {
     if (expectedSessionIds.length === 0) {

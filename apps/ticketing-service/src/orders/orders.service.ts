@@ -20,7 +20,11 @@ import {
   type SessionBatchMetadataItem,
 } from '../event-management-client/event-management-client.service.js';
 import { IdentityClientService } from '../identity-client/identity-client.service.js';
-import { expirePendingOrdersTx } from '../session-seats/session-seats.service.js';
+import {
+  assertReservationAllowedByControl,
+  expirePendingOrdersTx,
+  lockSessionReservationControlTx,
+} from '../session-seats/session-seats.service.js';
 import type { CreateOrderDto, OrderListQueryDto } from './dto/order.dto.js';
 
 export const RESERVATION_TTL_MINUTES = 10;
@@ -196,6 +200,9 @@ export class OrdersService {
 
     const created = await this.prisma.$transaction(async (tx) => {
       await acquireSessionAdvisoryLocks(tx, [dto.sessionId]);
+
+      const control = await lockSessionReservationControlTx(tx, dto.sessionId);
+      assertReservationAllowedByControl(control, context.sessionRevision);
 
       const [clock] = await tx.$queryRaw<
         Array<{ db_now: Date; db_expires_at: Date }>
