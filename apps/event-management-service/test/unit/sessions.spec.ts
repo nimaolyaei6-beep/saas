@@ -1524,8 +1524,11 @@ describe('SessionsService & Event aggregate lifecycle', () => {
       const store = {
         claimToken: null as string | null,
         pendingOperation: 'UPDATE' as string | null,
+        revision: 2,
+        status: 'SCHEDULED' as string,
         payload: initialPayload as unknown,
       };
+      const sessionUpdates: Array<Record<string, unknown>> = [];
       const tx = {
         $queryRaw: jest.fn(async (strings: TemplateStringsArray) => {
           const sql = strings.join(' ');
@@ -1540,8 +1543,8 @@ describe('SessionsService & Event aggregate lifecycle', () => {
               time_slot_id: SLOT_ID,
               session_date: new Date('2027-12-30T00:00:00.000Z'),
               ticket_price: 400000n,
-              status: 'SCHEDULED',
-              revision: 2,
+              status: store.status,
+              revision: store.revision,
               pending_operation: store.pendingOperation,
               pending_operation_attempts: 0,
               pending_operation_claim_token: store.claimToken,
@@ -1553,6 +1556,7 @@ describe('SessionsService & Event aggregate lifecycle', () => {
         event: { findUnique: jest.fn(async () => ({ tenantId: TENANT_ID, pendingOperation: null })) },
         session: {
           update: jest.fn(async ({ data }: { data: Record<string, unknown> }) => {
+            sessionUpdates.push(data);
             if ('pendingOperationClaimToken' in data) {
               store.claimToken = data.pendingOperationClaimToken as string | null;
             }
@@ -1562,7 +1566,13 @@ describe('SessionsService & Event aggregate lifecycle', () => {
             if ('pendingUpdatePayload' in data) {
               store.payload = data.pendingUpdatePayload;
             }
-            return makeSessionRow({ status: 'SCHEDULED', ticketPrice: 400000n });
+            if (typeof data.revision === 'number') {
+              store.revision = data.revision;
+            }
+            if (typeof data.status === 'string') {
+              store.status = data.status;
+            }
+            return makeSessionRow({ status: store.status, ticketPrice: 400000n });
           }),
         },
       };
@@ -1574,6 +1584,14 @@ describe('SessionsService & Event aggregate lifecycle', () => {
       const ok = await new SessionsService(prisma, ticketing).reconcilePendingSession(SESSION_ID);
       expect(ok).toBe(true);
       expect(store.pendingOperation).toBeNull();
+      expect(store.status).toBe('SCHEDULED');
+      expect(store.revision).toBe(2);
+      // EM mutation must NOT be repeated and status must never become CANCELLED/COMPLETED
+      expect(sessionUpdates.some((u) => 'revision' in u)).toBe(false);
+      expect(sessionUpdates.some((u) => 'ticketPrice' in u || 'sessionDate' in u || 'venue' in u || 'timeSlot' in u)).toBe(false);
+      expect(sessionUpdates.some((u) => 'status' in u)).toBe(false);
+      expect(ticketing.syncSessionInventory).not.toHaveBeenCalled();
+      expect(ticketing.inspectSessionsInventoryBatch).not.toHaveBeenCalled();
       expect(ticketing.acquireSessionUpdateGate).toHaveBeenCalledWith(SESSION_ID, {
         operationId: opId,
         fencingToken: 3,
@@ -1596,6 +1614,116 @@ describe('SessionsService & Event aggregate lifecycle', () => {
     // Recovery from ABORTING skips acquireUpdateGate and calls releaseUpdateGate directly at baseRevision
     {
       const opId = '88888888-8888-4888-8888-888888888888';
+      const store = {
+        claimToken: null as string | null,
+        pendingOperation: 'UPDATE' as string | null,
+        status: 'SCHEDULED' as string,
+        revision: 1,
+        payload: {
+          operationId: opId,
+          ownerEpoch: 1,
+          stage: 'ABORTING',
+          baseRevision: 1,
+          targetRevision: 2,
+          previous: {
+            venueId: VENUE_ID,
+            timeSlotId: SLOT_ID,
+            sessionDate: '2027-12-30',
+            ticketPrice: '250000',
+          },
+          target: {
+            venueId: VENUE_ID,
+            timeSlotId: SLOT_ID,
+            sessionDate: '2027-12-30',
+            ticketPrice: '400000',
+          },
+          venueChanged: false,
+          abortReason: { code: 'SESSION_HAS_TICKET_ACTIVITY', message: 'sold' },
+        } as unknown,
+      };
+      const sessionUpdates: Array<Record<string, unknown>> = [];
+      const tx = {
+        $queryRaw: jest.fn(async (strings: TemplateStringsArray) => {
+          const sql = strings.join(' ');
+          if (sql.includes('FROM events')) {
+            return [{ id: EVENT_ID, tenant_id: TENANT_ID, status: 'PUBLISHED', pending_operation: null }];
+          }
+          if (store.pendingOperation === null) {
+            return [];
+          }
+          return [
+            {
+              id: SESSION_ID,
+              event_id: EVENT_ID,
+              venue_id: VENUE_ID,
+              time_slot_id: SLOT_ID,
+              session_date: new Date('2027-12-30T00:00:00.000Z'),
+              ticket_price: 250000n,
+              status: store.status,
+              revision: store.revision,
+              pending_operation: store.pendingOperation,
+              pending_operation_attempts: 0,
+              pending_operation_claim_token: store.claimToken,
+              pending_operation_lease_expires_at: null,
+              pending_update_payload: store.payload,
+            },
+          ];
+        }),
+        event: { findUnique: jest.fn(async () => ({ tenantId: TENANT_ID, pendingOperation: null })) },
+        session: {
+          update: jest.fn(async ({ data }: { data: Record<string, unknown> }) => {
+            sessionUpdates.push(data);
+            if ('pendingOperationClaimToken' in data) {
+              store.claimToken = data.pendingOperationClaimToken as string | null;
+            }
+            if ('pendingOperation' in data) {
+              store.pendingOperation = data.pendingOperation as string | null;
+            }
+            if ('pendingUpdatePayload' in data) {
+              store.payload = data.pendingUpdatePayload;
+            }
+            if (typeof data.revision === 'number') {
+              store.revision = data.revision;
+            }
+            if (typeof data.status === 'string') {
+              store.status = data.status;
+            }
+            return makeSessionRow({ status: store.status });
+          }),
+        },
+      };
+      const prisma = {
+        $transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) => cb(tx)),
+        $executeRaw: jest.fn(async () => 1),
+      } as unknown as PrismaService;
+      const ticketing = makeMockTicketingClient();
+      const service = new SessionsService(prisma, ticketing);
+      const ok = await service.reconcilePendingSession(SESSION_ID);
+      expect(ok).toBe(true);
+      expect(store.pendingOperation).toBeNull();
+      expect(store.status).toBe('SCHEDULED');
+      expect(store.revision).toBe(1);
+      expect(sessionUpdates.some((u) => 'status' in u || 'revision' in u)).toBe(false);
+      expect(ticketing.acquireSessionUpdateGate).not.toHaveBeenCalled();
+      expect(ticketing.syncSessionInventory).not.toHaveBeenCalled();
+      expect(ticketing.syncSessionAcceptedRevision).not.toHaveBeenCalled();
+      expect(ticketing.releaseSessionUpdateGate).toHaveBeenCalledWith(SESSION_ID, {
+        operationId: opId,
+        fencingToken: 2,
+        expectedRevision: 1,
+      });
+
+      // Repeating recovery after ABORTING completed is a safe no-op
+      const repeated = await service.reconcilePendingSession(SESSION_ID);
+      expect(repeated).toBe(false);
+      expect(ticketing.releaseSessionUpdateGate).toHaveBeenCalledTimes(1);
+      expect(ticketing.syncSessionInventory).not.toHaveBeenCalled();
+    }
+
+    // ABORTING recovery does not clear pending state when a newer worker/operation owns the gate
+    {
+      const { AppException } = await import('../../src/common/exceptions/app.exception.js');
+      const opId = '89898989-8989-4898-8898-898989898989';
       const store = {
         claimToken: null as string | null,
         pendingOperation: 'UPDATE' as string | null,
@@ -1666,15 +1794,20 @@ describe('SessionsService & Event aggregate lifecycle', () => {
         $executeRaw: jest.fn(async () => 1),
       } as unknown as PrismaService;
       const ticketing = makeMockTicketingClient();
-      const ok = await new SessionsService(prisma, ticketing).reconcilePendingSession(SESSION_ID);
-      expect(ok).toBe(true);
-      expect(store.pendingOperation).toBeNull();
-      expect(ticketing.acquireSessionUpdateGate).not.toHaveBeenCalled();
-      expect(ticketing.releaseSessionUpdateGate).toHaveBeenCalledWith(SESSION_ID, {
-        operationId: opId,
-        fencingToken: 2,
-        expectedRevision: 1,
+      (ticketing.releaseSessionUpdateGate as jest.Mock<() => Promise<unknown>>).mockRejectedValueOnce(
+        new AppException(ERROR_CODES.CONFLICT, 'stale gate owner', HttpStatus.CONFLICT, {
+          upstreamCode: 'STALE_GATE_OWNER',
+        }),
+      );
+
+      await expect(
+        new SessionsService(prisma, ticketing).reconcilePendingSession(SESSION_ID),
+      ).rejects.toMatchObject({
+        status: HttpStatus.CONFLICT,
+        code: ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
       });
+      expect(store.pendingOperation).toBe('UPDATE');
+      expect(ticketing.syncSessionInventory).not.toHaveBeenCalled();
     }
 
     // parsePendingUpdatePayload rejects mismatched revision step or missing seats when venueChanged

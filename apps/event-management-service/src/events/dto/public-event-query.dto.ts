@@ -10,6 +10,7 @@ import {
   MaxLength,
   Min,
   Validate,
+  ValidateIf,
   type ValidationArguments,
   ValidatorConstraint,
   type ValidatorConstraintInterface,
@@ -87,7 +88,7 @@ export class PublicEventQueryDto {
     example: '2027-01-05',
     description: 'Inclusive start session date filter (YYYY-MM-DD)',
   })
-  @IsOptional()
+  @ValidateIf((_, value) => value !== undefined)
   @IsString()
   @Matches(STRICT_DATE_ONLY_REGEX, {
     message: 'fromDate must be in YYYY-MM-DD format',
@@ -99,7 +100,7 @@ export class PublicEventQueryDto {
     example: '2027-01-20',
     description: 'Inclusive end session date filter (YYYY-MM-DD)',
   })
-  @IsOptional()
+  @ValidateIf((_, value) => value !== undefined)
   @IsString()
   @Matches(STRICT_DATE_ONLY_REGEX, {
     message: 'toDate must be in YYYY-MM-DD format',

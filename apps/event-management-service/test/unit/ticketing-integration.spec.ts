@@ -395,6 +395,7 @@ describe('Event Management ↔ Ticketing integration', () => {
     const ctx = await service.getTicketingContext(SESSION_ID);
     expect(ctx).toEqual({
       sessionId: SESSION_ID,
+      sessionRevision: 1,
       eventId: EVENT_ID,
       tenantId: TENANT_ID,
       eventTitle: 'Gala Night',

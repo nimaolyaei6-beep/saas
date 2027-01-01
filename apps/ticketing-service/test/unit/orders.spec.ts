@@ -930,15 +930,15 @@ describe('Dashboard analytics helpers', () => {
       const activeReservedSeats = rows.filter(
         (r) =>
           r.status === 'RESERVED' &&
-          r.reservedUntil !== null &&
-          r.reservedUntil.getTime() > nowMs,
+          (r.reservedUntil === null || r.reservedUntil.getTime() > nowMs),
       ).length;
       const availableSeats = rows.filter(
         (r) =>
           r.salesClosed === false &&
           (r.status === 'AVAILABLE' ||
             (r.status === 'RESERVED' &&
-              (r.reservedUntil === null || r.reservedUntil.getTime() <= nowMs))),
+              r.reservedUntil !== null &&
+              r.reservedUntil.getTime() <= nowMs)),
       ).length;
       return { totalSeats, soldSeats, activeReservedSeats, availableSeats };
     };
@@ -971,6 +971,12 @@ describe('Dashboard analytics helpers', () => {
           status: 'RESERVED',
           salesClosed: true,
           reservedUntil: new Date(nowMs - 5 * 60_000),
+        },
+        // Case 6: Invalid RESERVED with NULL reserved_until (must be treated as active/unavailable)
+        {
+          status: 'RESERVED',
+          salesClosed: false,
+          reservedUntil: null,
         },
       ]);
       return [
@@ -1029,11 +1035,12 @@ describe('Dashboard analytics helpers', () => {
     expect(sql).toContain('COUNT(*)::bigint AS total_seats');
     expect(sql).toContain("COUNT(*) FILTER (WHERE status = 'SOLD')::bigint AS sold_seats");
     expect(sql).toContain(
-      "COUNT(*) FILTER ( WHERE status = 'RESERVED' AND reserved_until IS NOT NULL AND reserved_until > NOW() )::bigint AS active_reserved_seats",
+      "COUNT(*) FILTER ( WHERE status = 'RESERVED' AND (reserved_until IS NULL OR reserved_until > NOW()) )::bigint AS active_reserved_seats",
     );
     expect(sql).toContain(
-      "COUNT(*) FILTER ( WHERE sales_closed = false AND ( status = 'AVAILABLE' OR (status = 'RESERVED' AND (reserved_until IS NULL OR reserved_until <= NOW())) ) )::bigint AS available_seats",
+      "COUNT(*) FILTER ( WHERE sales_closed = false AND ( status = 'AVAILABLE' OR (status = 'RESERVED' AND reserved_until IS NOT NULL AND reserved_until <= NOW()) ) )::bigint AS available_seats",
     );
+    expect(sql).not.toContain('reserved_until IS NULL OR reserved_until <=');
 
     // Individual case assertions
     expect(
@@ -1070,17 +1077,27 @@ describe('Dashboard analytics helpers', () => {
       ]),
     ).toEqual({ totalSeats: 1, soldSeats: 0, activeReservedSeats: 0, availableSeats: 1 });
 
+    expect(
+      evaluateSeatCapacitySql([
+        {
+          status: 'RESERVED',
+          salesClosed: false,
+          reservedUntil: null,
+        },
+      ]),
+    ).toEqual({ totalSeats: 1, soldSeats: 0, activeReservedSeats: 1, availableSeats: 0 });
+
     // Mixed inventory case via DashboardAnalyticsService
     expect(result.sessionCapacity).toHaveLength(1);
     expect(result.sessionCapacity[0]).toMatchObject({
       sessionId: SESSION_2,
       eventStatus: 'PUBLISHED',
       sessionStatus: 'CANCELLED',
-      totalSeats: 7,
+      totalSeats: 8,
       soldSeats: 2,
-      activeReservedSeats: 1,
+      activeReservedSeats: 2,
       availableSeats: 2,
-      occupancyPercent: Number(((2 / 7) * 100).toFixed(2)),
+      occupancyPercent: Number(((2 / 8) * 100).toFixed(2)),
     });
   });
 });
