@@ -51,12 +51,39 @@ export interface SessionTicketingContext {
   eventPendingOperation: UpstreamEventPendingOperation | null;
   sessionPendingOperation: UpstreamSessionPendingOperation | null;
   salesEligible: boolean;
+  salesStartAt?: string | null;
   venueId: string;
   venueName: string;
+  venueCity?: string | null;
   timeSlotId: string;
   slotDate: string;
   startTime: string;
   endTime: string;
+}
+
+export interface SessionBatchMetadataItem {
+  sessionId: string;
+  eventId: string;
+  tenantId: string;
+  eventTitle: string;
+  eventCategory: string;
+  eventStatus: string;
+  sessionStatus: string;
+  salesStartAt: string | null;
+  venueId: string;
+  venueName: string;
+  venueCity: string | null;
+  timeSlotId: string;
+  slotDate: string;
+  startTime: string;
+  endTime: string;
+}
+
+export interface TenantEventSummaryItem {
+  id: string;
+  title: string;
+  category: string;
+  status: string;
 }
 
 const NON_NEGATIVE_INT_REGEX = /^\d+$/;
@@ -175,6 +202,29 @@ function validateTicketingContextPayload(
     return null;
   }
 
+  let salesStartAt: string | null | undefined;
+  if (d.salesStartAt !== undefined) {
+    if (d.salesStartAt === null) {
+      salesStartAt = null;
+    } else if (typeof d.salesStartAt === 'string' && !Number.isNaN(Date.parse(d.salesStartAt))) {
+      salesStartAt = d.salesStartAt;
+    } else {
+      return null;
+    }
+  }
+
+  let venueCity: string | null | undefined;
+  if (d.venueCity !== undefined) {
+    if (d.venueCity === null) {
+      venueCity = null;
+    } else if (typeof d.venueCity === 'string') {
+      const trimmed = d.venueCity.trim();
+      venueCity = trimmed.length > 0 ? trimmed : null;
+    } else {
+      return null;
+    }
+  }
+
   return {
     sessionId: d.sessionId,
     eventId: d.eventId,
@@ -187,8 +237,10 @@ function validateTicketingContextPayload(
     eventPendingOperation,
     sessionPendingOperation,
     salesEligible,
+    ...(salesStartAt !== undefined ? { salesStartAt } : {}),
     venueId: d.venueId,
     venueName: d.venueName,
+    ...(venueCity !== undefined ? { venueCity } : {}),
     timeSlotId: d.timeSlotId,
     slotDate: d.slotDate,
     startTime: d.startTime,
@@ -272,5 +324,170 @@ export class EventManagementClientService {
     }
 
     return validated;
+  }
+
+  /**
+   * Batch fetches read-only session metadata in chunks of 500.
+   * Degrades gracefully (returns partial/empty map) on transient errors.
+   */
+  async getBatchSessionMetadata(
+    sessionIds: readonly string[],
+  ): Promise<Map<string, SessionBatchMetadataItem>> {
+    const result = new Map<string, SessionBatchMetadataItem>();
+    const uniqueIds = [...new Set(sessionIds.filter((id) => isUUID(id, '4')))];
+    if (uniqueIds.length === 0) {
+      return result;
+    }
+
+    const baseUrl = this.configService.get('EVENT_MANAGEMENT_SERVICE_URL', {
+      infer: true,
+    });
+    const internalServiceKey = this.configService.get('INTERNAL_SERVICE_KEY', {
+      infer: true,
+    });
+    const timeoutMs = this.configService.get('SERVICE_HTTP_TIMEOUT_MS', {
+      infer: true,
+    });
+
+    for (let i = 0; i < uniqueIds.length; i += 500) {
+      const chunk = uniqueIds.slice(i, i + 500);
+      try {
+        const payload = await fetchJsonWithTimeout({
+          url: `${baseUrl}/api/v1/internal/sessions/batch-metadata`,
+          init: {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              [INTERNAL_SERVICE_KEY_HEADER]: internalServiceKey,
+            },
+            body: JSON.stringify({ sessionIds: chunk }),
+          },
+          timeoutMs,
+          logger: this.logger,
+          operationLabel: 'Event Management batch session metadata',
+          unavailableCode: ERROR_CODES.EVENT_MANAGEMENT_SERVICE_UNAVAILABLE,
+          unavailableMessage: 'Unable to fetch batch session metadata',
+        });
+
+        const data = (payload as Record<string, unknown> | null)?.data as
+          | Record<string, unknown>
+          | undefined;
+        const sessions = Array.isArray(data?.sessions) ? data.sessions : [];
+        for (const raw of sessions) {
+          if (typeof raw !== 'object' || raw === null) {
+            continue;
+          }
+          const rec = raw as Record<string, unknown>;
+          if (
+            typeof rec.sessionId !== 'string' ||
+            typeof rec.eventId !== 'string' ||
+            typeof rec.tenantId !== 'string' ||
+            typeof rec.eventTitle !== 'string'
+          ) {
+            continue;
+          }
+          result.set(rec.sessionId, {
+            sessionId: rec.sessionId,
+            eventId: rec.eventId,
+            tenantId: rec.tenantId,
+            eventTitle: rec.eventTitle,
+            eventCategory: typeof rec.eventCategory === 'string' ? rec.eventCategory : '',
+            eventStatus: typeof rec.eventStatus === 'string' ? rec.eventStatus : '',
+            sessionStatus: typeof rec.sessionStatus === 'string' ? rec.sessionStatus : '',
+            salesStartAt: typeof rec.salesStartAt === 'string' ? rec.salesStartAt : null,
+            venueId: typeof rec.venueId === 'string' ? rec.venueId : '',
+            venueName: typeof rec.venueName === 'string' ? rec.venueName : '',
+            venueCity: typeof rec.venueCity === 'string' ? rec.venueCity : null,
+            timeSlotId: typeof rec.timeSlotId === 'string' ? rec.timeSlotId : '',
+            slotDate: typeof rec.slotDate === 'string' ? rec.slotDate : '',
+            startTime: typeof rec.startTime === 'string' ? rec.startTime : '',
+            endTime: typeof rec.endTime === 'string' ? rec.endTime : '',
+          });
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        this.logger.warn(
+          `Event Management batch-metadata degraded gracefully for chunk starting at ${i}: ${message}`,
+        );
+      }
+    }
+
+    return result;
+  }
+
+  /**
+   * Lists tenant events using the caller's Authorization header so dashboard analytics
+   * can include zero-sales events. Degrades gracefully to [] on errors.
+   */
+  async listTenantEventsForAnalytics(
+    tenantId: string,
+    authorizationHeader?: string,
+  ): Promise<TenantEventSummaryItem[]> {
+    if (!authorizationHeader) {
+      return [];
+    }
+
+    const baseUrl = this.configService.get('EVENT_MANAGEMENT_SERVICE_URL', {
+      infer: true,
+    });
+    const timeoutMs = this.configService.get('SERVICE_HTTP_TIMEOUT_MS', {
+      infer: true,
+    });
+
+    const events: TenantEventSummaryItem[] = [];
+    const maxPages = 5;
+
+    for (let page = 1; page <= maxPages; page += 1) {
+      try {
+        const payload = await fetchJsonWithTimeout({
+          url: `${baseUrl}/api/v1/tenants/${encodeURIComponent(tenantId)}/events?page=${page}&limit=100`,
+          init: {
+            method: 'GET',
+            headers: {
+              Authorization: authorizationHeader,
+            },
+          },
+          timeoutMs,
+          logger: this.logger,
+          operationLabel: 'Event Management tenant events for analytics',
+          unavailableCode: ERROR_CODES.EVENT_MANAGEMENT_SERVICE_UNAVAILABLE,
+          unavailableMessage: 'Unable to fetch tenant events for analytics',
+        });
+
+        const data = (payload as Record<string, unknown> | null)?.data as
+          | Record<string, unknown>
+          | undefined;
+        const items = Array.isArray(data?.items) ? data.items : [];
+        for (const raw of items) {
+          if (typeof raw !== 'object' || raw === null) {
+            continue;
+          }
+          const rec = raw as Record<string, unknown>;
+          if (typeof rec.id === 'string' && typeof rec.title === 'string') {
+            events.push({
+              id: rec.id,
+              title: rec.title,
+              category: typeof rec.category === 'string' ? rec.category : '',
+              status: typeof rec.status === 'string' ? rec.status : '',
+            });
+          }
+        }
+        const totalPages =
+          typeof data?.totalPages === 'number' && Number.isFinite(data.totalPages)
+            ? data.totalPages
+            : 1;
+        if (page >= totalPages || items.length === 0) {
+          break;
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        this.logger.warn(
+          `Event Management listTenantEventsForAnalytics degraded gracefully on page ${page}: ${message}`,
+        );
+        break;
+      }
+    }
+
+    return events;
   }
 }

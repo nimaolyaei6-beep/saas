@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  Get,
   HttpCode,
   HttpStatus,
   Param,
@@ -17,6 +18,7 @@ import { INTERNAL_SERVICE_KEY_HEADER } from '../identity-client/identity-client.
 import {
   CloseSalesDto,
   RetireInventoryDto,
+  SessionInventorySummaryBatchRequestDto,
   SyncInventoryDto,
 } from './dto/session-seat.dto.js';
 import { SessionSeatsService } from './session-seats.service.js';
@@ -48,6 +50,29 @@ export class InternalSessionsController {
   })
   closeSales(@Body() dto: CloseSalesDto) {
     return this.sessionSeatsService.closeSales(dto);
+  }
+
+  @Post('inventory-summary')
+  @HttpCode(HttpStatus.OK)
+  @ResponseMessage('Session inventory summaries retrieved successfully')
+  @ApiOperation({
+    summary:
+      'Summarize seat inventory (sold, active reserved, available) for multiple sessions after lazy expiry',
+  })
+  getInventorySummariesBatch(@Body() dto: SessionInventorySummaryBatchRequestDto) {
+    return this.sessionSeatsService.getInventorySummariesBatch(dto.sessionIds);
+  }
+
+  @Get(':sessionId/inventory-summary')
+  @ResponseMessage('Session inventory summary retrieved successfully')
+  @ApiOperation({
+    summary:
+      'Summarize seat inventory (sold, active reserved, available) for one session after lazy expiry',
+  })
+  getInventorySummary(
+    @Param('sessionId', new ParseUUIDPipe({ version: '4' })) sessionId: string,
+  ) {
+    return this.sessionSeatsService.getInventorySummary(sessionId);
   }
 
   @Post(':sessionId/retire-inventory')

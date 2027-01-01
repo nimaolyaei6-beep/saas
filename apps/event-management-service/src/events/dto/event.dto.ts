@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsIn, IsNotEmpty, IsOptional, IsString, MaxLength } from 'class-validator';
+import { IsIn, IsISO8601, IsNotEmpty, IsOptional, IsString, MaxLength } from 'class-validator';
 import {
   EVENT_CATEGORIES,
   type EventCategory,
@@ -25,6 +25,11 @@ export class CreateEventDto {
     message: `category must be one of: ${EVENT_CATEGORIES.join(', ')}`,
   })
   category!: EventCategory;
+
+  @ApiPropertyOptional({ type: String, format: 'date-time', nullable: true })
+  @IsOptional()
+  @IsISO8601({ strict: true })
+  salesStartAt?: string | null;
 }
 
 export class UpdateEventDto {
@@ -48,4 +53,9 @@ export class UpdateEventDto {
     message: `category must be one of: ${EVENT_CATEGORIES.join(', ')}`,
   })
   category?: EventCategory;
+
+  @ApiPropertyOptional({ type: String, format: 'date-time', nullable: true })
+  @IsOptional()
+  @IsISO8601({ strict: true })
+  salesStartAt?: string | null;
 }

@@ -210,6 +210,7 @@ export class AudienceMessagingConsumerService
         eventId: envelope.data.eventId,
         eventTitle: envelope.data.eventTitle,
         eventCategory: envelope.data.eventCategory,
+        city: envelope.data.venueCity ?? null,
         amount: envelope.data.amount,
         paidAt: envelope.data.paidAt,
       });

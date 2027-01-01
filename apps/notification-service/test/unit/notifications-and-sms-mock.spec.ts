@@ -19,6 +19,8 @@ import type {
 } from '../../src/config/env.validation.js';
 import {
   buildOrderPaidNotificationContent,
+  formatExactIntegerWithSeparators,
+  formatTimestampInTehranDisplay,
   NotificationIntegrityConflictError,
   NotificationRecoveryAnomalyError,
   UnsupportedNotificationChannelError,
@@ -246,7 +248,7 @@ function createSmsAdapter(mode: SmsMockSimulationMode): SmsMockAdapter {
 }
 
 describe('buildOrderPaidNotificationContent', () => {
-  it('preserves large integer amount strings verbatim and caps title at 255 chars', () => {
+  it('preserves large integer amount strings with separators in Persian and caps title at 255 chars', () => {
     const hugeAmount = '9223372036854775807';
     const longEventTitle = 'A'.repeat(300);
     const content = buildOrderPaidNotificationContent({
@@ -256,8 +258,21 @@ describe('buildOrderPaidNotificationContent', () => {
     });
 
     expect(content.title.length).toBeLessThanOrEqual(255);
-    expect(content.message).toContain(hugeAmount);
-    expect(content.message).toContain('2026-12-28T12:00:00Z');
+    expect(content.title).toContain('تأیید خرید بلیت: ');
+    expect(content.message).toContain('9,223,372,036,854,775,807');
+    expect(content.message).toContain('تومان');
+    expect(content.message).toContain('2026/12/28 ساعت 15:30');
+    expect(content.message).toContain('(به وقت تهران)');
+  });
+
+  it('formats exact integers and Asia/Tehran timestamps without floating-point coercion', () => {
+    expect(formatExactIntegerWithSeparators('0009007199254740993123')).toBe(
+      '9,007,199,254,740,993,123',
+    );
+    expect(formatExactIntegerWithSeparators('0')).toBe('0');
+    expect(formatTimestampInTehranDisplay('2026-12-28T12:00:00Z')).toBe(
+      '2026/12/28 ساعت 15:30',
+    );
   });
 });
 
@@ -326,7 +341,8 @@ describe('NotificationsService idempotency, delivery, and REST security', () => 
     expect(saved.channel).toBe(NotificationChannel.IN_APP);
     expect(saved.status).toBe(NotificationStatus.SUCCESS);
     expect(saved.readAt).toBeNull();
-    expect(saved.message).toContain('9007199254740993123');
+    expect(saved.message).toContain('9,007,199,254,740,993,123');
+    expect(saved.message).toContain('تومان');
   });
 
   it('rejects conflicting immutable payload on duplicate OrderPaid ID without overwriting', async () => {

@@ -129,3 +129,13 @@ export class RetireInventoryDto {
   @MaxLength(200)
   reason?: string;
 }
+
+export class SessionInventorySummaryBatchRequestDto {
+  @ApiProperty({ type: [String], format: 'uuid', maxItems: 200 })
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(200)
+  @ArrayUnique()
+  @IsUUID('4', { each: true })
+  sessionIds!: string[];
+}

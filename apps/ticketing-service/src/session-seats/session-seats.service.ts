@@ -31,6 +31,14 @@ export interface CloseSessionSalesResult {
   failedPendingPayments: number;
 }
 
+export interface SessionInventorySummary {
+  sessionId: string;
+  totalSeats: number;
+  soldSeats: number;
+  activeReservedSeats: number;
+  availableSeats: number;
+}
+
 /**
  * Shared transactional helper that expires specified PENDING_PAYMENT orders,
  * marks any PENDING payments FAILED, and releases their RESERVED seats back
@@ -141,11 +149,14 @@ export class SessionSeatsService {
       },
     });
 
+    const salesStarted =
+      !context.salesStartAt || Date.parse(context.salesStartAt) <= Date.now();
     const isSalesClosed =
       seats.some((s) => s.salesClosed) ||
       context.eventPendingOperation !== null ||
       context.sessionPendingOperation !== null ||
-      context.salesEligible === false;
+      context.salesEligible === false ||
+      !salesStarted;
 
     return {
       sessionId: context.sessionId,
@@ -154,8 +165,10 @@ export class SessionSeatsService {
       eventTitle: context.eventTitle,
       eventCategory: context.eventCategory,
       ticketPrice: context.ticketPrice,
+      salesStartAt: context.salesStartAt ?? null,
       venueId: context.venueId,
       venueName: context.venueName,
+      venueCity: context.venueCity ?? null,
       timeSlotId: context.timeSlotId,
       slotDate: context.slotDate,
       startTime: context.startTime,
@@ -428,5 +441,101 @@ export class SessionSeatsService {
       },
       { timeout: 15_000 },
     );
+  }
+
+  /**
+   * Authoritatively summarizes seat inventory for a single session under advisory lock
+   * after lazily expiring overdue reservations.
+   */
+  async getInventorySummary(sessionId: string): Promise<SessionInventorySummary> {
+    const batch = await this.getInventorySummariesBatch([sessionId]);
+    return batch.sessions[0];
+  }
+
+  /**
+   * Authoritatively summarizes seat inventory for a batch of sessions under sorted
+   * advisory locks after lazily expiring overdue reservations.
+   */
+  async getInventorySummariesBatch(
+    sessionIds: readonly string[],
+  ): Promise<{ sessions: SessionInventorySummary[] }> {
+    const orderedIds = sortUniqueIds(sessionIds);
+    if (orderedIds.length === 0) {
+      return { sessions: [] };
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      await acquireSessionAdvisoryLocks(tx, orderedIds);
+
+      const [clock] = await tx.$queryRaw<Array<{ db_now: Date }>>`SELECT NOW() AS db_now`;
+      const dbNow = new Date(clock.db_now);
+
+      const overdueOrders = await tx.order.findMany({
+        where: {
+          sessionId: { in: orderedIds },
+          status: OrderStatus.PENDING_PAYMENT,
+          expiresAt: { lte: dbNow },
+        },
+        select: { id: true },
+      });
+      if (overdueOrders.length > 0) {
+        await expirePendingOrdersTx(
+          tx,
+          overdueOrders.map((o) => o.id),
+          'RESERVATION_EXPIRED',
+        );
+      }
+
+      const rows = await tx.$queryRaw<
+        Array<{
+          session_id: string;
+          total_seats: bigint;
+          sold_seats: bigint;
+          active_reserved_seats: bigint;
+          available_seats: bigint;
+        }>
+      >(
+        Prisma.sql`
+          SELECT
+            session_id,
+            COUNT(*)::bigint AS total_seats,
+            COUNT(*) FILTER (WHERE status = 'SOLD')::bigint AS sold_seats,
+            COUNT(*) FILTER (
+              WHERE status = 'RESERVED' AND reserved_until IS NOT NULL AND reserved_until > ${dbNow}
+            )::bigint AS active_reserved_seats,
+            COUNT(*) FILTER (
+              WHERE status = 'AVAILABLE'
+                 OR (status = 'RESERVED' AND (reserved_until IS NULL OR reserved_until <= ${dbNow}))
+            )::bigint AS available_seats
+          FROM session_seats
+          WHERE session_id IN (${Prisma.join(orderedIds.map((id) => Prisma.sql`${id}::uuid`))})
+          GROUP BY session_id
+        `,
+      );
+
+      const byId = new Map<string, SessionInventorySummary>();
+      for (const row of rows) {
+        byId.set(row.session_id, {
+          sessionId: row.session_id,
+          totalSeats: Number(row.total_seats),
+          soldSeats: Number(row.sold_seats),
+          activeReservedSeats: Number(row.active_reserved_seats),
+          availableSeats: Number(row.available_seats),
+        });
+      }
+
+      return {
+        sessions: orderedIds.map(
+          (sessionId) =>
+            byId.get(sessionId) ?? {
+              sessionId,
+              totalSeats: 0,
+              soldSeats: 0,
+              activeReservedSeats: 0,
+              availableSeats: 0,
+            },
+        ),
+      };
+    });
   }
 }

@@ -18,8 +18,9 @@ import {
   acquireCampaignQuotaLock,
   acquireCampaignStatusLock,
 } from '../common/utils/locks.util.js';
-import { getUtcMonthBounds } from '../common/utils/money.util.js';
+import { getTehranMonthBounds } from '../common/utils/money.util.js';
 import { PrismaService } from '../database/prisma.service.js';
+import { IdentityClientService } from '../identity-client/identity-client.service.js';
 import { CampaignOutboxPublisherService } from '../rabbitmq/campaign-outbox-publisher.service.js';
 import { parseSegmentRules } from '../segments/segment-rules.js';
 import { SegmentsService } from '../segments/segments.service.js';
@@ -62,6 +63,7 @@ export interface CampaignResponse {
   id: string;
   tenantId: string;
   segmentId: string;
+  segmentName?: string | null;
   title: string;
   message: string;
   channel: CampaignChannel;
@@ -75,6 +77,7 @@ export interface CampaignResponse {
 export interface CampaignRecipientResponse {
   campaignId: string;
   userId: string;
+  fullName?: string | null;
   status: CampaignRecipientStatus;
   createdAt: Date;
   requestMessageId: string;
@@ -91,6 +94,7 @@ function mapCampaign(
     id: string;
     tenantId: string;
     segmentId: string;
+    segment?: { name: string } | null;
     title: string;
     message: string;
     channel: CampaignChannel;
@@ -105,6 +109,7 @@ function mapCampaign(
     id: campaign.id,
     tenantId: campaign.tenantId,
     segmentId: campaign.segmentId,
+    segmentName: campaign.segment?.name ?? null,
     title: campaign.title,
     message: campaign.message,
     channel: campaign.channel,
@@ -152,12 +157,13 @@ export class CampaignsService {
     private readonly prisma: PrismaService,
     private readonly segmentsService: SegmentsService,
     private readonly outboxPublisher: CampaignOutboxPublisherService,
+    private readonly identityClient: IdentityClientService,
   ) {}
 
   /**
    * Starts a campaign atomically:
    * 1. Requires ACTIVE subscription and valid non-negative maxCampaignsPerMonth (0 = zero allowed).
-   * 2. Acquires a transaction-scoped advisory lock per (tenantId, UTC YYYY-MM).
+   * 2. Acquires a transaction-scoped advisory lock per (tenantId, Asia/Tehran YYYY-MM).
    * 3. Validates the Segment belongs to tenantId.
    * 4. Evaluates eligible customer IDs and rejects if empty WITHOUT consuming quota.
    * 5. Counts campaigns started in the current UTC month and enforces maxCampaignsPerMonth.
@@ -201,14 +207,14 @@ export class CampaignsService {
     }
 
     const tenantId = tenantContext.tenantId;
-    const { monthStart, nextMonthStart, monthKey } = getUtcMonthBounds(now);
+    const { monthStart, nextMonthStart, monthKey } = getTehranMonthBounds(now);
 
     const created = await this.prisma.$transaction(async (tx) => {
       await acquireCampaignQuotaLock(tx, tenantId, monthKey);
 
       const segment = await tx.segment.findFirst({
         where: { id: dto.segmentId, tenantId },
-        select: { id: true, rulesJson: true },
+        select: { id: true, name: true, rulesJson: true },
       });
 
       if (!segment) {
@@ -256,7 +262,7 @@ export class CampaignsService {
       if (startedThisMonth >= maxCampaignsPerMonth) {
         throw new AppException(
           ERROR_CODES.CAMPAIGN_QUOTA_EXCEEDED,
-          `Tenant has reached the monthly campaign limit (${maxCampaignsPerMonth}) for UTC month ${monthKey}`,
+          `Tenant has reached the monthly campaign limit (${maxCampaignsPerMonth}) for Asia/Tehran month ${monthKey}`,
           HttpStatus.FORBIDDEN,
         );
       }
@@ -294,7 +300,7 @@ export class CampaignsService {
       }
 
       return {
-        ...mapCampaign(campaign),
+        ...mapCampaign({ ...campaign, segment: { name: segment.name } }),
         recipientCount,
       };
     });
@@ -322,6 +328,7 @@ export class CampaignsService {
         skip,
         take: query.limit,
         include: {
+          segment: { select: { name: true } },
           _count: {
             select: { recipients: true },
           },
@@ -343,6 +350,7 @@ export class CampaignsService {
     const campaign = await this.prisma.campaign.findFirst({
       where: { id: campaignId, tenantId },
       include: {
+        segment: { select: { name: true } },
         _count: {
           select: { recipients: true },
         },
@@ -389,8 +397,15 @@ export class CampaignsService {
       this.prisma.campaignRecipient.count({ where: { campaignId } }),
     ]);
 
+    const nameMap = await this.identityClient.batchLookupUsers(
+      recipients.map((r) => r.userId),
+    );
+
     return {
-      items: recipients.map(mapRecipient),
+      items: recipients.map((row) => ({
+        ...mapRecipient(row),
+        fullName: nameMap.get(row.userId) ?? null,
+      })),
       meta: buildPaginationMeta(query.page, query.limit, total),
     };
   }

@@ -54,6 +54,14 @@ export interface CloseSessionSalesResult {
   batchCount: number;
 }
 
+export interface SessionInventorySummary {
+  sessionId: string;
+  totalSeats: number;
+  soldSeats: number;
+  activeReservedSeats: number;
+  availableSeats: number;
+}
+
 function isNonNegativeInt(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0;
 }
@@ -302,6 +310,101 @@ export class TicketingClientService {
     this.parseAndValidateCloseResponse(data, new Set([sessionId]), 1);
   }
 
+  async inspectSessionInventory(sessionId: string): Promise<SessionInventorySummary> {
+    const data = await this.sendInternalRequest(
+      `/api/v1/internal/sessions/${encodeURIComponent(sessionId)}/inventory-summary`,
+      'GET',
+      undefined,
+      'inspect-session-inventory',
+    );
+    return this.parseInventorySummaryItem(data, sessionId);
+  }
+
+  async inspectSessionsInventoryBatch(
+    sessionIds: readonly string[],
+  ): Promise<{ sessions: SessionInventorySummary[] }> {
+    const uniqueIds = [...new Set(sessionIds)];
+    if (uniqueIds.length === 0) {
+      return { sessions: [] };
+    }
+    const aggregated: SessionInventorySummary[] = [];
+    for (let i = 0; i < uniqueIds.length; i += 200) {
+      const chunk = uniqueIds.slice(i, i + 200);
+      const data = await this.sendInternalRequest(
+        '/api/v1/internal/sessions/inventory-summary',
+        'POST',
+        { sessionIds: chunk },
+        'inspect-sessions-inventory-batch',
+      );
+      const raw = data.sessions;
+      if (!Array.isArray(raw)) {
+        throw new AppException(
+          ERROR_CODES.TICKETING_SERVICE_UNAVAILABLE,
+          'Received malformed inventory summary batch from Ticketing Service',
+          HttpStatus.SERVICE_UNAVAILABLE,
+        );
+      }
+      const byId = new Map<string, SessionInventorySummary>();
+      for (const entry of raw) {
+        if (typeof entry !== 'object' || entry === null) {
+          throw new AppException(
+            ERROR_CODES.TICKETING_SERVICE_UNAVAILABLE,
+            'Received malformed inventory summary entry from Ticketing Service',
+            HttpStatus.SERVICE_UNAVAILABLE,
+          );
+        }
+        const rec = entry as Record<string, unknown>;
+        const sid = typeof rec.sessionId === 'string' ? rec.sessionId : '';
+        if (!sid) {
+          throw new AppException(
+            ERROR_CODES.TICKETING_SERVICE_UNAVAILABLE,
+            'Received inventory summary entry without sessionId from Ticketing Service',
+            HttpStatus.SERVICE_UNAVAILABLE,
+          );
+        }
+        byId.set(sid, this.parseInventorySummaryItem(rec, sid));
+      }
+      for (const expectedId of chunk) {
+        const summary = byId.get(expectedId);
+        if (!summary) {
+          throw new AppException(
+            ERROR_CODES.TICKETING_SERVICE_UNAVAILABLE,
+            `Ticketing Service omitted inventory summary for session ${expectedId}`,
+            HttpStatus.SERVICE_UNAVAILABLE,
+          );
+        }
+        aggregated.push(summary);
+      }
+    }
+    return { sessions: aggregated };
+  }
+
+  private parseInventorySummaryItem(
+    data: Record<string, unknown>,
+    expectedSessionId: string,
+  ): SessionInventorySummary {
+    if (
+      data.sessionId !== expectedSessionId ||
+      !isNonNegativeInt(data.totalSeats) ||
+      !isNonNegativeInt(data.soldSeats) ||
+      !isNonNegativeInt(data.activeReservedSeats) ||
+      !isNonNegativeInt(data.availableSeats)
+    ) {
+      throw new AppException(
+        ERROR_CODES.TICKETING_SERVICE_UNAVAILABLE,
+        'Received invalid inventory summary from Ticketing Service',
+        HttpStatus.SERVICE_UNAVAILABLE,
+      );
+    }
+    return {
+      sessionId: data.sessionId,
+      totalSeats: data.totalSeats,
+      soldSeats: data.soldSeats,
+      activeReservedSeats: data.activeReservedSeats,
+      availableSeats: data.availableSeats,
+    };
+  }
+
   private parseAndValidateSyncResponse(
     data: Record<string, unknown>,
     expectedIds: Set<string>,
@@ -443,7 +546,7 @@ export class TicketingClientService {
 
   private async sendInternalRequest(
     path: string,
-    method: 'PUT' | 'POST',
+    method: 'GET' | 'PUT' | 'POST',
     body: unknown,
     operationLabel: string,
   ): Promise<Record<string, unknown>> {
@@ -464,10 +567,10 @@ export class TicketingClientService {
         response = await fetch(`${baseUrl}${path}`, {
           method,
           headers: {
-            'Content-Type': 'application/json',
+            ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
             [INTERNAL_SERVICE_KEY_HEADER]: internalServiceKey,
           },
-          body: JSON.stringify(body),
+          ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
           signal: controller.signal,
         });
       } catch (error) {

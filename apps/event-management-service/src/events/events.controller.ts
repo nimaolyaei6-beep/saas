@@ -9,12 +9,15 @@ import {
   ParseUUIDPipe,
   Patch,
   Post,
+  Req,
   UseGuards,
 } from '@nestjs/common';
+import type { Request } from 'express';
 import {
   ApiBadRequestResponse,
   ApiBearerAuth,
   ApiConflictResponse,
+  ApiConsumes,
   ApiCreatedResponse,
   ApiForbiddenResponse,
   ApiNotFoundResponse,
@@ -26,10 +29,50 @@ import {
 import { CurrentTenantContext } from '../auth/decorators/tenant-context.decorator.js';
 import { TenantAccessGuard } from '../auth/guards/tenant-access.guard.js';
 import type { VerifiedTenantContext } from '../auth/jwt.types.js';
+import { ERROR_CODES } from '../common/constants/error-codes.js';
 import { ResponseMessage } from '../common/decorators/response-message.decorator.js';
 import { ApiErrorEnvelopeDto } from '../common/dto/api-response.dto.js';
+import { AppException } from '../common/exceptions/app.exception.js';
 import { CreateEventDto, UpdateEventDto } from './dto/event.dto.js';
 import { EventsService, type EventResponse } from './events.service.js';
+import {
+  MAX_POSTER_SIZE_BYTES,
+  extractMultipartFile,
+} from './poster-storage.service.js';
+
+const MAX_REQUEST_UPLOAD_BYTES = MAX_POSTER_SIZE_BYTES + 256 * 1024;
+
+async function readPosterUploadBuffer(req: Request): Promise<Buffer> {
+  const contentType = req.headers['content-type'] ?? '';
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+
+  await new Promise<void>((resolve, reject) => {
+    req.on('data', (chunk: Buffer) => {
+      totalBytes += chunk.length;
+      if (totalBytes > MAX_REQUEST_UPLOAD_BYTES) {
+        reject(
+          new AppException(
+            ERROR_CODES.PAYLOAD_TOO_LARGE,
+            'Poster upload must not exceed 5 MB',
+            HttpStatus.PAYLOAD_TOO_LARGE,
+          ),
+        );
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve());
+    req.on('error', (err) => reject(err));
+  });
+
+  const rawBody = Buffer.concat(chunks);
+  if (contentType.toLowerCase().includes('multipart/form-data')) {
+    return extractMultipartFile(rawBody, contentType);
+  }
+  return rawBody;
+}
 
 @ApiTags('Tenant Events')
 @ApiBearerAuth()
@@ -93,6 +136,24 @@ export class EventsController {
     @Body() dto: UpdateEventDto,
   ): Promise<EventResponse> {
     return this.eventsService.updateEvent(tenantId, eventId, dto);
+  }
+
+  @Post(':eventId/poster')
+  @HttpCode(HttpStatus.OK)
+  @ApiConsumes('multipart/form-data', 'image/jpeg', 'image/png', 'image/webp')
+  @ResponseMessage('Event poster uploaded successfully')
+  @ApiOperation({ summary: 'Upload or replace poster image for a DRAFT event (JPEG/PNG/WebP, max 5 MB)' })
+  @ApiOkResponse({ description: 'Updated event with poster metadata' })
+  @ApiBadRequestResponse({ type: ApiErrorEnvelopeDto })
+  @ApiConflictResponse({ type: ApiErrorEnvelopeDto })
+  @ApiNotFoundResponse({ type: ApiErrorEnvelopeDto })
+  async uploadPoster(
+    @Param('tenantId', new ParseUUIDPipe({ version: '4' })) tenantId: string,
+    @Param('eventId', new ParseUUIDPipe({ version: '4' })) eventId: string,
+    @Req() req: Request,
+  ): Promise<EventResponse> {
+    const fileBuffer = await readPosterUploadBuffer(req);
+    return this.eventsService.uploadEventPoster(tenantId, eventId, fileBuffer);
   }
 
   @Delete(':eventId')

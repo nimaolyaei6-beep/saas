@@ -34,6 +34,12 @@ export const segmentRulesSchema = z
         `minTotalSpent must not exceed PostgreSQL numeric(${MAX_PG_NUMERIC_38_0_DIGITS}, 0) maximum (${MAX_PG_NUMERIC_38_0.toString(10)})`,
       )
       .optional(),
+    city: z
+      .string()
+      .trim()
+      .min(1, 'city must not be empty when provided')
+      .max(100, 'city must not exceed 100 characters')
+      .optional(),
   })
   .strict();
 
@@ -71,7 +77,8 @@ export function parseSegmentRules(raw: unknown): {
  * Pure reference evaluator matching the exact PostgreSQL segment query semantics:
  * - All provided criteria are combined with AND.
  * - eventCategories uses OR semantics against the customer's successful purchases.
- * - minPurchaseCount and minTotalSpent apply to the customer's total Tenant stats.
+ * - When `city` is set, minPurchaseCount and minTotalSpent apply strictly to
+ *   purchases made in that city (requiring at least 1 purchase in that city).
  * - Empty {} matches every customer with an AudienceProfile in the Tenant.
  */
 export function doesProfileMatchSegmentRules(
@@ -80,8 +87,53 @@ export function doesProfileMatchSegmentRules(
     purchaseCount: number;
     totalSpent: string | bigint;
     purchasedCategories: readonly string[];
+    purchases?: ReadonlyArray<{
+      city?: string | null;
+      eventCategory?: string;
+      amount?: string | bigint;
+    }>;
   },
 ): boolean {
+  if (rules.city !== undefined) {
+    const cityPurchases = (profile.purchases ?? []).filter(
+      (purchase) => purchase.city === rules.city,
+    );
+    if (cityPurchases.length === 0) {
+      return false;
+    }
+
+    if (
+      rules.minPurchaseCount !== undefined &&
+      cityPurchases.length < rules.minPurchaseCount
+    ) {
+      return false;
+    }
+
+    if (rules.minTotalSpent !== undefined) {
+      let citySpent = 0n;
+      for (const purchase of cityPurchases) {
+        const amt = purchase.amount ?? 0n;
+        citySpent += typeof amt === 'bigint' ? amt : BigInt(amt);
+      }
+      if (citySpent < BigInt(rules.minTotalSpent)) {
+        return false;
+      }
+    }
+
+    if (rules.eventCategories !== undefined && rules.eventCategories.length > 0) {
+      const wanted = new Set<string>(rules.eventCategories);
+      const hasMatch = cityPurchases.some(
+        (purchase) =>
+          purchase.eventCategory !== undefined && wanted.has(purchase.eventCategory),
+      );
+      if (!hasMatch) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
   if (
     rules.minPurchaseCount !== undefined &&
     profile.purchaseCount < rules.minPurchaseCount

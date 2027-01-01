@@ -55,7 +55,15 @@ export function mapSubscriptionToResponse(
     startsAt: subscription.startsAt,
     endsAt: subscription.endsAt,
     priceAtPurchase: subscription.priceAtPurchase.toFixed(2),
-    plan: mapPlanToResponse(subscription.plan),
+    planNameAtPurchase: subscription.planNameAtPurchase,
+    maxActiveEventsAtPurchase: subscription.maxActiveEventsAtPurchase,
+    maxCampaignsPerMonthAtPurchase: subscription.maxCampaignsPerMonthAtPurchase,
+    plan: {
+      ...mapPlanToResponse(subscription.plan),
+      name: subscription.planNameAtPurchase,
+      maxActiveEvents: subscription.maxActiveEventsAtPurchase,
+      maxCampaignsPerMonth: subscription.maxCampaignsPerMonthAtPurchase,
+    },
   };
 }
 
@@ -155,6 +163,9 @@ export class SubscriptionsService {
             startsAt: now,
             endsAt,
             priceAtPurchase: plan.price,
+            planNameAtPurchase: plan.name,
+            maxActiveEventsAtPurchase: plan.maxActiveEvents,
+            maxCampaignsPerMonthAtPurchase: plan.maxCampaignsPerMonth,
           },
           include: { plan: true },
         });

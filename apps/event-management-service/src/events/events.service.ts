@@ -25,6 +25,7 @@ import {
 } from '../ticketing-client/ticketing-client.service.js';
 import type { CreateEventDto, UpdateEventDto } from './dto/event.dto.js';
 import type { PublicEventQueryDto } from './dto/public-event-query.dto.js';
+import { PosterStorageService } from './poster-storage.service.js';
 
 export interface EventResponse {
   id: string;
@@ -33,6 +34,9 @@ export interface EventResponse {
   description: string | null;
   category: string;
   status: EventStatus;
+  posterKey: string | null;
+  posterUrl: string | null;
+  salesStartAt: Date | null;
   pendingOperation: string | null;
   pendingOperationLastError: string | null;
   startsAtDate: string | null;
@@ -97,6 +101,20 @@ function isLeaseActive(leaseExpiresAt: Date | null | undefined, now = new Date()
   return leaseExpiresAt instanceof Date && leaseExpiresAt.getTime() > now.getTime();
 }
 
+function parseOptionalSalesStartAt(raw: string | null | undefined): Date | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null) return null;
+  const parsed = new Date(raw);
+  if (Number.isNaN(parsed.getTime())) {
+    throw new AppException(
+      ERROR_CODES.VALIDATION_ERROR,
+      'salesStartAt must be a valid ISO 8601 date-time string',
+      HttpStatus.BAD_REQUEST,
+    );
+  }
+  return parsed;
+}
+
 function mapEvent(event: {
   id: string;
   tenantId: string;
@@ -104,6 +122,8 @@ function mapEvent(event: {
   description: string | null;
   category: string;
   status: EventStatus;
+  posterKey?: string | null;
+  salesStartAt?: Date | null;
   pendingOperation?: string | null;
   pendingOperationLastError?: string | null;
   createdAt: Date;
@@ -113,6 +133,7 @@ function mapEvent(event: {
   const dates = (event.sessions ?? [])
     .map((s) => formatDateOnly(s.sessionDate))
     .sort();
+  const posterKey = event.posterKey ?? null;
 
   return {
     id: event.id,
@@ -121,6 +142,9 @@ function mapEvent(event: {
     description: event.description,
     category: event.category,
     status: event.status,
+    posterKey,
+    posterUrl: posterKey ? `/api/v1/public/events/posters/${posterKey}` : null,
+    salesStartAt: event.salesStartAt ?? null,
     pendingOperation: event.pendingOperation ?? null,
     pendingOperationLastError: event.pendingOperationLastError ?? null,
     startsAtDate: dates.length > 0 ? dates[0] : null,
@@ -138,6 +162,7 @@ export class EventsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly ticketingClient: TicketingClientService,
+    private readonly posterStorage: PosterStorageService,
   ) {}
 
   async listPublishedEvents(query: PublicEventQueryDto) {
@@ -145,10 +170,32 @@ export class EventsService {
     const limit = query.limit ?? 20;
     const skip = (page - 1) * limit;
 
+    const searchTerm = query.search?.trim();
+    const cityTerm = query.city?.trim();
+
     const where: Prisma.EventWhereInput = {
       status: 'PUBLISHED',
       pendingOperation: null,
       ...(query.category ? { category: query.category } : {}),
+      ...(searchTerm
+        ? {
+            OR: [
+              { title: { contains: searchTerm, mode: 'insensitive' } },
+              { description: { contains: searchTerm, mode: 'insensitive' } },
+            ],
+          }
+        : {}),
+      ...(cityTerm
+        ? {
+            sessions: {
+              some: {
+                status: 'SCHEDULED',
+                pendingOperation: null,
+                venue: { city: { equals: cityTerm, mode: 'insensitive' } },
+              },
+            },
+          }
+        : {}),
     };
 
     const [events, total] = await this.prisma.$transaction([
@@ -212,7 +259,7 @@ export class EventsService {
     const sessions = await this.prisma.session.findMany({
       where: { eventId, status: 'SCHEDULED', pendingOperation: null },
       include: {
-        venue: { select: { id: true, name: true } },
+        venue: { select: { id: true, name: true, city: true } },
         timeSlot: { select: { id: true, startsAt: true, endsAt: true } },
       },
       orderBy: [{ sessionDate: 'asc' }, { timeSlot: { startsAt: 'asc' } }],
@@ -223,6 +270,7 @@ export class EventsService {
       eventId: session.eventId,
       venueId: session.venueId,
       venueName: session.venue.name,
+      venueCity: session.venue.city,
       timeSlotId: session.timeSlotId,
       slotDate: formatDateOnly(session.sessionDate),
       startTime: formatTimeToHHMM(session.timeSlot.startsAt),
@@ -230,6 +278,10 @@ export class EventsService {
       ticketPrice: session.ticketPrice.toString(),
       status: session.status,
     }));
+  }
+
+  async getPublicPoster(posterKey: string): Promise<{ buffer: Buffer; contentType: string }> {
+    return this.posterStorage.readPoster(posterKey);
   }
 
   async listTenantEvents(tenantId: string): Promise<EventResponse[]> {
@@ -244,6 +296,7 @@ export class EventsService {
   async createEvent(tenantId: string, dto: CreateEventDto): Promise<EventResponse> {
     const title = validateTitle(dto.title);
     const category = validateCategory(dto.category);
+    const salesStartAt = parseOptionalSalesStartAt(dto.salesStartAt);
 
     const created = await this.prisma.event.create({
       data: {
@@ -252,6 +305,7 @@ export class EventsService {
         description: dto.description?.trim() ?? null,
         category,
         status: 'DRAFT',
+        ...(salesStartAt !== undefined ? { salesStartAt } : {}),
       },
       include: { sessions: { select: { sessionDate: true } } },
     });
@@ -302,6 +356,9 @@ export class EventsService {
       if (dto.description !== undefined) {
         data.description = dto.description === null ? null : dto.description.trim();
       }
+      if (dto.salesStartAt !== undefined) {
+        data.salesStartAt = parseOptionalSalesStartAt(dto.salesStartAt);
+      }
 
       const updated = await tx.event.update({
         where: { id: eventId },
@@ -312,8 +369,83 @@ export class EventsService {
     });
   }
 
+  async uploadEventPoster(
+    tenantId: string,
+    eventId: string,
+    fileBuffer: Buffer,
+  ): Promise<EventResponse> {
+    // Check editability before writing anything to disk
+    const current = await this.prisma.event.findFirst({
+      where: { id: eventId, tenantId },
+      select: { id: true, status: true, pendingOperation: true },
+    });
+    if (!current) {
+      throw new AppException(
+        ERROR_CODES.EVENT_NOT_FOUND,
+        'Event not found',
+        HttpStatus.NOT_FOUND,
+      );
+    }
+    if (current.pendingOperation !== null) {
+      throw new AppException(
+        ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
+        `Event has a pending "${current.pendingOperation}" operation and cannot be edited until it completes`,
+        HttpStatus.CONFLICT,
+      );
+    }
+    if (current.status !== 'DRAFT') {
+      throw new AppException(
+        ERROR_CODES.EVENT_NOT_EDITABLE,
+        'Only DRAFT events can update their poster image',
+        HttpStatus.CONFLICT,
+      );
+    }
+
+    const saved = await this.posterStorage.savePoster(fileBuffer);
+    let previousPosterKey: string | null = null;
+    try {
+      const updated = await this.prisma.$transaction(async (tx) => {
+        const existing = await this.lockEventOrThrow(tx, tenantId, eventId);
+        if (existing.pendingOperation !== null) {
+          throw new AppException(
+            ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
+            `Event has a pending "${existing.pendingOperation}" operation and cannot be edited until it completes`,
+            HttpStatus.CONFLICT,
+          );
+        }
+        if (existing.status !== 'DRAFT') {
+          throw new AppException(
+            ERROR_CODES.EVENT_NOT_EDITABLE,
+            'Only DRAFT events can update their poster image',
+            HttpStatus.CONFLICT,
+          );
+        }
+        const prev = await tx.event.findUnique({
+          where: { id: eventId },
+          select: { posterKey: true },
+        });
+        previousPosterKey = prev?.posterKey ?? null;
+
+        const row = await tx.event.update({
+          where: { id: eventId },
+          data: { posterKey: saved.posterKey },
+          include: { sessions: { select: { sessionDate: true } } },
+        });
+        return mapEvent(row);
+      });
+
+      if (previousPosterKey && previousPosterKey !== saved.posterKey) {
+        await this.posterStorage.deletePoster(previousPosterKey);
+      }
+      return updated;
+    } catch (error) {
+      await this.posterStorage.deletePoster(saved.posterKey);
+      throw error;
+    }
+  }
+
   async deleteEvent(tenantId: string, eventId: string): Promise<void> {
-    await this.prisma.$transaction(async (tx) => {
+    const deletedPosterKey = await this.prisma.$transaction(async (tx) => {
       const existing = await this.lockEventOrThrow(tx, tenantId, eventId);
       if (existing.pendingOperation !== null) {
         throw new AppException(
@@ -339,8 +471,17 @@ export class EventsService {
         );
       }
 
+      const row = await tx.event.findUnique({
+        where: { id: eventId },
+        select: { posterKey: true },
+      });
       await tx.event.delete({ where: { id: eventId } });
+      return row?.posterKey ?? null;
     });
+
+    if (deletedPosterKey) {
+      await this.posterStorage.deletePoster(deletedPosterKey);
+    }
   }
 
   /**
@@ -950,6 +1091,30 @@ export class EventsService {
     if (closePayload.length > 0) {
       const heartbeat = this.startEventLeaseHeartbeat(eventId, claimToken, 'CANCEL');
       try {
+        const inventoryCheck = await this.ticketingClient.inspectSessionsInventoryBatch(
+          closePayload.map((item) => item.sessionId),
+        );
+        if (heartbeat.isOwnershipLost()) {
+          throw new AppException(
+            ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
+            'Event cancellation lease ownership was lost while inspecting ticket activity',
+            HttpStatus.CONFLICT,
+          );
+        }
+        const blocked = inventoryCheck.sessions.filter(
+          (s) => s.soldSeats > 0 || s.activeReservedSeats > 0,
+        );
+        if (blocked.length > 0) {
+          await heartbeat.stop();
+          await this.clearEventPendingClaim(eventId, 'CANCEL', claimToken);
+          throw new AppException(
+            ERROR_CODES.SESSION_HAS_TICKET_ACTIVITY,
+            'Cannot cancel event because one or more sessions have sold tickets or active reservations',
+            HttpStatus.CONFLICT,
+            { sessions: blocked },
+          );
+        }
+
         await this.ticketingClient.closeSessionSales(closePayload, 'EVENT_CANCELLED', {
           shouldContinue: () => !heartbeat.isOwnershipLost(),
         });
@@ -964,7 +1129,11 @@ export class EventsService {
         await heartbeat.stop();
         if (
           !heartbeat.isOwnershipLost() &&
-          !(error instanceof AppException && error.code === ERROR_CODES.LIFECYCLE_OPERATION_PENDING)
+          !(
+            error instanceof AppException &&
+            (error.code === ERROR_CODES.LIFECYCLE_OPERATION_PENDING ||
+              error.code === ERROR_CODES.SESSION_HAS_TICKET_ACTIVITY)
+          )
         ) {
           await this.recordEventPendingFailure(eventId, 'CANCEL', claimToken, error);
         }
@@ -1084,6 +1253,42 @@ export class EventsService {
       });
     } catch {
       // Best-effort durable error recording; original error will still surface.
+    }
+  }
+
+  private async clearEventPendingClaim(
+    eventId: string,
+    expectedOp: EventPendingOperation,
+    claimToken: string,
+  ): Promise<void> {
+    try {
+      await this.prisma.$transaction(async (tx) => {
+        const locked = await tx.$queryRaw<
+          Array<{
+            pending_operation: string | null;
+            pending_operation_claim_token: string | null;
+          }>
+        >`
+          SELECT pending_operation, pending_operation_claim_token
+          FROM events
+          WHERE id = ${eventId}::uuid
+          FOR UPDATE
+        `;
+        const row = locked[0];
+        if (
+          !row ||
+          row.pending_operation !== expectedOp ||
+          row.pending_operation_claim_token !== claimToken
+        ) {
+          return;
+        }
+        await tx.event.update({
+          where: { id: eventId },
+          data: clearEventPendingData(),
+        });
+      });
+    } catch {
+      // Best-effort cleanup; original conflict error still surfaces.
     }
   }
 

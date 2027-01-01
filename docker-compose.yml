@@ -142,8 +142,11 @@ services:
       IDENTITY_SERVICE_URL: http://identity-service:${IDENTITY_PORT:-3001}
       TICKETING_SERVICE_URL: http://ticketing-service:${TICKETING_PORT:-3003}
       SERVICE_HTTP_TIMEOUT_MS: ${SERVICE_HTTP_TIMEOUT_MS:-5000}
+      EVENT_POSTERS_DIR: ${EVENT_POSTERS_DIR:-/app/storage/event-posters}
       CORS_ORIGINS: ${CORS_ORIGINS:-}
       SWAGGER_ENABLED: ${SWAGGER_ENABLED:-false}
+    volumes:
+      - event_posters_data:/app/storage/event-posters
     ports:
       - "${EVENT_MANAGEMENT_PORT:-3002}:${EVENT_MANAGEMENT_PORT:-3002}"
     healthcheck:
@@ -382,6 +385,7 @@ volumes:
   ticketing_postgres_data:
   audience_postgres_data:
   notification_postgres_data:
+  event_posters_data:
   rabbitmq_data:
 
 networks:

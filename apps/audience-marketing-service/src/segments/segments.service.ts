@@ -21,6 +21,7 @@ export interface SegmentResponse {
   name: string;
   description: string | null;
   rules: SegmentRules;
+  recipientCount?: number;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -64,9 +65,80 @@ export class SegmentsService {
       this.prisma.segment.count({ where: { tenantId } }),
     ]);
 
+    const recipientCountBySegmentId = new Map<string, number>();
+    if (segments.length > 0) {
+      const unionParts: Prisma.Sql[] = [];
+      for (const segment of segments) {
+        const parsed = parseSegmentRules(segment.rulesJson);
+        if (!parsed.success) {
+          recipientCountBySegmentId.set(segment.id, 0);
+          continue;
+        }
+        const whereSql = this.buildSegmentWhereSql(tenantId, parsed.data);
+        unionParts.push(Prisma.sql`
+          SELECT ${segment.id}::uuid AS segment_id, COUNT(*)::bigint AS recipient_count
+          FROM "audience_profiles" ap
+          WHERE ${whereSql}
+        `);
+      }
+
+      if (unionParts.length > 0) {
+        const countRows = await this.prisma.$queryRaw<
+          Array<{ segment_id: string; recipient_count: bigint | number | string }>
+        >(Prisma.join(unionParts, ' UNION ALL '));
+        for (const row of countRows) {
+          recipientCountBySegmentId.set(row.segment_id, Number(row.recipient_count));
+        }
+      }
+    }
+
     return {
-      items: segments.map(mapSegment),
+      items: segments.map((segment) => ({
+        ...mapSegment(segment),
+        recipientCount: recipientCountBySegmentId.get(segment.id) ?? 0,
+      })),
       meta: buildPaginationMeta(query.page, query.limit, total),
+    };
+  }
+
+  async getSegmentRecipientCount(
+    tenantId: string,
+    segmentId: string,
+  ): Promise<{ segmentId: string; recipientCount: number }> {
+    const segment = await this.prisma.segment.findFirst({
+      where: { id: segmentId, tenantId },
+      select: { id: true, rulesJson: true },
+    });
+    if (!segment) {
+      throw new AppException(
+        ERROR_CODES.SEGMENT_NOT_FOUND,
+        'Segment was not found in this tenant',
+        HttpStatus.NOT_FOUND,
+      );
+    }
+
+    const parsed = parseSegmentRules(segment.rulesJson);
+    if (!parsed.success) {
+      throw new AppException(
+        ERROR_CODES.INVALID_SEGMENT_RULES,
+        'Stored segment rules are invalid',
+        HttpStatus.CONFLICT,
+        parsed.issues,
+      );
+    }
+
+    const whereSql = this.buildSegmentWhereSql(tenantId, parsed.data);
+    const rows = await this.prisma.$queryRaw<
+      Array<{ recipient_count: bigint | number | string }>
+    >(Prisma.sql`
+      SELECT COUNT(*)::bigint AS recipient_count
+      FROM "audience_profiles" ap
+      WHERE ${whereSql}
+    `);
+
+    return {
+      segmentId: segment.id,
+      recipientCount: rows.length > 0 ? Number(rows[0].recipient_count) : 0,
     };
   }
 
@@ -225,6 +297,35 @@ export class SegmentsService {
     const conditions: Prisma.Sql[] = [
       Prisma.sql`ap."tenant_id" = ${tenantId}::uuid`,
     ];
+
+    if (rules.city !== undefined) {
+      const havingConditions: Prisma.Sql[] = [Prisma.sql`COUNT(*) >= 1`];
+      if (rules.minPurchaseCount !== undefined) {
+        havingConditions.push(Prisma.sql`COUNT(*) >= ${rules.minPurchaseCount}`);
+      }
+      if (rules.minTotalSpent !== undefined) {
+        havingConditions.push(
+          Prisma.sql`COALESCE(SUM(ph_city."amount"), 0) >= ${rules.minTotalSpent}::numeric(38, 0)`,
+        );
+      }
+      if (rules.eventCategories !== undefined && rules.eventCategories.length > 0) {
+        const categoryParams = rules.eventCategories.map((cat) => Prisma.sql`${cat}`);
+        havingConditions.push(
+          Prisma.sql`BOOL_OR(ph_city."event_category" IN (${Prisma.join(categoryParams)}))`,
+        );
+      }
+
+      conditions.push(Prisma.sql`EXISTS (
+        SELECT 1
+        FROM "purchase_history" ph_city
+        WHERE ph_city."tenant_id" = ${tenantId}::uuid
+          AND ph_city."user_id" = ap."user_id"
+          AND ph_city."city" = ${rules.city}
+        GROUP BY ph_city."user_id"
+        HAVING ${Prisma.join(havingConditions, ' AND ')}
+      )`);
+      return Prisma.join(conditions, ' AND ');
+    }
 
     if (rules.minPurchaseCount !== undefined) {
       conditions.push(Prisma.sql`ap."purchase_count" >= ${rules.minPurchaseCount}`);

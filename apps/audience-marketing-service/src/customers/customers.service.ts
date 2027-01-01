@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { HttpStatus, Injectable } from '@nestjs/common';
+import { isUUID } from 'class-validator';
 import { ERROR_CODES } from '../common/constants/error-codes.js';
 import {
   buildPaginationMeta,
@@ -9,6 +10,8 @@ import {
 import { AppException } from '../common/exceptions/app.exception.js';
 import { formatExactAmount, parseNonNegativeBigInt } from '../common/utils/money.util.js';
 import { PrismaService } from '../database/prisma.service.js';
+import { IdentityClientService } from '../identity-client/identity-client.service.js';
+import type { CustomerListQueryDto } from './dto/customer-query.dto.js';
 
 export interface OrderPaidRecordInput {
   tenantId: string;
@@ -18,6 +21,7 @@ export interface OrderPaidRecordInput {
   eventId: string;
   eventTitle: string;
   eventCategory: string;
+  city?: string | null;
   amount: string;
   paidAt: string;
 }
@@ -31,6 +35,7 @@ export interface AudienceCustomerResponse {
   id: string;
   tenantId: string;
   userId: string;
+  fullName?: string | null;
   firstPurchaseAt: Date;
   lastPurchaseAt: Date;
   purchaseCount: number;
@@ -43,11 +48,13 @@ export interface PurchaseHistoryItemResponse {
   id: string;
   tenantId: string;
   userId: string;
+  fullName?: string | null;
   orderId: string;
   sessionId: string;
   eventId: string;
   eventCategory: string;
   eventTitle: string;
+  city: string | null;
   amount: string;
   purchasedAt: Date;
   createdAt: Date;
@@ -55,7 +62,10 @@ export interface PurchaseHistoryItemResponse {
 
 @Injectable()
 export class CustomersService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly identityClient: IdentityClientService,
+  ) {}
 
   /**
    * Atomically records a successful OrderPaid event into purchase_history and
@@ -75,6 +85,7 @@ export class CustomersService {
 
     const historyId = randomUUID();
     const profileId = randomUUID();
+    const normalizedCity = input.city ? input.city.trim() || null : null;
 
     return this.prisma.$transaction(async (tx) => {
       const insertedRows = await tx.$queryRaw<Array<{ id: string }>>`
@@ -87,6 +98,7 @@ export class CustomersService {
           "event_id",
           "event_category",
           "event_title",
+          "city",
           "amount",
           "purchased_at",
           "created_at"
@@ -100,6 +112,7 @@ export class CustomersService {
           ${input.eventId}::uuid,
           ${input.eventCategory},
           ${input.eventTitle},
+          ${normalizedCity},
           ${exactAmount}::numeric(20, 0),
           ${purchasedAt}::timestamptz,
           NOW()
@@ -149,8 +162,68 @@ export class CustomersService {
 
   async listCustomers(
     tenantId: string,
-    query: PaginationQueryDto,
+    query: CustomerListQueryDto,
   ): Promise<{ items: AudienceCustomerResponse[]; meta: PaginationMetaDto }> {
+    const search = query.search?.trim();
+
+    if (search) {
+      if (isUUID(search, '4')) {
+        const profile = await this.prisma.audienceProfile.findUnique({
+          where: {
+            tenantId_userId: {
+              tenantId,
+              userId: search,
+            },
+          },
+        });
+        if (!profile) {
+          return {
+            items: [],
+            meta: buildPaginationMeta(query.page, query.limit, 0),
+          };
+        }
+        const nameMap = await this.identityClient.batchLookupUsers([profile.userId]);
+        return {
+          items:
+            query.page === 1
+              ? [
+                  {
+                    ...mapCustomerProfile(profile),
+                    fullName: nameMap.get(profile.userId) ?? null,
+                  },
+                ]
+              : [],
+          meta: buildPaginationMeta(query.page, query.limit, 1),
+        };
+      }
+
+      const allProfiles = await this.prisma.audienceProfile.findMany({
+        where: { tenantId },
+        orderBy: [{ lastPurchaseAt: 'desc' }, { userId: 'asc' }],
+      });
+      const nameMap = await this.identityClient.batchLookupUsers(
+        allProfiles.map((p) => p.userId),
+      );
+      const loweredSearch = search.toLowerCase();
+      const matched = allProfiles.filter((profile) => {
+        const fullName = nameMap.get(profile.userId) ?? '';
+        return (
+          fullName.toLowerCase().includes(loweredSearch) ||
+          profile.userId.toLowerCase().includes(loweredSearch)
+        );
+      });
+      const skip = (query.page - 1) * query.limit;
+      const paged = matched.slice(skip, skip + query.limit);
+
+      return {
+        items: paged.map((profile) => ({
+          ...mapCustomerProfile(profile),
+          fullName: nameMap.get(profile.userId) ?? null,
+        })),
+        meta: buildPaginationMeta(query.page, query.limit, matched.length),
+      };
+    }
+
     const skip = (query.page - 1) * query.limit;
     const [profiles, total] = await this.prisma.$transaction([
       this.prisma.audienceProfile.findMany({
@@ -162,8 +235,15 @@ export class CustomersService {
       this.prisma.audienceProfile.count({ where: { tenantId } }),
     ]);
 
+    const nameMap = await this.identityClient.batchLookupUsers(
+      profiles.map((p) => p.userId),
+    );
+
     return {
-      items: profiles.map(mapCustomerProfile),
+      items: profiles.map((profile) => ({
+        ...mapCustomerProfile(profile),
+        fullName: nameMap.get(profile.userId) ?? null,
+      })),
       meta: buildPaginationMeta(query.page, query.limit, total),
     };
   }
@@ -189,7 +269,11 @@ export class CustomersService {
       );
     }
 
-    return mapCustomerProfile(profile);
+    const nameMap = await this.identityClient.batchLookupUsers([profile.userId]);
+    return {
+      ...mapCustomerProfile(profile),
+      fullName: nameMap.get(profile.userId) ?? null,
+    };
   }
 
   async listCustomerPurchases(
@@ -226,8 +310,14 @@ export class CustomersService {
       this.prisma.purchaseHistory.count({ where: { tenantId, userId } }),
     ]);
 
+    const nameMap = await this.identityClient.batchLookupUsers([userId]);
+    const fullName = nameMap.get(userId) ?? null;
+
     return {
-      items: purchases.map(mapPurchaseHistoryItem),
+      items: purchases.map((row) => ({
+        ...mapPurchaseHistoryItem(row),
+        fullName,
+      })),
       meta: buildPaginationMeta(query.page, query.limit, total),
     };
   }
@@ -266,6 +356,7 @@ export function mapPurchaseHistoryItem(row: {
   eventId: string;
   eventCategory: string;
   eventTitle: string;
+  city?: string | null;
   amount: unknown;
   purchasedAt: Date;
   createdAt: Date;
@@ -279,6 +370,7 @@ export function mapPurchaseHistoryItem(row: {
     eventId: row.eventId,
     eventCategory: row.eventCategory,
     eventTitle: row.eventTitle,
+    city: row.city ?? null,
     amount: formatExactAmount(row.amount),
     purchasedAt: row.purchasedAt,
     createdAt: row.createdAt,

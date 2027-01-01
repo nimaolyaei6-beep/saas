@@ -28,6 +28,7 @@ const PAYMENT_ROW = {
   event_id: '66666666-6666-4666-8666-666666666666',
   event_title: 'Symphony Night',
   event_category: 'CONCERT',
+  venue_city_snapshot: 'Tehran',
   amount: 9007199254740993n,
   paid_at: new Date('2026-12-28T10:05:00.000Z'),
   order_paid_message_id: '77777777-7777-4777-8777-777777777777',
@@ -86,6 +87,7 @@ describe('OrderPaidPublisherService', () => {
     expect(envelope.version).toBe(1);
     expect(envelope.tenantId).toBe('33333333-3333-4333-8333-333333333333');
     expect(envelope.data.amount).toBe('9007199254740993');
+    expect(envelope.data.venueCity).toBe('Tehran');
     expect('tenantId' in envelope.data).toBe(false);
     expect('payload' in envelope).toBe(false);
   });

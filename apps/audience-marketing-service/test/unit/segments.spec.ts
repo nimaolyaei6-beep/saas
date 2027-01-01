@@ -225,4 +225,65 @@ describe('Segment rules validation and evaluation', () => {
     });
     expect(prisma.segment.update).not.toHaveBeenCalled();
   });
+
+  it('validates city rule trimming and evaluates city-scoped criteria strictly against that city', () => {
+    expect(parseSegmentRules({ city: '   ' }).success).toBe(false);
+    const parsed = parseSegmentRules({
+      city: '  Tehran  ',
+      minPurchaseCount: 2,
+      minTotalSpent: '5000',
+      eventCategories: ['CONCERT'],
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.city).toBe('Tehran');
+
+    // Matches only when Tehran purchases satisfy ALL rules together
+    expect(
+      doesProfileMatchSegmentRules(parsed.data, {
+        purchaseCount: 3,
+        totalSpent: '10000',
+        purchasedCategories: ['CONCERT', 'THEATER'],
+        purchases: [
+          { city: 'Tehran', eventCategory: 'CONCERT', amount: '3000' },
+          { city: 'Tehran', eventCategory: 'THEATER', amount: '2500' },
+          { city: 'Shiraz', eventCategory: 'COMEDY', amount: '4500' },
+        ],
+      }),
+    ).toBe(true);
+
+    // Fails because CONCERT and high spend occurred in Shiraz, not Tehran
+    expect(
+      doesProfileMatchSegmentRules(parsed.data, {
+        purchaseCount: 3,
+        totalSpent: '10000',
+        purchasedCategories: ['CONCERT', 'THEATER'],
+        purchases: [
+          { city: 'Tehran', eventCategory: 'THEATER', amount: '1000' },
+          { city: 'Tehran', eventCategory: 'THEATER', amount: '1000' },
+          { city: 'Shiraz', eventCategory: 'CONCERT', amount: '8000' },
+        ],
+      }),
+    ).toBe(false);
+
+    // Fails when customer has zero purchases in Tehran
+    expect(
+      doesProfileMatchSegmentRules(parsed.data, {
+        purchaseCount: 2,
+        totalSpent: '10000',
+        purchasedCategories: ['CONCERT'],
+        purchases: [
+          { city: 'Shiraz', eventCategory: 'CONCERT', amount: '5000' },
+          { city: 'Shiraz', eventCategory: 'CONCERT', amount: '5000' },
+        ],
+      }),
+    ).toBe(false);
+
+    const service = new SegmentsService({} as never);
+    const whereSql = service.buildSegmentWhereSql(TENANT_A, parsed.data);
+    expect(whereSql.sql).toContain('ph_city');
+    expect(whereSql.sql).toContain('GROUP BY');
+    expect(whereSql.sql).toContain('HAVING');
+    expect(whereSql.sql).toContain('BOOL_OR');
+  });
 });

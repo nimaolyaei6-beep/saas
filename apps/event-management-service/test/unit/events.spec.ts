@@ -4,6 +4,7 @@ import type { VerifiedTenantContext } from '../../src/auth/jwt.types.js';
 import { ERROR_CODES } from '../../src/common/constants/error-codes.js';
 import type { PrismaService } from '../../src/database/prisma.service.js';
 import { EventsService } from '../../src/events/events.service.js';
+import type { PosterStorageService } from '../../src/events/poster-storage.service.js';
 import type { TicketingClientService } from '../../src/ticketing-client/ticketing-client.service.js';
 
 const TENANT_ID = '11111111-1111-4111-8111-111111111111';
@@ -65,8 +66,39 @@ function makeMockTicketingClient() {
     closeSessionSales: jest.fn(async (sessions: Array<{ sessionId: string }>) =>
       makeCloseResult(sessions.map((s) => s.sessionId)),
     ),
+    inspectSessionInventory: jest.fn(async (sessionId: string) => ({
+      sessionId,
+      totalSeats: 10,
+      soldSeats: 0,
+      activeReservedSeats: 0,
+      availableSeats: 10,
+    })),
+    inspectSessionsInventoryBatch: jest.fn(async (sessionIds: readonly string[]) => ({
+      sessions: sessionIds.map((sessionId) => ({
+        sessionId,
+        totalSeats: 10,
+        soldSeats: 0,
+        activeReservedSeats: 0,
+        availableSeats: 10,
+      })),
+    })),
     retireSessionInventory: jest.fn(async () => undefined),
   } as unknown as TicketingClientService;
+}
+
+function makeMockPosterStorage() {
+  return {
+    savePoster: jest.fn(async () => ({
+      posterKey: '00000000-0000-4000-8000-000000000001.png',
+      contentType: 'image/png',
+      posterUrl: '/api/v1/public/events/posters/00000000-0000-4000-8000-000000000001.png',
+    })),
+    readPoster: jest.fn(),
+    deletePoster: jest.fn(async () => undefined),
+    buildPublicPosterUrl: jest.fn((key: string | null | undefined) =>
+      key ? `/api/v1/public/events/posters/${key}` : null,
+    ),
+  } as unknown as PosterStorageService;
 }
 
 const activeContext: VerifiedTenantContext = {
@@ -144,7 +176,11 @@ function makeSequentialPrisma(txs: Array<Record<string, unknown>>) {
 
 describe('EventsService', () => {
   it('creates DRAFT events without checking quota and rejects invalid category', async () => {
-    const service = new EventsService(makeMockPrisma(), makeMockTicketingClient());
+    const service = new EventsService(
+      makeMockPrisma(),
+      makeMockTicketingClient(),
+      makeMockPosterStorage(),
+    );
     const created = await service.createEvent(TENANT_ID, {
       title: 'My Event',
       category: 'CONCERT',
@@ -164,7 +200,11 @@ describe('EventsService', () => {
   });
 
   it('requires ACTIVE subscription and valid maxActiveEvents to publish', async () => {
-    const service = new EventsService(makeMockPrisma(), makeMockTicketingClient());
+    const service = new EventsService(
+      makeMockPrisma(),
+      makeMockTicketingClient(),
+      makeMockPosterStorage(),
+    );
 
     await expect(
       service.publishEvent(TENANT_ID, EVENT_ID, {
@@ -196,7 +236,11 @@ describe('EventsService', () => {
       session: { findMany: jest.fn(async () => []) },
       event: { count: jest.fn(async () => 0), update: jest.fn() },
     };
-    const service = new EventsService(makeMockPrisma(tx), makeMockTicketingClient());
+    const service = new EventsService(
+      makeMockPrisma(tx),
+      makeMockTicketingClient(),
+      makeMockPosterStorage(),
+    );
     await expect(service.publishEvent(TENANT_ID, EVENT_ID, activeContext)).rejects.toMatchObject({
       status: HttpStatus.BAD_REQUEST,
       code: ERROR_CODES.EVENT_NO_SCHEDULED_SESSIONS,
@@ -215,7 +259,11 @@ describe('EventsService', () => {
       event: { count: countMock, update: jest.fn() },
     };
     await expect(
-      new EventsService(makeMockPrisma(txAtLimit), ticketingAtLimit).publishEvent(
+      new EventsService(
+        makeMockPrisma(txAtLimit),
+        ticketingAtLimit,
+        makeMockPosterStorage(),
+      ).publishEvent(
         TENANT_ID,
         EVENT_ID,
         activeContext,
@@ -303,7 +351,11 @@ describe('EventsService', () => {
       }),
     } as unknown as PrismaService;
 
-    const published = await new EventsService(prisma, ticketingBelowLimit).publishEvent(
+    const published = await new EventsService(
+      prisma,
+      ticketingBelowLimit,
+      makeMockPosterStorage(),
+    ).publishEvent(
       TENANT_ID,
       EVENT_ID,
       activeContext,
@@ -357,7 +409,11 @@ describe('EventsService', () => {
     };
 
     await expect(
-      new EventsService(makeSequentialPrisma([tx1, txRecordFailure]), ticketing).publishEvent(
+      new EventsService(
+        makeSequentialPrisma([tx1, txRecordFailure]),
+        ticketing,
+        makeMockPosterStorage(),
+      ).publishEvent(
         TENANT_ID,
         EVENT_ID,
         activeContext,
@@ -384,6 +440,7 @@ describe('EventsService', () => {
       new EventsService(
         makeMockPrisma(txPublished),
         makeMockTicketingClient(),
+        makeMockPosterStorage(),
       ).updateEvent(TENANT_ID, EVENT_ID, {
         title: 'New Title',
       }),
@@ -400,6 +457,7 @@ describe('EventsService', () => {
       new EventsService(
         makeMockPrisma(txPending),
         makeMockTicketingClient(),
+        makeMockPosterStorage(),
       ).updateEvent(TENANT_ID, EVENT_ID, {
         title: 'Blocked Title',
       }),
@@ -419,6 +477,18 @@ describe('EventsService', () => {
         expect(insideTx).toBe(false);
         callOrder.push('closeSales');
         return makeCloseResult(sessions.map((s) => s.sessionId));
+      }),
+      inspectSessionsInventoryBatch: jest.fn(async (sessionIds: readonly string[]) => {
+        expect(insideTx).toBe(false);
+        return {
+          sessions: sessionIds.map((sessionId) => ({
+            sessionId,
+            totalSeats: 10,
+            soldSeats: 0,
+            activeReservedSeats: 0,
+            availableSeats: 10,
+          })),
+        };
       }),
       retireSessionInventory: jest.fn(),
     } as unknown as TicketingClientService;
@@ -475,7 +545,11 @@ describe('EventsService', () => {
       }),
     } as unknown as PrismaService;
 
-    const result = await new EventsService(prisma, ticketingClient).cancelEvent(
+    const result = await new EventsService(
+      prisma,
+      ticketingClient,
+      makeMockPosterStorage(),
+    ).cancelEvent(
       TENANT_ID,
       EVENT_ID,
     );
@@ -531,6 +605,7 @@ describe('EventsService', () => {
     const result = await new EventsService(
       makeSequentialPrisma([tx1, tx2]),
       ticketingClient,
+      makeMockPosterStorage(),
     ).cancelEvent(TENANT_ID, EVENT_ID);
     expect(result.status).toBe('CANCELLED');
     expect(ticketingClient.closeSessionSales).toHaveBeenCalledTimes(1);
@@ -579,6 +654,7 @@ describe('EventsService', () => {
     const result = await new EventsService(
       makeSequentialPrisma([tx1, tx2]),
       ticketingClient,
+      makeMockPosterStorage(),
     ).cancelEvent(TENANT_ID, EVENT_ID);
     expect(result.status).toBe('COMPLETED');
     expect(ticketingClient.closeSessionSales).toHaveBeenCalledTimes(1);
@@ -598,6 +674,7 @@ describe('EventsService', () => {
     const idempotent = await new EventsService(
       makeMockPrisma(txAlreadyCompleted),
       makeMockTicketingClient(),
+      makeMockPosterStorage(),
     ).completeEvent(TENANT_ID, EVENT_ID);
     expect(idempotent.status).toBe('COMPLETED');
     expect(txAlreadyCompleted.event.update).not.toHaveBeenCalled();
@@ -610,6 +687,7 @@ describe('EventsService', () => {
       new EventsService(
         makeMockPrisma(txInconsistent),
         makeMockTicketingClient(),
+        makeMockPosterStorage(),
       ).completeEvent(TENANT_ID, EVENT_ID),
     ).rejects.toMatchObject({
       status: HttpStatus.CONFLICT,
@@ -621,7 +699,11 @@ describe('EventsService', () => {
       session: { findMany: jest.fn(async () => [{ status: 'COMPLETED' }]) },
     };
     await expect(
-      new EventsService(makeMockPrisma(txDraft), makeMockTicketingClient()).completeEvent(
+      new EventsService(
+        makeMockPrisma(txDraft),
+        makeMockTicketingClient(),
+        makeMockPosterStorage(),
+      ).completeEvent(
         TENANT_ID,
         EVENT_ID,
       ),
@@ -634,7 +716,11 @@ describe('EventsService', () => {
       $queryRaw: jest.fn(async () => makeLockedEventRow('PUBLISHED', 'CANCEL')),
     };
     await expect(
-      new EventsService(makeMockPrisma(txPending), makeMockTicketingClient()).completeEvent(
+      new EventsService(
+        makeMockPrisma(txPending),
+        makeMockTicketingClient(),
+        makeMockPosterStorage(),
+      ).completeEvent(
         TENANT_ID,
         EVENT_ID,
       ),
@@ -653,6 +739,7 @@ describe('EventsService', () => {
       new EventsService(
         makeMockPrisma(txScheduled),
         makeMockTicketingClient(),
+        makeMockPosterStorage(),
       ).completeEvent(TENANT_ID, EVENT_ID),
     ).rejects.toMatchObject({
       status: HttpStatus.CONFLICT,
@@ -667,6 +754,7 @@ describe('EventsService', () => {
       new EventsService(
         makeMockPrisma(txAllCancelled),
         makeMockTicketingClient(),
+        makeMockPosterStorage(),
       ).completeEvent(TENANT_ID, EVENT_ID),
     ).rejects.toMatchObject({
       status: HttpStatus.CONFLICT,
@@ -675,7 +763,11 @@ describe('EventsService', () => {
   });
 
   it('rejects cross-tenant access and deleting draft with sessions or pending op', async () => {
-    const service = new EventsService(makeMockPrisma({}), makeMockTicketingClient());
+    const service = new EventsService(
+      makeMockPrisma({}),
+      makeMockTicketingClient(),
+      makeMockPosterStorage(),
+    );
     await expect(service.getEvent(TENANT_ID, EVENT_ID)).rejects.toMatchObject({
       status: HttpStatus.NOT_FOUND,
       code: ERROR_CODES.EVENT_NOT_FOUND,
@@ -690,6 +782,7 @@ describe('EventsService', () => {
       new EventsService(
         makeMockPrisma(txHasSessions),
         makeMockTicketingClient(),
+        makeMockPosterStorage(),
       ).deleteEvent(TENANT_ID, EVENT_ID),
     ).rejects.toMatchObject({
       status: HttpStatus.CONFLICT,
@@ -703,10 +796,77 @@ describe('EventsService', () => {
       new EventsService(
         makeMockPrisma(txPending),
         makeMockTicketingClient(),
+        makeMockPosterStorage(),
       ).deleteEvent(TENANT_ID, EVENT_ID),
     ).rejects.toMatchObject({
       status: HttpStatus.CONFLICT,
       code: ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
     });
+  });
+
+  it('blocks cancelEvent with 409 SESSION_HAS_TICKET_ACTIVITY and clears pending claim when sold or reserved seats exist', async () => {
+    const ticketingClient = makeMockTicketingClient();
+    (
+      ticketingClient.inspectSessionsInventoryBatch as jest.Mock<() => Promise<unknown>>
+    ).mockResolvedValueOnce({
+      sessions: [
+        {
+          sessionId: SESSION_ID,
+          totalSeats: 10,
+          soldSeats: 2,
+          activeReservedSeats: 0,
+          availableSeats: 8,
+        },
+      ],
+    });
+
+    let capturedClaimToken: string | null = null;
+    const tx1 = {
+      $queryRaw: jest.fn(async () => makeLockedEventRow('PUBLISHED')),
+      seat: {
+        findMany: jest.fn(async () => [
+          { id: SEAT_ID, venueId: VENUE_ID, rowLabel: 'A', seatNumber: 1 },
+        ]),
+      },
+      session: {
+        findMany: jest.fn(async () => [
+          { id: SESSION_ID, venueId: VENUE_ID, pendingOperation: null },
+        ]),
+      },
+      event: {
+        update: jest.fn(async ({ data }: { data: { pendingOperationClaimToken?: string } }) => {
+          capturedClaimToken = data.pendingOperationClaimToken ?? null;
+          return makeEventRow({ status: 'PUBLISHED', pendingOperation: 'CANCEL' });
+        }),
+      },
+    };
+    const clearUpdate = jest.fn(async () => makeEventRow({ status: 'PUBLISHED' }));
+    const txClear = {
+      $queryRaw: jest.fn(async () => [
+        {
+          pending_operation: 'CANCEL',
+          pending_operation_claim_token: capturedClaimToken,
+        },
+      ]),
+      event: { update: clearUpdate },
+    };
+
+    await expect(
+      new EventsService(
+        makeSequentialPrisma([tx1, txClear]),
+        ticketingClient,
+        makeMockPosterStorage(),
+      ).cancelEvent(TENANT_ID, EVENT_ID),
+    ).rejects.toMatchObject({
+      status: HttpStatus.CONFLICT,
+      code: ERROR_CODES.SESSION_HAS_TICKET_ACTIVITY,
+    });
+    expect(ticketingClient.closeSessionSales).not.toHaveBeenCalled();
+    expect(clearUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: EVENT_ID },
+        data: expect.objectContaining({ pendingOperation: null }),
+      }),
+    );
   });
 });

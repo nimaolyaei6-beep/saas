@@ -1,5 +1,6 @@
-import { Controller, Get, Param, ParseUUIDPipe, Query } from '@nestjs/common';
+import { Controller, Get, Param, ParseUUIDPipe, Query, Res } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
+import type { Response } from 'express';
 import { Public } from '../auth/decorators/public.decorator.js';
 import { ResponseMessage } from '../common/decorators/response-message.decorator.js';
 import { PublicEventQueryDto } from './dto/public-event-query.dto.js';
@@ -16,6 +17,19 @@ export class PublicEventsController {
   @ApiOperation({ summary: 'List paginated published events' })
   listPublishedEvents(@Query() query: PublicEventQueryDto) {
     return this.eventsService.listPublishedEvents(query);
+  }
+
+  @Get('posters/:posterKey')
+  @ApiOperation({ summary: 'Serve a public event poster image' })
+  async getPoster(
+    @Param('posterKey') posterKey: string,
+    @Res() res: Response,
+  ): Promise<void> {
+    const { buffer, contentType } = await this.eventsService.getPublicPoster(posterKey);
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'public, max-age=86400, immutable');
+    res.send(buffer);
   }
 
   @Get(':eventId')

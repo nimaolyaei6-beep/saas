@@ -36,19 +36,19 @@ function defineServiceRoutes(
  *
  * Excluded intentionally (never exposed through the API Gateway):
  * - 5 microservice /health endpoints
- * - 5 internal service-to-service endpoints guarded by InternalServiceKeyGuard
+ * - 9 internal service-to-service endpoints guarded by InternalServiceKeyGuard
  * - Downstream Swagger /docs endpoints
  *
- * Total: 81 externally routable routes
- * - identity: 19
- * - event-management: 37
- * - ticketing: 7
- * - audience: 14
+ * Total: 87 externally routable routes
+ * - identity: 20
+ * - event-management: 39
+ * - ticketing: 9
+ * - audience: 15
  * - notification: 4
  */
 export const ROUTE_REGISTRY: readonly GatewayRouteDefinition[] = Object.freeze([
   // ---------------------------------------------------------------------------
-  // Identity & Tenant Service (19 external routes)
+  // Identity & Tenant Service (20 external routes)
   // ---------------------------------------------------------------------------
   ...defineServiceRoutes('identity', [
     {
@@ -124,6 +124,14 @@ export const ROUTE_REGISTRY: readonly GatewayRouteDefinition[] = Object.freeze([
       authMode: 'JWT_PLATFORM_ADMIN',
       authorization: 'JwtAuthGuard + SystemRolesGuard (PLATFORM_ADMIN)',
       summary: 'Update tenant status',
+    },
+    {
+      method: 'GET',
+      path: '/admin/users',
+      controller: 'AdminUsersController',
+      authMode: 'JWT_PLATFORM_ADMIN',
+      authorization: 'JwtAuthGuard + SystemRolesGuard (PLATFORM_ADMIN)',
+      summary: 'List users (privacy-minimized directory)',
     },
     {
       method: 'PATCH',
@@ -209,7 +217,7 @@ export const ROUTE_REGISTRY: readonly GatewayRouteDefinition[] = Object.freeze([
   ]),
 
   // ---------------------------------------------------------------------------
-  // Event Management Service (37 external routes)
+  // Event Management Service (39 external routes)
   // ---------------------------------------------------------------------------
   ...defineServiceRoutes('event-management', [
     {
@@ -219,6 +227,15 @@ export const ROUTE_REGISTRY: readonly GatewayRouteDefinition[] = Object.freeze([
       authMode: 'PUBLIC',
       authorization: 'Public (@Public on controller)',
       summary: 'List published public events',
+    },
+    // Static prefix registered before dynamic /public/events/:eventId
+    {
+      method: 'GET',
+      path: '/public/events/posters/:posterKey',
+      controller: 'PublicEventsController',
+      authMode: 'PUBLIC',
+      authorization: 'Public (@Public on controller)',
+      summary: 'Serve a public event poster image',
     },
     {
       method: 'GET',
@@ -284,6 +301,14 @@ export const ROUTE_REGISTRY: readonly GatewayRouteDefinition[] = Object.freeze([
       authMode: 'JWT_TENANT',
       authorization: 'JwtAuthGuard + TenantAccessGuard',
       summary: 'Delete a DRAFT event with no sessions',
+    },
+    {
+      method: 'POST',
+      path: '/tenants/:tenantId/events/:eventId/poster',
+      controller: 'EventsController',
+      authMode: 'JWT_TENANT',
+      authorization: 'JwtAuthGuard + TenantAccessGuard',
+      summary: 'Upload or replace poster image for a DRAFT event',
     },
     {
       method: 'POST',
@@ -512,7 +537,7 @@ export const ROUTE_REGISTRY: readonly GatewayRouteDefinition[] = Object.freeze([
   ]),
 
   // ---------------------------------------------------------------------------
-  // Ticketing Service (7 external routes)
+  // Ticketing Service (9 external routes)
   // ---------------------------------------------------------------------------
   ...defineServiceRoutes('ticketing', [
     {
@@ -558,11 +583,27 @@ export const ROUTE_REGISTRY: readonly GatewayRouteDefinition[] = Object.freeze([
     },
     {
       method: 'GET',
+      path: '/tenants/:tenantId/analytics/dashboard',
+      controller: 'TenantSalesController',
+      authMode: 'JWT_TENANT',
+      authorization: 'JwtAuthGuard + TenantAccessGuard',
+      summary: 'Retrieve dashboard analytics for a tenant',
+    },
+    {
+      method: 'GET',
       path: '/tenants/:tenantId/orders',
       controller: 'TenantSalesController',
       authMode: 'JWT_TENANT',
       authorization: 'JwtAuthGuard + TenantAccessGuard',
       summary: 'List orders for a tenant',
+    },
+    {
+      method: 'GET',
+      path: '/tenants/:tenantId/orders/:orderId',
+      controller: 'TenantSalesController',
+      authMode: 'JWT_TENANT',
+      authorization: 'JwtAuthGuard + TenantAccessGuard',
+      summary: 'Retrieve order detail for a tenant',
     },
     {
       method: 'GET',
@@ -575,7 +616,7 @@ export const ROUTE_REGISTRY: readonly GatewayRouteDefinition[] = Object.freeze([
   ]),
 
   // ---------------------------------------------------------------------------
-  // Audience & Marketing Service (14 external routes)
+  // Audience & Marketing Service (15 external routes)
   // ---------------------------------------------------------------------------
   ...defineServiceRoutes('audience', [
     {
@@ -641,6 +682,14 @@ export const ROUTE_REGISTRY: readonly GatewayRouteDefinition[] = Object.freeze([
       authMode: 'JWT_TENANT',
       authorization: 'JwtAuthGuard + TenantAccessGuard',
       summary: 'List tenant customer segments',
+    },
+    {
+      method: 'GET',
+      path: '/tenants/:tenantId/segments/:segmentId/recipient-count',
+      controller: 'SegmentsController',
+      authMode: 'JWT_TENANT',
+      authorization: 'JwtAuthGuard + TenantAccessGuard',
+      summary: 'Get dynamic matching recipient count for a customer segment',
     },
     {
       method: 'POST',

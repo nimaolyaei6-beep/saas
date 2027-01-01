@@ -780,6 +780,7 @@ export const OrderScalarFieldEnum = {
   eventId: 'eventId',
   eventTitle: 'eventTitle',
   eventCategory: 'eventCategory',
+  venueCitySnapshot: 'venueCitySnapshot',
   totalAmount: 'totalAmount',
   status: 'status',
   createdAt: 'createdAt',

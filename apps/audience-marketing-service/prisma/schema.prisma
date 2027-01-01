@@ -57,12 +57,15 @@ model PurchaseHistory {
   eventId       String   @map("event_id") @db.Uuid
   eventCategory String   @map("event_category") @db.VarChar(50)
   eventTitle    String   @map("event_title") @db.VarChar(255)
+  city          String?  @db.VarChar(100)
   amount        Decimal  @db.Decimal(20, 0)
   purchasedAt   DateTime @map("purchased_at") @db.Timestamptz(6)
   createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
 
   @@index([tenantId, userId, purchasedAt(sort: Desc)], map: "purchase_history_tenant_user_purchased_idx")
   @@index([tenantId, eventCategory, userId], map: "purchase_history_tenant_category_user_idx")
+  @@index([tenantId, city, userId], map: "purchase_history_tenant_city_user_idx")
+  @@index([tenantId, purchasedAt(sort: Desc)], map: "purchase_history_tenant_purchased_at_idx")
   @@map("purchase_history")
 }
 

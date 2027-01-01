@@ -1,6 +1,6 @@
 import { ApiPropertyOptional } from '@nestjs/swagger';
-import { Type } from 'class-transformer';
-import { IsIn, IsInt, IsOptional, Max, Min } from 'class-validator';
+import { Transform, Type } from 'class-transformer';
+import { IsIn, IsInt, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
 import { EVENT_CATEGORIES } from '../../common/constants/event-categories.js';
 
 export class PublicEventQueryDto {
@@ -23,4 +23,18 @@ export class PublicEventQueryDto {
   @IsOptional()
   @IsIn(EVENT_CATEGORIES)
   category?: string;
+
+  @ApiPropertyOptional({ description: 'Search by event title or description' })
+  @IsOptional()
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
+  @IsString()
+  @MaxLength(150)
+  search?: string;
+
+  @ApiPropertyOptional({ description: 'Filter by venue city of scheduled sessions' })
+  @IsOptional()
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
+  @IsString()
+  @MaxLength(100)
+  city?: string;
 }

@@ -42,16 +42,52 @@ export interface DerivedNotificationContent {
   message: string;
 }
 
+const TEHRAN_DISPLAY_FORMATTER = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'Asia/Tehran',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  hourCycle: 'h23',
+});
+
 /**
- * Derives a deterministic, concise In-App purchase confirmation title and message
- * from approved OrderPaid fields. Always keeps amount as an exact string without
- * converting to JavaScript Number, and never invents personal data.
+ * Formats an exact integer decimal string with ASCII comma thousand separators
+ * strictly via string manipulation — never passes through JavaScript Number.
+ */
+export function formatExactIntegerWithSeparators(raw: string): string {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    return trimmed;
+  }
+  const normalized = trimmed.replace(/^0+(?=\d)/, '');
+  return normalized.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+}
+
+/**
+ * Formats an ISO timestamp into Asia/Tehran local display format: YYYY/MM/DD ساعت HH:mm.
+ */
+export function formatTimestampInTehranDisplay(isoTimestamp: string): string {
+  const date = new Date(isoTimestamp);
+  if (Number.isNaN(date.getTime())) {
+    return isoTimestamp;
+  }
+  const parts = TEHRAN_DISPLAY_FORMATTER.formatToParts(date);
+  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? '';
+  return `${get('year')}/${get('month')}/${get('day')} ساعت ${get('hour')}:${get('minute')}`;
+}
+
+/**
+ * Derives a deterministic, natural Persian In-App purchase confirmation title
+ * and message from approved OrderPaid fields. Always keeps amount as an exact
+ * string without converting to JavaScript Number, and never invents personal data.
  */
 export function buildOrderPaidNotificationContent(
   input: OrderPaidContentInput,
 ): DerivedNotificationContent {
   const cleanEventTitle = input.eventTitle.trim();
-  const titlePrefix = 'Purchase confirmed: ';
+  const titlePrefix = 'تأیید خرید بلیت: ';
   const maxEventTitleLength = MAX_NOTIFICATION_TITLE_LENGTH - titlePrefix.length;
   const truncatedTitle =
     cleanEventTitle.length > maxEventTitleLength
@@ -62,7 +98,9 @@ export function buildOrderPaidNotificationContent(
     0,
     MAX_NOTIFICATION_TITLE_LENGTH,
   );
-  const message = `Your ticket purchase for "${cleanEventTitle}" (amount: ${input.amount}) was confirmed at ${input.paidAt}.`;
+  const formattedAmount = formatExactIntegerWithSeparators(input.amount);
+  const formattedPaidAt = formatTimestampInTehranDisplay(input.paidAt);
+  const message = `خرید بلیت شما برای رویداد «${cleanEventTitle}» به مبلغ ${formattedAmount} تومان در تاریخ ${formattedPaidAt} (به وقت تهران) با موفقیت ثبت شد.`;
 
   return { title, message };
 }

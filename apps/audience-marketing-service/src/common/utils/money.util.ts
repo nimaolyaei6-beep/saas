@@ -69,3 +69,56 @@ export function getUtcMonthBounds(now: Date): {
     monthKey: formatUtcYearMonth(now),
   };
 }
+
+export const BUSINESS_TIMEZONE = 'Asia/Tehran';
+
+const TEHRAN_DATETIME_FORMATTER = new Intl.DateTimeFormat('en-US', {
+  timeZone: BUSINESS_TIMEZONE,
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hourCycle: 'h23',
+});
+
+function getTehranOffsetMs(utcMs: number): number {
+  const parts = TEHRAN_DATETIME_FORMATTER.formatToParts(new Date(utcMs));
+  const get = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? '0');
+  const asUtc = Date.UTC(
+    get('year'),
+    get('month') - 1,
+    get('day'),
+    get('hour'),
+    get('minute'),
+    get('second'),
+  );
+  return asUtc - utcMs;
+}
+
+function tehranLocalDateTimeToUtc(year: number, monthIndex: number, day: number): Date {
+  const guessUtc = Date.UTC(year, monthIndex, day, 0, 0, 0, 0);
+  const firstOffset = getTehranOffsetMs(guessUtc);
+  const refinedUtc = guessUtc - firstOffset;
+  const secondOffset = getTehranOffsetMs(refinedUtc);
+  return new Date(guessUtc - secondOffset);
+}
+
+/**
+ * Computes [monthStart, nextMonthStart) UTC bounds for the current Gregorian
+ * calendar month in Asia/Tehran.
+ */
+export function getTehranMonthBounds(now: Date): {
+  monthStart: Date;
+  nextMonthStart: Date;
+  monthKey: string;
+} {
+  const parts = TEHRAN_DATETIME_FORMATTER.formatToParts(now);
+  const year = Number(parts.find((p) => p.type === 'year')?.value ?? '1970');
+  const month = Number(parts.find((p) => p.type === 'month')?.value ?? '1');
+  const monthStart = tehranLocalDateTimeToUtc(year, month - 1, 1);
+  const nextMonthStart = tehranLocalDateTimeToUtc(year, month, 1);
+  const monthKey = `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}`;
+  return { monthStart, nextMonthStart, monthKey };
+}

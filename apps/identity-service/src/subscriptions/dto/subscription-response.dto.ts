@@ -33,6 +33,15 @@ export class SubscriptionResponseDto {
   @ApiProperty({ example: '990000.00' })
   priceAtPurchase!: string;
 
+  @ApiProperty({ example: 'Pro' })
+  planNameAtPurchase!: string;
+
+  @ApiProperty({ example: 10 })
+  maxActiveEventsAtPurchase!: number;
+
+  @ApiProperty({ example: 20 })
+  maxCampaignsPerMonthAtPurchase!: number;
+
   @ApiPropertyOptional({ type: PlanResponseDto })
   plan?: PlanResponseDto;
 }

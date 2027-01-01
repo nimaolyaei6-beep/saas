@@ -6,6 +6,7 @@ import { ERROR_CODES } from '../../src/common/constants/error-codes.js';
 import type { AppEnvConfig } from '../../src/config/env.validation.js';
 import type { PrismaService } from '../../src/database/prisma.service.js';
 import { EventsService } from '../../src/events/events.service.js';
+import type { PosterStorageService } from '../../src/events/poster-storage.service.js';
 import { INTERNAL_SERVICE_KEY_HEADER } from '../../src/identity-client/identity-client.service.js';
 import { SessionsService } from '../../src/sessions/sessions.service.js';
 import { TicketingClientService } from '../../src/ticketing-client/ticketing-client.service.js';
@@ -29,6 +30,7 @@ function makeConfig(overrides: Partial<AppEnvConfig> = {}) {
     SERVICE_HTTP_TIMEOUT_MS: 200,
     CORS_ORIGINS: [],
     SWAGGER_ENABLED: false,
+    EVENT_POSTERS_DIR: '/tmp/test-event-posters',
     ...overrides,
   };
   return {
@@ -252,7 +254,7 @@ describe('Event Management ↔ Ticketing integration', () => {
       new SessionsService(prisma, ticketingClient).createSession(TENANT_ID, EVENT_ID, {
         venueId: VENUE_ID,
         timeSlotId: SLOT_ID,
-        sessionDate: '2026-12-30',
+        sessionDate: '2027-12-30',
         ticketPrice: '50000',
       }),
     ).rejects.toThrow('Ticketing temporarily unreachable');
@@ -298,12 +300,21 @@ describe('Event Management ↔ Ticketing integration', () => {
       },
     } as unknown as PrismaService;
 
-    const service = new EventsService(prisma, {
-      syncSessionInventory: jest.fn(),
-      assertAllSessionsSynced: jest.fn(),
-      closeSessionSales: jest.fn(),
-      retireSessionInventory: jest.fn(),
-    } as unknown as TicketingClientService);
+    const service = new EventsService(
+      prisma,
+      {
+        syncSessionInventory: jest.fn(),
+        assertAllSessionsSynced: jest.fn(),
+        closeSessionSales: jest.fn(),
+        retireSessionInventory: jest.fn(),
+      } as unknown as TicketingClientService,
+      {
+        savePoster: jest.fn(),
+        readPoster: jest.fn(),
+        deletePoster: jest.fn(async () => undefined),
+        buildPublicPosterUrl: jest.fn(() => null),
+      } as unknown as PosterStorageService,
+    );
 
     const list = await service.listPublishedEvents({ page: 1, limit: 10 });
     expect(list.total).toBe(1);
@@ -339,8 +350,9 @@ describe('Event Management ↔ Ticketing integration', () => {
               category: 'CONCERT',
               status: 'PUBLISHED',
               pendingOperation: null,
+              salesStartAt: null,
             },
-            venue: { id: VENUE_ID, name: 'Main Hall' },
+            venue: { id: VENUE_ID, name: 'Main Hall', city: 'Tehran' },
             timeSlot: {
               id: SLOT_ID,
               startsAt: new Date('1970-01-01T18:30:00.000Z'),
@@ -360,8 +372,9 @@ describe('Event Management ↔ Ticketing integration', () => {
               category: 'CONCERT',
               status: 'PUBLISHED',
               pendingOperation: null,
+              salesStartAt: null,
             },
-            venue: { id: VENUE_ID, name: 'Main Hall' },
+            venue: { id: VENUE_ID, name: 'Main Hall', city: 'Tehran' },
             timeSlot: {
               id: SLOT_ID,
               startsAt: new Date('1970-01-01T18:30:00.000Z'),
@@ -392,8 +405,10 @@ describe('Event Management ↔ Ticketing integration', () => {
       eventPendingOperation: null,
       sessionPendingOperation: null,
       salesEligible: true,
+      salesStartAt: null,
       venueId: VENUE_ID,
       venueName: 'Main Hall',
+      venueCity: 'Tehran',
       timeSlotId: SLOT_ID,
       slotDate: '2026-12-31',
       startTime: '18:30',

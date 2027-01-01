@@ -49,6 +49,17 @@ export class SegmentsController {
     return this.segmentsService.listSegments(tenantId, query);
   }
 
+  @Get(':segmentId/recipient-count')
+  @ResponseMessage('Segment recipient count retrieved successfully')
+  @ApiOperation({ summary: 'Get the dynamic count of customers matching a tenant segment' })
+  @ApiNotFoundResponse({ type: ApiErrorEnvelopeDto })
+  getSegmentRecipientCount(
+    @Param('tenantId', new ParseUUIDPipe({ version: '4' })) tenantId: string,
+    @Param('segmentId', new ParseUUIDPipe({ version: '4' })) segmentId: string,
+  ) {
+    return this.segmentsService.getSegmentRecipientCount(tenantId, segmentId);
+  }
+
   @Post()
   @ResponseMessage('Segment created successfully')
   @ApiOperation({ summary: 'Create a customer segment using strict simple rules' })

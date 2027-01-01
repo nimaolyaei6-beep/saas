@@ -6,6 +6,7 @@ import { ERROR_CODES } from '../../src/common/constants/error-codes.js';
 import type { AppEnvConfig } from '../../src/config/env.validation.js';
 import type { PrismaService } from '../../src/database/prisma.service.js';
 import { EventsService } from '../../src/events/events.service.js';
+import type { PosterStorageService } from '../../src/events/poster-storage.service.js';
 import { LifecycleReconciliationService } from '../../src/reconciliation/lifecycle-reconciliation.service.js';
 import { SessionsService } from '../../src/sessions/sessions.service.js';
 import { TicketingClientService } from '../../src/ticketing-client/ticketing-client.service.js';
@@ -40,6 +41,37 @@ function makeClosePayload(sessionIds: string[]) {
     expiredOrders: 0,
     releasedSeats: 0,
     failedPendingPayments: 0,
+  };
+}
+
+function makeMockPosterStorage() {
+  return {
+    savePoster: jest.fn(),
+    readPoster: jest.fn(),
+    deletePoster: jest.fn(async () => undefined),
+    buildPublicPosterUrl: jest.fn(() => null),
+  } as unknown as PosterStorageService;
+}
+
+function makeEmptyInventoryBatch(sessionIds: readonly string[]) {
+  return {
+    sessions: sessionIds.map((sessionId) => ({
+      sessionId,
+      totalSeats: 10,
+      soldSeats: 0,
+      activeReservedSeats: 0,
+      availableSeats: 10,
+    })),
+  };
+}
+
+function makeEmptyInventory(sessionId: string) {
+  return {
+    sessionId,
+    totalSeats: 10,
+    soldSeats: 0,
+    activeReservedSeats: 0,
+    availableSeats: 10,
   };
 }
 
@@ -104,6 +136,7 @@ describe('Event Management saga fencing & strict client checks', () => {
           $transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) => cb(txPublishActive)),
         } as unknown as PrismaService,
         ticketing,
+        makeMockPosterStorage(),
       ).publishEvent(TENANT_ID, EVENT_ID, activeContext),
     ).rejects.toMatchObject({
       status: HttpStatus.CONFLICT,
@@ -130,6 +163,7 @@ describe('Event Management saga fencing & strict client checks', () => {
           $transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) => cb(txCancelActive)),
         } as unknown as PrismaService,
         ticketing,
+        makeMockPosterStorage(),
       ).cancelEvent(TENANT_ID, EVENT_ID),
     ).rejects.toMatchObject({
       status: HttpStatus.CONFLICT,
@@ -203,7 +237,11 @@ describe('Event Management saga fencing & strict client checks', () => {
     } as unknown as PrismaService;
 
     await expect(
-      new EventsService(prisma, ticketing).publishEvent(TENANT_ID, EVENT_ID, activeContext),
+      new EventsService(
+        prisma,
+        ticketing,
+        makeMockPosterStorage(),
+      ).publishEvent(TENANT_ID, EVENT_ID, activeContext),
     ).rejects.toMatchObject({
       status: HttpStatus.CONFLICT,
       code: ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
@@ -275,7 +313,7 @@ describe('Event Management saga fencing & strict client checks', () => {
       new SessionsService(prisma, ticketing).createSession(TENANT_ID, EVENT_ID, {
         venueId: VENUE_ID,
         timeSlotId: SLOT_ID,
-        sessionDate: '2026-12-30',
+        sessionDate: '2027-12-30',
         ticketPrice: '50000',
       }),
     ).rejects.toMatchObject({
@@ -298,7 +336,11 @@ describe('Event Management saga fencing & strict client checks', () => {
       session: { findMany: sessionFindMany },
     } as unknown as PrismaService;
 
-    const eventsService = new EventsService(prisma, {} as unknown as TicketingClientService);
+    const eventsService = new EventsService(
+      prisma,
+      {} as unknown as TicketingClientService,
+      makeMockPosterStorage(),
+    );
     const sessionsService = new SessionsService(prisma, {} as unknown as TicketingClientService);
 
     expect(
@@ -376,7 +418,11 @@ describe('Event Management saga fencing & strict client checks', () => {
           expect(opts?.shouldContinue?.()).toBe(false);
           return makeClosePayload([SESSION_ID]);
         }),
+        inspectSessionsInventoryBatch: jest.fn(async (ids: readonly string[]) =>
+          makeEmptyInventoryBatch(ids),
+        ),
       } as unknown as TicketingClientService,
+      makeMockPosterStorage(),
     );
 
     const origEventHb = (eventsService as unknown as {
@@ -451,6 +497,7 @@ describe('Event Management saga fencing & strict client checks', () => {
           expect(opts?.shouldContinue?.()).toBe(false);
           return makeClosePayload([SESSION_ID]);
         }),
+        inspectSessionInventory: jest.fn(async (id: string) => makeEmptyInventory(id)),
       } as unknown as TicketingClientService,
     );
 
@@ -572,7 +619,11 @@ describe('Event Management saga fencing & strict client checks', () => {
             }
             return makeClosePayload([SESSION_ID]);
           }),
+          inspectSessionsInventoryBatch: jest.fn(async (ids: readonly string[]) =>
+            makeEmptyInventoryBatch(ids),
+          ),
         } as unknown as TicketingClientService,
+        makeMockPosterStorage(),
       );
 
       const origEventHb = (eventsService as unknown as {
@@ -618,6 +669,7 @@ describe('Event Management saga fencing & strict client checks', () => {
             }
             return makeClosePayload([SESSION_ID]);
           }),
+          inspectSessionInventory: jest.fn(async (id: string) => makeEmptyInventory(id)),
         } as unknown as TicketingClientService,
       );
 
@@ -825,7 +877,7 @@ describe('Event Management saga fencing & strict client checks', () => {
         title: 'Test Event',
         description: null,
         category: 'CONCERT',
-        sessionDate: new Date('2026-12-30T00:00:00.000Z'),
+        sessionDate: new Date('2027-12-30T00:00:00.000Z'),
         ticketPrice: 50000n,
         status:
           op === 'EVENT_PUBLISH'
@@ -979,13 +1031,17 @@ describe('Event Management saga fencing & strict client checks', () => {
           httpStarted.resolve();
           return httpDeferred.promise;
         }),
+        inspectSessionsInventoryBatch: jest.fn(async (ids: readonly string[]) =>
+          makeEmptyInventoryBatch(ids),
+        ),
+        inspectSessionInventory: jest.fn(async (id: string) => makeEmptyInventory(id)),
       } as unknown as TicketingClientService;
       const prisma = {
         $executeRaw: renewMock,
         $transaction: txMock,
       } as unknown as PrismaService;
 
-      const eventsService = new EventsService(prisma, ticketing);
+      const eventsService = new EventsService(prisma, ticketing, makeMockPosterStorage());
       const origEventHb = (eventsService as unknown as {
         startEventLeaseHeartbeat: (id: string, tok: string, o: 'PUBLISH' | 'CANCEL', ms?: number) => unknown;
       }).startEventLeaseHeartbeat.bind(eventsService);

@@ -88,7 +88,6 @@ export class InternalService {
         tenantId: tenant.id,
         status: SubscriptionStatus.ACTIVE,
       },
-      include: { plan: true },
       orderBy: [{ startsAt: 'desc' }],
     });
 
@@ -96,7 +95,6 @@ export class InternalService {
       activeSubscription ??
       (await this.prisma.subscription.findFirst({
         where: { tenantId: tenant.id },
-        include: { plan: true },
         orderBy: [{ startsAt: 'desc' }],
       }));
 
@@ -118,10 +116,27 @@ export class InternalService {
       subscriptionStatus: effectiveStatus,
       startsAt: subscription.startsAt,
       endsAt: subscription.endsAt,
-      planId: subscription.plan.id,
-      planName: subscription.plan.name,
-      maxActiveEvents: subscription.plan.maxActiveEvents,
-      maxCampaignsPerMonth: subscription.plan.maxCampaignsPerMonth,
+      planId: subscription.planId,
+      planName: subscription.planNameAtPurchase,
+      maxActiveEvents: subscription.maxActiveEventsAtPurchase,
+      maxCampaignsPerMonth: subscription.maxCampaignsPerMonthAtPurchase,
     };
+  }
+
+  /**
+   * Batch resolves minimal user display info ({ id, fullName }) for internal services.
+   */
+  async batchLookupUsers(userIds: readonly string[]): Promise<{
+    users: Array<{ id: string; fullName: string }>;
+  }> {
+    const uniqueIds = Array.from(new Set(userIds.map((id) => id.trim()).filter(Boolean)));
+    if (uniqueIds.length === 0) {
+      return { users: [] };
+    }
+    const users = await this.prisma.user.findMany({
+      where: { id: { in: uniqueIds } },
+      select: { id: true, fullName: true },
+    });
+    return { users };
   }
 }

@@ -64,6 +64,8 @@ model Event {
   description                    String?     @db.Text
   category                       String      @db.VarChar(50)
   status                         EventStatus @default(DRAFT)
+  posterKey                      String?     @map("poster_key") @db.VarChar(128)
+  salesStartAt                   DateTime?   @map("sales_start_at") @db.Timestamptz(6)
   pendingOperation               String?     @map("pending_operation") @db.VarChar(32)
   pendingOperationAt             DateTime?   @map("pending_operation_at") @db.Timestamptz(6)
   pendingOperationAttempts       Int         @default(0) @map("pending_operation_attempts")

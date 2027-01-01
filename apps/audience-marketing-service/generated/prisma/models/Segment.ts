@@ -361,10 +361,6 @@ export type SegmentScalarRelationFilter = {
   isNot?: Prisma.SegmentWhereInput
 }
 
-export type NullableStringFieldUpdateOperationsInput = {
-  set?: string | null
-}
-
 export type SegmentCreateNestedOneWithoutCampaignsInput = {
   create?: Prisma.XOR<Prisma.SegmentCreateWithoutCampaignsInput, Prisma.SegmentUncheckedCreateWithoutCampaignsInput>
   connectOrCreate?: Prisma.SegmentCreateOrConnectWithoutCampaignsInput

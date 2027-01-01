@@ -1,9 +1,10 @@
-import { Controller, Get, Param, ParseUUIDPipe, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, HttpStatus, Param, ParseUUIDPipe, Post, UseGuards } from '@nestjs/common';
 import { ApiHeader, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Public } from '../auth/decorators/public.decorator.js';
 import { InternalServiceKeyGuard } from '../auth/guards/internal-service-key.guard.js';
 import { ResponseMessage } from '../common/decorators/response-message.decorator.js';
 import { INTERNAL_SERVICE_KEY_HEADER } from '../identity-client/identity-client.service.js';
+import { InternalBatchSessionMetadataRequestDto } from './dto/internal-batch-session-metadata.dto.js';
 import { SessionsService } from './sessions.service.js';
 
 @ApiTags('Internal Sessions')
@@ -17,6 +18,16 @@ import { SessionsService } from './sessions.service.js';
 @Controller('internal/sessions')
 export class InternalSessionsController {
   constructor(private readonly sessionsService: SessionsService) {}
+
+  @Post('batch-metadata')
+  @HttpCode(HttpStatus.OK)
+  @ResponseMessage('Batch session metadata retrieved successfully')
+  @ApiOperation({
+    summary: 'Batch read-only session metadata (event/venue/slot/city/salesStartAt) for Ticketing analytics',
+  })
+  getBatchMetadata(@Body() dto: InternalBatchSessionMetadataRequestDto) {
+    return this.sessionsService.getBatchSessionMetadata(dto.sessionIds);
+  }
 
   @Get(':sessionId/ticketing-context')
   @ResponseMessage('Session ticketing context retrieved successfully')

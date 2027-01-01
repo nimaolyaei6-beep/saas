@@ -50,6 +50,13 @@ function makeMockTicketingClient() {
     closeSessionSales: jest.fn(async (sessions: Array<{ sessionId: string }>) =>
       makeCloseResult(sessions.map((s) => s.sessionId)),
     ),
+    inspectSessionInventory: jest.fn(async (sessionId: string) => ({
+      sessionId,
+      totalSeats: 10,
+      soldSeats: 0,
+      activeReservedSeats: 0,
+      availableSeats: 10,
+    })),
     retireSessionInventory: jest.fn(async () => undefined),
   } as unknown as TicketingClientService;
 }
@@ -60,7 +67,7 @@ function makeSessionRow(overrides: Record<string, unknown> = {}) {
     eventId: EVENT_ID,
     venueId: VENUE_ID,
     timeSlotId: SLOT_ID,
-    sessionDate: new Date('2026-12-30T00:00:00.000Z'),
+    sessionDate: new Date('2027-12-30T00:00:00.000Z'),
     ticketPrice: 250000n,
     status: 'SCHEDULED',
     pendingOperation: null,
@@ -120,11 +127,11 @@ describe('SessionsService & Event aggregate lifecycle', () => {
     ).createSession(TENANT_ID, EVENT_ID, {
       venueId: VENUE_ID,
       timeSlotId: SLOT_ID,
-      sessionDate: '2026-12-30',
+      sessionDate: '2027-12-30',
       ticketPrice: '9007199254740993',
     });
     expect(result.ticketPrice).toBe('9007199254740993');
-    expect(result.sessionDate).toBe('2026-12-30');
+    expect(result.sessionDate).toBe('2027-12-30');
     expect(result.timeSlot).toEqual({ startsAt: '14:00', endsAt: '16:00' });
     expect(tx.$queryRaw).toHaveBeenCalledTimes(3);
   });
@@ -213,7 +220,7 @@ describe('SessionsService & Event aggregate lifecycle', () => {
       {
         venueId: VENUE_ID,
         timeSlotId: SLOT_ID,
-        sessionDate: '2026-12-30',
+        sessionDate: '2027-12-30',
         ticketPrice: '1000',
       },
     );
@@ -227,7 +234,7 @@ describe('SessionsService & Event aggregate lifecycle', () => {
       service.createSession(TENANT_ID, EVENT_ID, {
         venueId: VENUE_ID,
         timeSlotId: SLOT_ID,
-        sessionDate: '2026-12-30',
+        sessionDate: '2027-12-30',
         ticketPrice: '-100',
       }),
     ).rejects.toMatchObject({ status: HttpStatus.BAD_REQUEST });
@@ -250,7 +257,7 @@ describe('SessionsService & Event aggregate lifecycle', () => {
         {
           venueId: VENUE_ID,
           timeSlotId: SLOT_ID,
-          sessionDate: '2026-12-30',
+          sessionDate: '2027-12-30',
           ticketPrice: '1000',
         },
       ),
@@ -272,7 +279,7 @@ describe('SessionsService & Event aggregate lifecycle', () => {
         {
           venueId: VENUE_ID,
           timeSlotId: SLOT_ID,
-          sessionDate: '2026-12-30',
+          sessionDate: '2027-12-30',
           ticketPrice: '1000',
         },
       ),
@@ -295,7 +302,7 @@ describe('SessionsService & Event aggregate lifecycle', () => {
         {
           venueId: VENUE_ID,
           timeSlotId: SLOT_ID,
-          sessionDate: '2026-12-30',
+          sessionDate: '2027-12-30',
           ticketPrice: '1000',
         },
       ),
@@ -318,7 +325,7 @@ describe('SessionsService & Event aggregate lifecycle', () => {
         {
           venueId: VENUE_ID,
           timeSlotId: SLOT_ID,
-          sessionDate: '2026-12-30',
+          sessionDate: '2027-12-30',
           ticketPrice: '1000',
         },
       ),
@@ -342,7 +349,7 @@ describe('SessionsService & Event aggregate lifecycle', () => {
         {
           venueId: VENUE_ID,
           timeSlotId: SLOT_ID,
-          sessionDate: '2026-12-30',
+          sessionDate: '2027-12-30',
           ticketPrice: '1000',
         },
       ),
@@ -367,7 +374,7 @@ describe('SessionsService & Event aggregate lifecycle', () => {
         {
           venueId: VENUE_ID,
           timeSlotId: SLOT_ID,
-          sessionDate: '2026-12-30',
+          sessionDate: '2027-12-30',
           ticketPrice: '1000',
         },
       ),
@@ -403,7 +410,7 @@ describe('SessionsService & Event aggregate lifecycle', () => {
       ).createSession(TENANT_ID, EVENT_ID, {
         venueId: VENUE_ID,
         timeSlotId: SLOT_ID,
-        sessionDate: '2026-12-30',
+        sessionDate: '2027-12-30',
         ticketPrice: '1000',
       }),
     ).rejects.toMatchObject({
@@ -418,7 +425,7 @@ describe('SessionsService & Event aggregate lifecycle', () => {
       ).createSession(TENANT_ID, EVENT_ID, {
         venueId: VENUE_ID,
         timeSlotId: SLOT_ID,
-        sessionDate: '2026-12-30',
+        sessionDate: '2027-12-30',
         ticketPrice: '1000',
       }),
     ).rejects.toMatchObject({
@@ -437,6 +444,16 @@ describe('SessionsService & Event aggregate lifecycle', () => {
         expect(insideTx).toBe(false);
         callOrder.push('closeSales');
         return makeCloseResult(sessions.map((s) => s.sessionId));
+      }),
+      inspectSessionInventory: jest.fn(async (sessionId: string) => {
+        expect(insideTx).toBe(false);
+        return {
+          sessionId,
+          totalSeats: 10,
+          soldSeats: 0,
+          activeReservedSeats: 0,
+          availableSeats: 10,
+        };
       }),
       retireSessionInventory: jest.fn(),
     } as unknown as TicketingClientService;
@@ -747,5 +764,95 @@ describe('SessionsService & Event aggregate lifecycle', () => {
       status: HttpStatus.CONFLICT,
       code: ERROR_CODES.INVALID_SESSION_STATE_TRANSITION,
     });
+  });
+
+  it('rejects session dates before today in Asia/Tehran with 400 VALIDATION_ERROR', async () => {
+    const prisma = { $transaction: jest.fn() } as unknown as PrismaService;
+    await expect(
+      new SessionsService(prisma, makeMockTicketingClient()).createSession(
+        TENANT_ID,
+        EVENT_ID,
+        {
+          venueId: VENUE_ID,
+          timeSlotId: SLOT_ID,
+          sessionDate: '2026-01-01',
+          ticketPrice: '1000',
+        },
+      ),
+    ).rejects.toMatchObject({
+      status: HttpStatus.BAD_REQUEST,
+      code: ERROR_CODES.VALIDATION_ERROR,
+    });
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it('blocks cancelSession with 409 SESSION_HAS_TICKET_ACTIVITY and clears pending claim when active reservations exist', async () => {
+    const ticketingClient = makeMockTicketingClient();
+    (
+      ticketingClient.inspectSessionInventory as jest.Mock<() => Promise<unknown>>
+    ).mockResolvedValueOnce({
+      sessionId: SESSION_ID,
+      totalSeats: 10,
+      soldSeats: 0,
+      activeReservedSeats: 1,
+      availableSeats: 9,
+    });
+
+    let capturedCancelToken: string | null = null;
+    const tx1 = {
+      $queryRaw: jest
+        .fn<() => Promise<unknown>>()
+        .mockResolvedValueOnce([
+          { id: EVENT_ID, tenant_id: TENANT_ID, status: 'PUBLISHED', pending_operation: null },
+        ])
+        .mockResolvedValueOnce([
+          {
+            id: SESSION_ID,
+            event_id: EVENT_ID,
+            venue_id: VENUE_ID,
+            time_slot_id: SLOT_ID,
+            status: 'SCHEDULED',
+            pending_operation: null,
+            pending_operation_attempts: 0,
+            pending_operation_claim_token: null,
+            pending_operation_lease_expires_at: null,
+          },
+        ]),
+      seat: { findMany: jest.fn(async () => [{ id: SEAT_ID, rowLabel: 'A', seatNumber: 1 }]) },
+      session: {
+        findFirst: jest.fn(async () => ({ eventId: EVENT_ID })),
+        update: jest.fn(async ({ data }: { data: { pendingOperationClaimToken?: string } }) => {
+          capturedCancelToken = data.pendingOperationClaimToken ?? null;
+          return makeSessionRow({ pendingOperation: 'CANCEL' });
+        }),
+      },
+    };
+    const clearUpdate = jest.fn(async () => makeSessionRow({ pendingOperation: null }));
+    const txClear = {
+      $queryRaw: jest.fn(async () => [
+        {
+          pending_operation: 'CANCEL',
+          pending_operation_claim_token: capturedCancelToken,
+        },
+      ]),
+      session: { update: clearUpdate },
+    };
+
+    await expect(
+      new SessionsService(
+        makeSequentialPrisma([tx1, txClear]),
+        ticketingClient,
+      ).cancelSession(TENANT_ID, SESSION_ID),
+    ).rejects.toMatchObject({
+      status: HttpStatus.CONFLICT,
+      code: ERROR_CODES.SESSION_HAS_TICKET_ACTIVITY,
+    });
+    expect(ticketingClient.closeSessionSales).not.toHaveBeenCalled();
+    expect(clearUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: SESSION_ID },
+        data: expect.objectContaining({ pendingOperation: null }),
+      }),
+    );
   });
 });

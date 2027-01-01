@@ -253,4 +253,67 @@ export class IdentityClientService {
 
     return validated;
   }
+
+  /**
+   * Batch resolves user display names ({ id, fullName }) from Identity Service.
+   * Processes unique UUIDs in chunks of 100 and degrades gracefully on errors/timeouts.
+   */
+  async batchLookupUsers(userIds: readonly string[]): Promise<Map<string, string>> {
+    const result = new Map<string, string>();
+    const uniqueIds = [...new Set(userIds.filter((id) => isUUID(id, '4')))];
+    if (uniqueIds.length === 0) {
+      return result;
+    }
+
+    const baseUrl = this.configService.get('IDENTITY_SERVICE_URL', { infer: true });
+    const internalServiceKey = this.configService.get('INTERNAL_SERVICE_KEY', {
+      infer: true,
+    });
+    const timeoutMs = this.configService.get('SERVICE_HTTP_TIMEOUT_MS', {
+      infer: true,
+    });
+
+    for (let i = 0; i < uniqueIds.length; i += 100) {
+      const chunk = uniqueIds.slice(i, i + 100);
+      try {
+        const payload = await fetchJsonWithTimeout({
+          url: `${baseUrl}/api/v1/internal/users/batch-lookup`,
+          init: {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              [INTERNAL_SERVICE_KEY_HEADER]: internalServiceKey,
+            },
+            body: JSON.stringify({ userIds: chunk }),
+          },
+          timeoutMs,
+          logger: this.logger,
+          operationLabel: 'Identity users batch-lookup',
+          unavailableCode: ERROR_CODES.IDENTITY_SERVICE_UNAVAILABLE,
+          unavailableMessage: 'Unable to resolve user display names',
+        });
+
+        const data = (payload as Record<string, unknown> | null)?.data as
+          | Record<string, unknown>
+          | undefined;
+        const users = Array.isArray(data?.users) ? data.users : [];
+        for (const entry of users) {
+          if (typeof entry !== 'object' || entry === null) {
+            continue;
+          }
+          const rec = entry as Record<string, unknown>;
+          if (typeof rec.id === 'string' && typeof rec.fullName === 'string') {
+            result.set(rec.id, rec.fullName);
+          }
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        this.logger.warn(
+          `Identity users batch-lookup degraded gracefully for chunk starting at ${i}: ${message}`,
+        );
+      }
+    }
+
+    return result;
+  }
 }

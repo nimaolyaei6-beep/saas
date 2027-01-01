@@ -52,18 +52,19 @@ model SessionSeat {
 }
 
 model Order {
-  id            String      @id @default(uuid()) @db.Uuid
-  tenantId      String      @map("tenant_id") @db.Uuid
-  userId        String      @map("user_id") @db.Uuid
-  sessionId     String      @map("session_id") @db.Uuid
-  eventId       String      @map("event_id") @db.Uuid
-  eventTitle    String      @map("event_title") @db.VarChar(200)
-  eventCategory String      @map("event_category") @db.VarChar(50)
-  totalAmount   BigInt      @map("total_amount") @db.BigInt
-  status        OrderStatus @default(PENDING_PAYMENT)
-  createdAt     DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
-  updatedAt     DateTime    @updatedAt @map("updated_at") @db.Timestamptz(6)
-  expiresAt     DateTime    @map("expires_at") @db.Timestamptz(6)
+  id                String      @id @default(uuid()) @db.Uuid
+  tenantId          String      @map("tenant_id") @db.Uuid
+  userId            String      @map("user_id") @db.Uuid
+  sessionId         String      @map("session_id") @db.Uuid
+  eventId           String      @map("event_id") @db.Uuid
+  eventTitle        String      @map("event_title") @db.VarChar(200)
+  eventCategory     String      @map("event_category") @db.VarChar(50)
+  venueCitySnapshot String?     @map("venue_city_snapshot") @db.VarChar(100)
+  totalAmount       BigInt      @map("total_amount") @db.BigInt
+  status            OrderStatus @default(PENDING_PAYMENT)
+  createdAt         DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt         DateTime    @updatedAt @map("updated_at") @db.Timestamptz(6)
+  expiresAt         DateTime    @map("expires_at") @db.Timestamptz(6)
 
   reservedSeats SessionSeat[] @relation("OrderReservedSeats")
   items         OrderItem[]
@@ -71,6 +72,8 @@ model Order {
 
   @@index([userId, createdAt], map: "orders_user_created_at_idx")
   @@index([tenantId, createdAt], map: "orders_tenant_created_at_idx")
+  @@index([tenantId, venueCitySnapshot], map: "orders_tenant_city_idx")
+  @@index([tenantId, eventId], map: "orders_tenant_event_idx")
   @@index([sessionId, status], map: "orders_session_status_idx")
   @@index([status, expiresAt], map: "orders_status_expires_at_idx")
   @@map("orders")
@@ -112,6 +115,7 @@ model Payment {
   order Order @relation(fields: [orderId], references: [id], onDelete: Restrict, onUpdate: Cascade)
 
   @@index([orderId], map: "payments_order_id_idx")
+  @@index([status, paidAt], map: "payments_status_paid_at_idx")
   @@index([status, orderPaidPublishedAt, orderPaidNextPublishAt], map: "payments_outbox_pending_idx")
   @@map("payments")
 }

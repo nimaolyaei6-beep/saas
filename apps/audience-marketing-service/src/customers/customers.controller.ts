@@ -20,6 +20,7 @@ import { ResponseMessage } from '../common/decorators/response-message.decorator
 import { ApiErrorEnvelopeDto } from '../common/dto/api-response.dto.js';
 import { PaginationQueryDto } from '../common/dto/pagination-query.dto.js';
 import { CustomersService } from './customers.service.js';
+import { CustomerListQueryDto } from './dto/customer-query.dto.js';
 
 @ApiTags('Audience CRM')
 @ApiBearerAuth()
@@ -33,14 +34,14 @@ export class CustomersController {
   @ApiOperation({
     summary: 'List tenant CRM customer profiles (paginated, OWNER/MANAGER only)',
     description:
-      'Returns aggregated purchase stats scoped by tenantId. Optional fullName/phone enrichment from Identity Service is omitted because Identity does not currently expose an internal user-lookup endpoint.',
+      'Returns aggregated purchase stats scoped by tenantId enriched with display fullName from Identity Service.',
   })
   @ApiOkResponse({ description: 'Paginated list of audience customer profiles' })
   @ApiUnauthorizedResponse({ type: ApiErrorEnvelopeDto })
   @ApiForbiddenResponse({ type: ApiErrorEnvelopeDto })
   listCustomers(
     @Param('tenantId', new ParseUUIDPipe({ version: '4' })) tenantId: string,
-    @Query() query: PaginationQueryDto,
+    @Query() query: CustomerListQueryDto,
   ) {
     return this.customersService.listCustomers(tenantId, query);
   }

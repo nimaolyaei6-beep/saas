@@ -43,6 +43,7 @@ export type PurchaseHistoryMinAggregateOutputType = {
   eventId: string | null
   eventCategory: string | null
   eventTitle: string | null
+  city: string | null
   amount: runtime.Decimal | null
   purchasedAt: Date | null
   createdAt: Date | null
@@ -57,6 +58,7 @@ export type PurchaseHistoryMaxAggregateOutputType = {
   eventId: string | null
   eventCategory: string | null
   eventTitle: string | null
+  city: string | null
   amount: runtime.Decimal | null
   purchasedAt: Date | null
   createdAt: Date | null
@@ -71,6 +73,7 @@ export type PurchaseHistoryCountAggregateOutputType = {
   eventId: number
   eventCategory: number
   eventTitle: number
+  city: number
   amount: number
   purchasedAt: number
   createdAt: number
@@ -95,6 +98,7 @@ export type PurchaseHistoryMinAggregateInputType = {
   eventId?: true
   eventCategory?: true
   eventTitle?: true
+  city?: true
   amount?: true
   purchasedAt?: true
   createdAt?: true
@@ -109,6 +113,7 @@ export type PurchaseHistoryMaxAggregateInputType = {
   eventId?: true
   eventCategory?: true
   eventTitle?: true
+  city?: true
   amount?: true
   purchasedAt?: true
   createdAt?: true
@@ -123,6 +128,7 @@ export type PurchaseHistoryCountAggregateInputType = {
   eventId?: true
   eventCategory?: true
   eventTitle?: true
+  city?: true
   amount?: true
   purchasedAt?: true
   createdAt?: true
@@ -224,6 +230,7 @@ export type PurchaseHistoryGroupByOutputType = {
   eventId: string
   eventCategory: string
   eventTitle: string
+  city: string | null
   amount: runtime.Decimal
   purchasedAt: Date
   createdAt: Date
@@ -261,6 +268,7 @@ export type PurchaseHistoryWhereInput = {
   eventId?: Prisma.UuidFilter<"PurchaseHistory"> | string
   eventCategory?: Prisma.StringFilter<"PurchaseHistory"> | string
   eventTitle?: Prisma.StringFilter<"PurchaseHistory"> | string
+  city?: Prisma.StringNullableFilter<"PurchaseHistory"> | string | null
   amount?: Prisma.DecimalFilter<"PurchaseHistory"> | runtime.Decimal | runtime.DecimalJsLike | number | string
   purchasedAt?: Prisma.DateTimeFilter<"PurchaseHistory"> | Date | string
   createdAt?: Prisma.DateTimeFilter<"PurchaseHistory"> | Date | string
@@ -275,6 +283,7 @@ export type PurchaseHistoryOrderByWithRelationInput = {
   eventId?: Prisma.SortOrder
   eventCategory?: Prisma.SortOrder
   eventTitle?: Prisma.SortOrder
+  city?: Prisma.SortOrderInput | Prisma.SortOrder
   amount?: Prisma.SortOrder
   purchasedAt?: Prisma.SortOrder
   createdAt?: Prisma.SortOrder
@@ -292,6 +301,7 @@ export type PurchaseHistoryWhereUniqueInput = Prisma.AtLeast<{
   eventId?: Prisma.UuidFilter<"PurchaseHistory"> | string
   eventCategory?: Prisma.StringFilter<"PurchaseHistory"> | string
   eventTitle?: Prisma.StringFilter<"PurchaseHistory"> | string
+  city?: Prisma.StringNullableFilter<"PurchaseHistory"> | string | null
   amount?: Prisma.DecimalFilter<"PurchaseHistory"> | runtime.Decimal | runtime.DecimalJsLike | number | string
   purchasedAt?: Prisma.DateTimeFilter<"PurchaseHistory"> | Date | string
   createdAt?: Prisma.DateTimeFilter<"PurchaseHistory"> | Date | string
@@ -306,6 +316,7 @@ export type PurchaseHistoryOrderByWithAggregationInput = {
   eventId?: Prisma.SortOrder
   eventCategory?: Prisma.SortOrder
   eventTitle?: Prisma.SortOrder
+  city?: Prisma.SortOrderInput | Prisma.SortOrder
   amount?: Prisma.SortOrder
   purchasedAt?: Prisma.SortOrder
   createdAt?: Prisma.SortOrder
@@ -328,6 +339,7 @@ export type PurchaseHistoryScalarWhereWithAggregatesInput = {
   eventId?: Prisma.UuidWithAggregatesFilter<"PurchaseHistory"> | string
   eventCategory?: Prisma.StringWithAggregatesFilter<"PurchaseHistory"> | string
   eventTitle?: Prisma.StringWithAggregatesFilter<"PurchaseHistory"> | string
+  city?: Prisma.StringNullableWithAggregatesFilter<"PurchaseHistory"> | string | null
   amount?: Prisma.DecimalWithAggregatesFilter<"PurchaseHistory"> | runtime.Decimal | runtime.DecimalJsLike | number | string
   purchasedAt?: Prisma.DateTimeWithAggregatesFilter<"PurchaseHistory"> | Date | string
   createdAt?: Prisma.DateTimeWithAggregatesFilter<"PurchaseHistory"> | Date | string
@@ -342,6 +354,7 @@ export type PurchaseHistoryCreateInput = {
   eventId: string
   eventCategory: string
   eventTitle: string
+  city?: string | null
   amount: runtime.Decimal | runtime.DecimalJsLike | number | string
   purchasedAt: Date | string
   createdAt?: Date | string
@@ -356,6 +369,7 @@ export type PurchaseHistoryUncheckedCreateInput = {
   eventId: string
   eventCategory: string
   eventTitle: string
+  city?: string | null
   amount: runtime.Decimal | runtime.DecimalJsLike | number | string
   purchasedAt: Date | string
   createdAt?: Date | string
@@ -370,6 +384,7 @@ export type PurchaseHistoryUpdateInput = {
   eventId?: Prisma.StringFieldUpdateOperationsInput | string
   eventCategory?: Prisma.StringFieldUpdateOperationsInput | string
   eventTitle?: Prisma.StringFieldUpdateOperationsInput | string
+  city?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
   amount?: Prisma.DecimalFieldUpdateOperationsInput | runtime.Decimal | runtime.DecimalJsLike | number | string
   purchasedAt?: Prisma.DateTimeFieldUpdateOperationsInput | Date | string
   createdAt?: Prisma.DateTimeFieldUpdateOperationsInput | Date | string
@@ -384,6 +399,7 @@ export type PurchaseHistoryUncheckedUpdateInput = {
   eventId?: Prisma.StringFieldUpdateOperationsInput | string
   eventCategory?: Prisma.StringFieldUpdateOperationsInput | string
   eventTitle?: Prisma.StringFieldUpdateOperationsInput | string
+  city?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
   amount?: Prisma.DecimalFieldUpdateOperationsInput | runtime.Decimal | runtime.DecimalJsLike | number | string
   purchasedAt?: Prisma.DateTimeFieldUpdateOperationsInput | Date | string
   createdAt?: Prisma.DateTimeFieldUpdateOperationsInput | Date | string
@@ -398,6 +414,7 @@ export type PurchaseHistoryCreateManyInput = {
   eventId: string
   eventCategory: string
   eventTitle: string
+  city?: string | null
   amount: runtime.Decimal | runtime.DecimalJsLike | number | string
   purchasedAt: Date | string
   createdAt?: Date | string
@@ -412,6 +429,7 @@ export type PurchaseHistoryUpdateManyMutationInput = {
   eventId?: Prisma.StringFieldUpdateOperationsInput | string
   eventCategory?: Prisma.StringFieldUpdateOperationsInput | string
   eventTitle?: Prisma.StringFieldUpdateOperationsInput | string
+  city?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
   amount?: Prisma.DecimalFieldUpdateOperationsInput | runtime.Decimal | runtime.DecimalJsLike | number | string
   purchasedAt?: Prisma.DateTimeFieldUpdateOperationsInput | Date | string
   createdAt?: Prisma.DateTimeFieldUpdateOperationsInput | Date | string
@@ -426,6 +444,7 @@ export type PurchaseHistoryUncheckedUpdateManyInput = {
   eventId?: Prisma.StringFieldUpdateOperationsInput | string
   eventCategory?: Prisma.StringFieldUpdateOperationsInput | string
   eventTitle?: Prisma.StringFieldUpdateOperationsInput | string
+  city?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
   amount?: Prisma.DecimalFieldUpdateOperationsInput | runtime.Decimal | runtime.DecimalJsLike | number | string
   purchasedAt?: Prisma.DateTimeFieldUpdateOperationsInput | Date | string
   createdAt?: Prisma.DateTimeFieldUpdateOperationsInput | Date | string
@@ -440,6 +459,7 @@ export type PurchaseHistoryCountOrderByAggregateInput = {
   eventId?: Prisma.SortOrder
   eventCategory?: Prisma.SortOrder
   eventTitle?: Prisma.SortOrder
+  city?: Prisma.SortOrder
   amount?: Prisma.SortOrder
   purchasedAt?: Prisma.SortOrder
   createdAt?: Prisma.SortOrder
@@ -458,6 +478,7 @@ export type PurchaseHistoryMaxOrderByAggregateInput = {
   eventId?: Prisma.SortOrder
   eventCategory?: Prisma.SortOrder
   eventTitle?: Prisma.SortOrder
+  city?: Prisma.SortOrder
   amount?: Prisma.SortOrder
   purchasedAt?: Prisma.SortOrder
   createdAt?: Prisma.SortOrder
@@ -472,6 +493,7 @@ export type PurchaseHistoryMinOrderByAggregateInput = {
   eventId?: Prisma.SortOrder
   eventCategory?: Prisma.SortOrder
   eventTitle?: Prisma.SortOrder
+  city?: Prisma.SortOrder
   amount?: Prisma.SortOrder
   purchasedAt?: Prisma.SortOrder
   createdAt?: Prisma.SortOrder
@@ -479,6 +501,10 @@ export type PurchaseHistoryMinOrderByAggregateInput = {
 
 export type PurchaseHistorySumOrderByAggregateInput = {
   amount?: Prisma.SortOrder
+}
+
+export type NullableStringFieldUpdateOperationsInput = {
+  set?: string | null
 }
 
 
@@ -492,6 +518,7 @@ export type PurchaseHistorySelect<ExtArgs extends runtime.Types.Extensions.Inter
   eventId?: boolean
   eventCategory?: boolean
   eventTitle?: boolean
+  city?: boolean
   amount?: boolean
   purchasedAt?: boolean
   createdAt?: boolean
@@ -506,6 +533,7 @@ export type PurchaseHistorySelectCreateManyAndReturn<ExtArgs extends runtime.Typ
   eventId?: boolean
   eventCategory?: boolean
   eventTitle?: boolean
+  city?: boolean
   amount?: boolean
   purchasedAt?: boolean
   createdAt?: boolean
@@ -520,6 +548,7 @@ export type PurchaseHistorySelectUpdateManyAndReturn<ExtArgs extends runtime.Typ
   eventId?: boolean
   eventCategory?: boolean
   eventTitle?: boolean
+  city?: boolean
   amount?: boolean
   purchasedAt?: boolean
   createdAt?: boolean
@@ -534,12 +563,13 @@ export type PurchaseHistorySelectScalar = {
   eventId?: boolean
   eventCategory?: boolean
   eventTitle?: boolean
+  city?: boolean
   amount?: boolean
   purchasedAt?: boolean
   createdAt?: boolean
 }
 
-export type PurchaseHistoryOmit<ExtArgs extends runtime.Types.Extensions.InternalArgs = runtime.Types.Extensions.DefaultArgs> = runtime.Types.Extensions.GetOmit<"id" | "tenantId" | "userId" | "orderId" | "sessionId" | "eventId" | "eventCategory" | "eventTitle" | "amount" | "purchasedAt" | "createdAt", ExtArgs["result"]["purchaseHistory"]>
+export type PurchaseHistoryOmit<ExtArgs extends runtime.Types.Extensions.InternalArgs = runtime.Types.Extensions.DefaultArgs> = runtime.Types.Extensions.GetOmit<"id" | "tenantId" | "userId" | "orderId" | "sessionId" | "eventId" | "eventCategory" | "eventTitle" | "city" | "amount" | "purchasedAt" | "createdAt", ExtArgs["result"]["purchaseHistory"]>
 
 export type $PurchaseHistoryPayload<ExtArgs extends runtime.Types.Extensions.InternalArgs = runtime.Types.Extensions.DefaultArgs> = {
   name: "PurchaseHistory"
@@ -553,6 +583,7 @@ export type $PurchaseHistoryPayload<ExtArgs extends runtime.Types.Extensions.Int
     eventId: string
     eventCategory: string
     eventTitle: string
+    city: string | null
     amount: runtime.Decimal
     purchasedAt: Date
     createdAt: Date
@@ -987,6 +1018,7 @@ export interface PurchaseHistoryFieldRefs {
   readonly eventId: Prisma.FieldRef<"PurchaseHistory", 'String'>
   readonly eventCategory: Prisma.FieldRef<"PurchaseHistory", 'String'>
   readonly eventTitle: Prisma.FieldRef<"PurchaseHistory", 'String'>
+  readonly city: Prisma.FieldRef<"PurchaseHistory", 'String'>
   readonly amount: Prisma.FieldRef<"PurchaseHistory", 'Decimal'>
   readonly purchasedAt: Prisma.FieldRef<"PurchaseHistory", 'DateTime'>
   readonly createdAt: Prisma.FieldRef<"PurchaseHistory", 'DateTime'>

@@ -50,7 +50,7 @@ export class CampaignsController {
   @ResponseMessage('Campaign created and queued for asynchronous delivery')
   @ApiOperation({
     summary:
-      'Start a campaign for a tenant segment (enforces active subscription, maxCampaignsPerMonth in UTC, and non-empty recipient snapshot)',
+      'Start a campaign for a tenant segment (enforces active subscription, maxCampaignsPerMonth in Asia/Tehran, and non-empty recipient snapshot)',
   })
   @ApiCreatedResponse({ description: 'Started campaign in PROCESSING status' })
   @ApiForbiddenResponse({ type: ApiErrorEnvelopeDto })

@@ -1,8 +1,15 @@
 import { jest } from '@jest/globals';
 import { HttpStatus } from '@nestjs/common';
+import { OrderStatus, PaymentStatus } from '../../generated/prisma/client.js';
 import { ERROR_CODES } from '../../src/common/constants/error-codes.js';
 import type { PrismaService } from '../../src/database/prisma.service.js';
 import type { EventManagementClientService } from '../../src/event-management-client/event-management-client.service.js';
+import type { IdentityClientService } from '../../src/identity-client/identity-client.service.js';
+import {
+  buildDashboardAnalyticsFromRows,
+  selectCanonicalPaidOrders,
+} from '../../src/orders/dashboard-analytics.service.js';
+import { DashboardGroupBy } from '../../src/orders/dto/dashboard-analytics.dto.js';
 import { OrdersService } from '../../src/orders/orders.service.js';
 
 const USER_ID = '11111111-1111-4111-8111-111111111111';
@@ -28,6 +35,7 @@ function makeEventClient(overrides: Record<string, unknown> = {}) {
       salesEligible: true,
       venueId: '77777777-7777-4777-8777-777777777777',
       venueName: 'Blue Note',
+      venueCity: 'Tehran',
       timeSlotId: '88888888-8888-4888-8888-888888888888',
       slotDate: '2026-12-31',
       startTime: '20:00',
@@ -35,6 +43,12 @@ function makeEventClient(overrides: Record<string, unknown> = {}) {
       ...overrides,
     })),
   } as unknown as EventManagementClientService;
+}
+
+function makeIdentityClient() {
+  return {
+    batchLookupUsers: jest.fn(async () => new Map<string, string>()),
+  } as unknown as IdentityClientService;
 }
 
 describe('OrdersService', () => {
@@ -65,6 +79,7 @@ describe('OrdersService', () => {
           eventId: EVENT_ID,
           eventTitle: 'Jazz Night',
           eventCategory: 'CONCERT',
+          venueCitySnapshot: 'Tehran',
           totalAmount: 9007199254740993n,
           status: 'PENDING_PAYMENT',
           createdAt: dbNow,
@@ -95,12 +110,17 @@ describe('OrdersService', () => {
       $transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) => cb(tx)),
     } as unknown as PrismaService;
 
-    const order = await new OrdersService(prisma, makeEventClient()).createOrder(USER_ID, {
+    const order = await new OrdersService(
+      prisma,
+      makeEventClient(),
+      makeIdentityClient(),
+    ).createOrder(USER_ID, {
       sessionId: SESSION_ID,
       seatIds: [SEAT_1],
     });
 
     expect(order.totalAmount).toBe('9007199254740993');
+    expect(order.venueCitySnapshot).toBe('Tehran');
     expect(order.expiresAt).toBe(dbExpiresAt.toISOString());
     expect(order.status).toBe('PENDING_PAYMENT');
     expect(tx.sessionSeat.updateMany).toHaveBeenCalledWith({
@@ -119,6 +139,7 @@ describe('OrdersService', () => {
       new OrdersService(
         prismaNoTx,
         makeEventClient({ sessionStatus: 'CANCELLED' }),
+        makeIdentityClient(),
       ).createOrder(USER_ID, { sessionId: SESSION_ID, seatIds: [SEAT_1] }),
     ).rejects.toMatchObject({
       status: HttpStatus.CONFLICT,
@@ -141,7 +162,11 @@ describe('OrdersService', () => {
     } as unknown as PrismaService;
 
     await expect(
-      new OrdersService(prismaClosed, makeEventClient()).createOrder(USER_ID, {
+      new OrdersService(
+        prismaClosed,
+        makeEventClient(),
+        makeIdentityClient(),
+      ).createOrder(USER_ID, {
         sessionId: SESSION_ID,
         seatIds: [SEAT_1],
       }),
@@ -155,6 +180,7 @@ describe('OrdersService', () => {
     const service = new OrdersService(
       {} as unknown as PrismaService,
       makeEventClient({ tenantId: '99999999-9999-4999-8999-999999999999' }),
+      makeIdentityClient(),
     );
     await expect(
       service.getTenantSessionSalesSummary(TENANT_ID, SESSION_ID),
@@ -170,11 +196,125 @@ describe('OrdersService', () => {
       new OrdersService(
         prismaNoTx,
         makeEventClient({ eventPendingOperation: 'CANCEL', salesEligible: false }),
+        makeIdentityClient(),
       ).createOrder(USER_ID, { sessionId: SESSION_ID, seatIds: [SEAT_1] }),
     ).rejects.toMatchObject({
       status: HttpStatus.CONFLICT,
       code: ERROR_CODES.SESSION_NOT_SALEABLE,
     });
     expect(prismaNoTx.$transaction).not.toHaveBeenCalled();
+  });
+});
+
+describe('Dashboard analytics helpers', () => {
+  it('deduplicates retry payments per paid order and uses Payment.paidAt', () => {
+    const orderCreatedAt = new Date('2026-12-30T20:00:00.000Z');
+    const failedAt = new Date('2026-12-30T20:02:00.000Z');
+    const successPaidAt = new Date('2026-12-31T21:00:00.000Z'); // 2027-01-01 00:30 Asia/Tehran
+
+    const canonical = selectCanonicalPaidOrders([
+      {
+        orderId: ORDER_ID,
+        eventId: EVENT_ID,
+        eventTitle: 'Jazz Night',
+        eventCategory: 'CONCERT',
+        sessionId: SESSION_ID,
+        venueCitySnapshot: 'Tehran',
+        totalAmount: 9007199254740993n,
+        seatsCount: 2,
+        orderCreatedAt,
+        payments: [
+          { status: PaymentStatus.FAILED, paidAt: failedAt },
+          { status: PaymentStatus.SUCCESS, paidAt: successPaidAt },
+        ],
+      },
+      {
+        orderId: ORDER_ID,
+        eventId: EVENT_ID,
+        eventTitle: 'Jazz Night',
+        eventCategory: 'CONCERT',
+        sessionId: SESSION_ID,
+        venueCitySnapshot: 'Tehran',
+        totalAmount: 9007199254740993n,
+        seatsCount: 2,
+        orderCreatedAt,
+        payments: [{ status: PaymentStatus.SUCCESS, paidAt: successPaidAt }],
+      },
+    ]);
+
+    expect(canonical).toHaveLength(1);
+    expect(canonical[0].paidAt).toEqual(successPaidAt);
+    expect(canonical[0].totalAmount).toBe(9007199254740993n);
+  });
+
+  it('buckets revenue in Asia/Tehran with Saturday-start weeks, exact BigInt math, zero-sales events, and null city fallback', () => {
+    const eventZero = '99999999-9999-4999-8999-999999999999';
+    const order2 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    // 2026-12-31T21:00:00Z is 2027-01-01 00:30 in Asia/Tehran (Friday) -> Saturday week starts 2026-12-26
+    const tehranFriday = new Date('2026-12-31T21:00:00.000Z');
+    // 2027-01-01T21:00:00Z is 2027-01-02 00:30 in Asia/Tehran (Saturday) -> Saturday week starts 2027-01-02
+    const tehranSaturday = new Date('2027-01-01T21:00:00.000Z');
+
+    const result = buildDashboardAnalyticsFromRows({
+      from: '2027-01-01',
+      to: '2027-01-05',
+      groupBy: DashboardGroupBy.WEEK,
+      canonicalPaidOrders: [
+        {
+          orderId: ORDER_ID,
+          eventId: EVENT_ID,
+          eventTitle: 'Jazz Night',
+          eventCategory: 'CONCERT',
+          sessionId: SESSION_ID,
+          venueCitySnapshot: 'Tehran',
+          totalAmount: 9007199254740993n,
+          seatsCount: 2,
+          paidAt: tehranFriday,
+        },
+        {
+          orderId: order2,
+          eventId: EVENT_ID,
+          eventTitle: 'Jazz Night',
+          eventCategory: 'CONCERT',
+          sessionId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+          venueCitySnapshot: null,
+          totalAmount: 7n,
+          seatsCount: 1,
+          paidAt: tehranSaturday,
+        },
+      ],
+      ordersByStatus: {
+        [OrderStatus.PENDING_PAYMENT]: 0,
+        [OrderStatus.PAID]: 2,
+        [OrderStatus.PAYMENT_FAILED]: 0,
+        [OrderStatus.EXPIRED]: 0,
+      },
+      tenantEvents: [
+        { id: EVENT_ID, title: 'Jazz Night', category: 'CONCERT', status: 'PUBLISHED' },
+        { id: eventZero, title: 'Zero Sales Expo', category: 'EXHIBITION', status: 'PUBLISHED' },
+      ],
+      sessionMetadataMap: new Map(),
+      sessionCapacityRows: [],
+      recentOrders: [],
+    });
+
+    expect(result.timezone).toBe('Asia/Tehran');
+    expect(result.summary.grossRevenue).toBe('9007199254741000');
+    expect(result.summary.paidOrdersCount).toBe(2);
+    expect(result.summary.soldSeatsCount).toBe(3);
+    expect(result.series.map((s) => s.period)).toEqual(['2026-12-26', '2027-01-02']);
+    expect(result.salesByCity).toEqual([
+      { city: 'Tehran', revenue: '9007199254740993', ordersCount: 1, seatsSold: 2 },
+      { city: null, revenue: '7', ordersCount: 1, seatsSold: 1 },
+    ]);
+    expect(result.eventPerformance.find((e) => e.eventId === eventZero)).toEqual({
+      eventId: eventZero,
+      eventTitle: 'Zero Sales Expo',
+      eventCategory: 'EXHIBITION',
+      eventStatus: 'PUBLISHED',
+      revenue: '0',
+      ordersCount: 0,
+      seatsSold: 0,
+    });
   });
 });

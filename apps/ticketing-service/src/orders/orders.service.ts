@@ -15,6 +15,7 @@ import {
 } from '../common/utils/money.util.js';
 import { PrismaService } from '../database/prisma.service.js';
 import { EventManagementClientService } from '../event-management-client/event-management-client.service.js';
+import { IdentityClientService } from '../identity-client/identity-client.service.js';
 import { expirePendingOrdersTx } from '../session-seats/session-seats.service.js';
 import type { CreateOrderDto, OrderListQueryDto } from './dto/order.dto.js';
 
@@ -62,6 +63,7 @@ export function serializeOrder(order: OrderWithDetails) {
     eventId: order.eventId,
     eventTitle: order.eventTitle,
     eventCategory: order.eventCategory,
+    venueCitySnapshot: order.venueCitySnapshot ?? null,
     totalAmount: formatBigInt(order.totalAmount),
     status: order.status,
     createdAt: order.createdAt.toISOString(),
@@ -93,6 +95,7 @@ export class OrdersService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly eventManagementClient: EventManagementClientService,
+    private readonly identityClient: IdentityClientService,
   ) {}
 
   async createOrder(userId: string, dto: CreateOrderDto) {
@@ -100,12 +103,16 @@ export class OrdersService {
       dto.sessionId,
     );
 
+    const salesStarted =
+      !context.salesStartAt || Date.parse(context.salesStartAt) <= Date.now();
+
     if (
       context.eventStatus !== 'PUBLISHED' ||
       context.sessionStatus !== 'SCHEDULED' ||
       context.eventPendingOperation !== null ||
       context.sessionPendingOperation !== null ||
-      context.salesEligible === false
+      context.salesEligible === false ||
+      !salesStarted
     ) {
       throw new AppException(
         ERROR_CODES.SESSION_NOT_SALEABLE,
@@ -219,6 +226,7 @@ export class OrdersService {
           eventId: context.eventId,
           eventTitle: context.eventTitle,
           eventCategory: context.eventCategory,
+          venueCitySnapshot: context.venueCity ?? null,
           totalAmount,
           status: OrderStatus.PENDING_PAYMENT,
           createdAt: dbNow,
@@ -321,7 +329,9 @@ export class OrdersService {
   async listTenantOrders(
     tenantId: string,
     query: OrderListQueryDto,
-  ): Promise<PaginatedResult<ReturnType<typeof serializeOrder>>> {
+  ): Promise<
+    PaginatedResult<ReturnType<typeof serializeOrder> & { buyerFullName: string | null }>
+  > {
     const page = query.page ?? 1;
     const limit = query.limit ?? 20;
     const skip = (page - 1) * limit;
@@ -329,6 +339,9 @@ export class OrdersService {
     const where: Prisma.OrderWhereInput = {
       tenantId,
       ...(query.status ? { status: query.status } : {}),
+      ...(query.eventId ? { eventId: query.eventId } : {}),
+      ...(query.sessionId ? { sessionId: query.sessionId } : {}),
+      ...(query.city ? { venueCitySnapshot: query.city } : {}),
     };
 
     const [orders, total] = await this.prisma.$transaction([
@@ -342,12 +355,43 @@ export class OrdersService {
       this.prisma.order.count({ where }),
     ]);
 
+    const nameMap = await this.identityClient.batchLookupUsers(
+      orders.map((order) => order.userId),
+    );
+
     return {
-      items: orders.map(serializeOrder),
+      items: orders.map((order) => ({
+        ...serializeOrder(order),
+        buyerFullName: nameMap.get(order.userId) ?? null,
+      })),
       total,
       page,
       limit,
       totalPages: Math.max(1, Math.ceil(total / limit)),
+    };
+  }
+
+  async getTenantOrderDetail(tenantId: string, orderId: string) {
+    const order = await this.prisma.order.findFirst({
+      where: {
+        id: orderId,
+        tenantId,
+      },
+      include: ORDER_DETAIL_INCLUDE,
+    });
+
+    if (!order) {
+      throw new AppException(
+        ERROR_CODES.ORDER_NOT_FOUND,
+        'Order was not found for this tenant',
+        HttpStatus.NOT_FOUND,
+      );
+    }
+
+    const nameMap = await this.identityClient.batchLookupUsers([order.userId]);
+    return {
+      ...serializeOrder(order),
+      buyerFullName: nameMap.get(order.userId) ?? null,
     };
   }
 

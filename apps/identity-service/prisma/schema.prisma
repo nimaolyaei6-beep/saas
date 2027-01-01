@@ -103,7 +103,10 @@ model Subscription {
   status          SubscriptionStatus
   startsAt        DateTime           @map("starts_at") @db.Timestamptz(6)
   endsAt          DateTime           @map("ends_at") @db.Timestamptz(6)
-  priceAtPurchase Decimal            @map("price_at_purchase") @db.Decimal(14, 2)
+  priceAtPurchase                Decimal            @map("price_at_purchase") @db.Decimal(14, 2)
+  planNameAtPurchase             String             @map("plan_name_at_purchase") @db.VarChar(100)
+  maxActiveEventsAtPurchase      Int                @map("max_active_events_at_purchase")
+  maxCampaignsPerMonthAtPurchase Int                @map("max_campaigns_per_month_at_purchase")
 
   tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Restrict, onUpdate: Cascade)
   plan   Plan   @relation(fields: [planId], references: [id], onDelete: Restrict, onUpdate: Cascade)

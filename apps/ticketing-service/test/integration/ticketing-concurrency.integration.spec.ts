@@ -4,6 +4,7 @@ import type { ConfigService } from '@nestjs/config';
 import type { AppEnvConfig } from '../../src/config/env.validation.js';
 import type { PrismaService } from '../../src/database/prisma.service.js';
 import type { EventManagementClientService } from '../../src/event-management-client/event-management-client.service.js';
+import type { IdentityClientService } from '../../src/identity-client/identity-client.service.js';
 import { OrdersService } from '../../src/orders/orders.service.js';
 import { MockPaymentProvider } from '../../src/payments/payment-provider.interface.js';
 import { PaymentsService } from '../../src/payments/payments.service.js';
@@ -62,8 +63,12 @@ describeIfDb('Ticketing PostgreSQL concurrency & integrity (DB integration, mock
     })),
   } as unknown as EventManagementClientService;
 
+  const identityClient = {
+    batchLookupUsers: jest.fn(async () => new Map<string, string>()),
+  } as unknown as IdentityClientService;
+
   const sessionSeatsService = new SessionSeatsService(prismaService, eventClient);
-  const ordersService = new OrdersService(prismaService, eventClient);
+  const ordersService = new OrdersService(prismaService, eventClient, identityClient);
   const publisher = new OrderPaidPublisherService(
     prismaService,
     { get: () => 'amqp://invalid:invalid@127.0.0.1:1' } as unknown as ConfigService<

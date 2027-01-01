@@ -29,6 +29,7 @@ export const orderPaidDataSchema = z
     eventCategory: z.string().min(1).max(100),
     amount: nonNegativeBigIntStringSchema,
     paidAt: isoUtcTimestampSchema,
+    venueCity: z.string().trim().min(1).max(100).nullable().optional(),
   })
   .strict();
 

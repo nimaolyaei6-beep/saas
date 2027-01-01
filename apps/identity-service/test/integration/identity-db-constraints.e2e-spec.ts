@@ -151,18 +151,36 @@ describe('PostgreSQL Physical Schema & Constraints (Real DB Integration)', () =>
 
     await expect(
       pool.query(
-        `INSERT INTO subscriptions (id, tenant_id, plan_id, status, starts_at, ends_at, price_at_purchase)
-         VALUES ($1, $2, $3, 'ACTIVE', $4, $5, 100.00)`,
-        [randomUUID(), tenant.id, plan.id, now, earlier],
+        `INSERT INTO subscriptions (id, tenant_id, plan_id, status, starts_at, ends_at, price_at_purchase, plan_name_at_purchase, max_active_events_at_purchase, max_campaigns_per_month_at_purchase)
+         VALUES ($1, $2, $3, 'ACTIVE', $4, $5, 100.00, $6, $7, $8)`,
+        [
+          randomUUID(),
+          tenant.id,
+          plan.id,
+          now,
+          earlier,
+          plan.name,
+          plan.maxActiveEvents,
+          plan.maxCampaignsPerMonth,
+        ],
       ),
     ).rejects.toThrow(/subscriptions_valid_period/);
 
     const later = new Date(now.getTime() + 86_400_000);
     await expect(
       pool.query(
-        `INSERT INTO subscriptions (id, tenant_id, plan_id, status, starts_at, ends_at, price_at_purchase)
-         VALUES ($1, $2, $3, 'ACTIVE', $4, $5, -5.00)`,
-        [randomUUID(), tenant.id, plan.id, now, later],
+        `INSERT INTO subscriptions (id, tenant_id, plan_id, status, starts_at, ends_at, price_at_purchase, plan_name_at_purchase, max_active_events_at_purchase, max_campaigns_per_month_at_purchase)
+         VALUES ($1, $2, $3, 'ACTIVE', $4, $5, -5.00, $6, $7, $8)`,
+        [
+          randomUUID(),
+          tenant.id,
+          plan.id,
+          now,
+          later,
+          plan.name,
+          plan.maxActiveEvents,
+          plan.maxCampaignsPerMonth,
+        ],
       ),
     ).rejects.toThrow(/subscriptions_price_nonnegative/);
 
@@ -175,6 +193,9 @@ describe('PostgreSQL Physical Schema & Constraints (Real DB Integration)', () =>
         startsAt: new Date(now.getTime() - 2 * 86_400_000),
         endsAt: new Date(now.getTime() - 86_400_000),
         priceAtPurchase: '90.00',
+        planNameAtPurchase: plan.name,
+        maxActiveEventsAtPurchase: plan.maxActiveEvents,
+        maxCampaignsPerMonthAtPurchase: plan.maxCampaignsPerMonth,
       },
     });
     await prisma.subscription.create({
@@ -185,6 +206,9 @@ describe('PostgreSQL Physical Schema & Constraints (Real DB Integration)', () =>
         startsAt: new Date(now.getTime() - 4 * 86_400_000),
         endsAt: new Date(now.getTime() - 3 * 86_400_000),
         priceAtPurchase: '80.00',
+        planNameAtPurchase: plan.name,
+        maxActiveEventsAtPurchase: plan.maxActiveEvents,
+        maxCampaignsPerMonthAtPurchase: plan.maxCampaignsPerMonth,
       },
     });
     await prisma.subscription.create({
@@ -195,6 +219,9 @@ describe('PostgreSQL Physical Schema & Constraints (Real DB Integration)', () =>
         startsAt: now,
         endsAt: later,
         priceAtPurchase: '100.00',
+        planNameAtPurchase: plan.name,
+        maxActiveEventsAtPurchase: plan.maxActiveEvents,
+        maxCampaignsPerMonthAtPurchase: plan.maxCampaignsPerMonth,
       },
     });
     await expect(
@@ -206,6 +233,9 @@ describe('PostgreSQL Physical Schema & Constraints (Real DB Integration)', () =>
           startsAt: now,
           endsAt: later,
           priceAtPurchase: '100.00',
+          planNameAtPurchase: plan.name,
+          maxActiveEventsAtPurchase: plan.maxActiveEvents,
+          maxCampaignsPerMonthAtPurchase: plan.maxCampaignsPerMonth,
         },
       }),
     ).rejects.toThrow();

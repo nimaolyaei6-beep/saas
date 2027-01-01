@@ -88,9 +88,7 @@ export class TimeSlotsService {
 
     try {
       return await this.prisma.$transaction(async (tx) => {
-        if (isActive) {
-          await this.assertNoActiveOverlap(tx, startSec, endSec);
-        }
+        await this.assertNoOverlap(tx, startSec, endSec);
 
         const created = await tx.timeSlot.create({
           data: { startsAt, endsAt, isActive },
@@ -98,10 +96,13 @@ export class TimeSlotsService {
         return mapTimeSlot(created);
       });
     } catch (error) {
-      if (isExclusionConstraintError(error, 'time_slots_no_active_overlap_excl')) {
+      if (
+        isExclusionConstraintError(error, 'time_slots_no_overlap_excl') ||
+        isExclusionConstraintError(error, 'time_slots_no_active_overlap_excl')
+      ) {
         throw new AppException(
           ERROR_CODES.TIME_SLOT_OVERLAP,
-          'Active time slot overlaps with an existing active time slot',
+          'Time slot overlaps with an existing time slot',
           HttpStatus.CONFLICT,
         );
       }
@@ -172,9 +173,8 @@ export class TimeSlotsService {
           }
         }
 
-        const nextActive = dto.isActive ?? existing.isActive;
-        if (nextActive) {
-          await this.assertNoActiveOverlap(tx, nextStartSec, nextEndSec, timeSlotId);
+        if (timesChanged) {
+          await this.assertNoOverlap(tx, nextStartSec, nextEndSec, timeSlotId);
         }
 
         const updated = await tx.timeSlot.update({
@@ -193,10 +193,13 @@ export class TimeSlotsService {
         return mapTimeSlot(updated);
       });
     } catch (error) {
-      if (isExclusionConstraintError(error, 'time_slots_no_active_overlap_excl')) {
+      if (
+        isExclusionConstraintError(error, 'time_slots_no_overlap_excl') ||
+        isExclusionConstraintError(error, 'time_slots_no_active_overlap_excl')
+      ) {
         throw new AppException(
           ERROR_CODES.TIME_SLOT_OVERLAP,
-          'Active time slot overlaps with an existing active time slot',
+          'Time slot overlaps with an existing time slot',
           HttpStatus.CONFLICT,
         );
       }
@@ -285,27 +288,24 @@ export class TimeSlotsService {
     };
   }
 
-  private async assertNoActiveOverlap(
+  private async assertNoOverlap(
     tx: Prisma.TransactionClient,
     startSec: number,
     endSec: number,
     excludeId?: string,
   ): Promise<void> {
-    const activeSlots = await tx.timeSlot.findMany({
-      where: {
-        isActive: true,
-        ...(excludeId ? { id: { not: excludeId } } : {}),
-      },
+    const existingSlots = await tx.timeSlot.findMany({
+      where: excludeId ? { id: { not: excludeId } } : {},
       select: { id: true, startsAt: true, endsAt: true },
     });
 
-    for (const slot of activeSlots) {
+    for (const slot of existingSlots) {
       const otherStart = prismaTimeToSeconds(slot.startsAt);
       const otherEnd = prismaTimeToSeconds(slot.endsAt);
       if (doTimeRangesOverlap(startSec, endSec, otherStart, otherEnd)) {
         throw new AppException(
           ERROR_CODES.TIME_SLOT_OVERLAP,
-          `Time slot overlaps existing active slot ${formatTimeToHHMM(slot.startsAt)}-${formatTimeToHHMM(slot.endsAt)}`,
+          `Time slot overlaps existing slot ${formatTimeToHHMM(slot.startsAt)}-${formatTimeToHHMM(slot.endsAt)}`,
           HttpStatus.CONFLICT,
         );
       }

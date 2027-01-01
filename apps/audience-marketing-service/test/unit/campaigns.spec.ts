@@ -8,6 +8,7 @@ import {
   computeCampaignAggregateStatus,
 } from '../../src/campaigns/campaigns.service.js';
 import { CreateCampaignDto } from '../../src/campaigns/dto/campaign.dto.js';
+import { getTehranMonthBounds } from '../../src/common/utils/money.util.js';
 
 const TENANT_A = '11111111-1111-4111-8111-111111111111';
 const SEGMENT_1 = '22222222-2222-4222-8222-222222222222';
@@ -30,6 +31,12 @@ function activeTenantContext(overrides: Partial<VerifiedTenantContext> = {}): Ve
     maxActiveEvents: 10,
     maxCampaignsPerMonth: 2,
     ...overrides,
+  };
+}
+
+function makeIdentityClient() {
+  return {
+    batchLookupUsers: jest.fn(async () => new Map<string, string>()),
   };
 }
 
@@ -75,7 +82,12 @@ describe('CampaignsService', () => {
 
   it('rejects whitespace-only campaign title or message defensively at service layer', async () => {
     const prisma = { $transaction: jest.fn() };
-    const service = new CampaignsService(prisma as never, {} as never, {} as never);
+    const service = new CampaignsService(
+      prisma as never,
+      {} as never,
+      {} as never,
+      makeIdentityClient() as never,
+    );
 
     await expect(
       service.createCampaign(activeTenantContext(), {
@@ -105,7 +117,12 @@ describe('CampaignsService', () => {
       snapshotCampaignRecipientsTx: jest.fn(),
     };
     const outbox = { publishPendingBatch: jest.fn(async () => ({ claimed: 0, published: 0, failed: 0 })) };
-    const service = new CampaignsService(prisma as never, segments as never, outbox as never);
+    const service = new CampaignsService(
+      prisma as never,
+      segments as never,
+      outbox as never,
+      makeIdentityClient() as never,
+    );
 
     await expect(
       service.createCampaign(
@@ -121,7 +138,7 @@ describe('CampaignsService', () => {
 
     const tx = {
       $queryRaw: jest.fn(async () => [{ locked: '' }]),
-      segment: { findFirst: jest.fn(async () => ({ id: SEGMENT_1, rulesJson: {} })) },
+      segment: { findFirst: jest.fn(async () => ({ id: SEGMENT_1, name: 'VIP', rulesJson: {} })) },
       campaign: { count: jest.fn(async () => 0), create: jest.fn() },
     };
     const zeroQuotaPrisma = {
@@ -135,6 +152,7 @@ describe('CampaignsService', () => {
       zeroQuotaPrisma as never,
       zeroSegments as never,
       outbox as never,
+      makeIdentityClient() as never,
     );
 
     await expect(
@@ -156,7 +174,7 @@ describe('CampaignsService', () => {
   it('rejects empty-recipient campaigns without creating campaign or consuming quota', async () => {
     const tx = {
       $queryRaw: jest.fn(async () => [{ locked: '' }]),
-      segment: { findFirst: jest.fn(async () => ({ id: SEGMENT_1, rulesJson: {} })) },
+      segment: { findFirst: jest.fn(async () => ({ id: SEGMENT_1, name: 'VIP', rulesJson: {} })) },
       campaign: { count: jest.fn(async () => 0), create: jest.fn() },
     };
     const prisma = {
@@ -167,7 +185,12 @@ describe('CampaignsService', () => {
       snapshotCampaignRecipientsTx: jest.fn(),
     };
     const outbox = { publishPendingBatch: jest.fn(async () => ({ claimed: 0, published: 0, failed: 0 })) };
-    const service = new CampaignsService(prisma as never, segments as never, outbox as never);
+    const service = new CampaignsService(
+      prisma as never,
+      segments as never,
+      outbox as never,
+      makeIdentityClient() as never,
+    );
 
     await expect(
       service.createCampaign(activeTenantContext(), {
@@ -190,7 +213,7 @@ describe('CampaignsService', () => {
         events.push('lock');
         return [{ locked: '' }];
       }),
-      segment: { findFirst: jest.fn(async () => ({ id: SEGMENT_1, rulesJson: {} })) },
+      segment: { findFirst: jest.fn(async () => ({ id: SEGMENT_1, name: 'VIP', rulesJson: {} })) },
       campaign: {
         count: jest.fn(async () => 1),
         create: jest.fn(async ({ data }: { data: Record<string, unknown> }) => {
@@ -225,7 +248,12 @@ describe('CampaignsService', () => {
         return { claimed: 0, published: 0, failed: 0 };
       }),
     };
-    const service = new CampaignsService(prisma as never, segments as never, outbox as never);
+    const service = new CampaignsService(
+      prisma as never,
+      segments as never,
+      outbox as never,
+      makeIdentityClient() as never,
+    );
 
     const created = await service.createCampaign(
       activeTenantContext({ maxCampaignsPerMonth: 2 }),
@@ -253,7 +281,7 @@ describe('CampaignsService', () => {
   it('aborts transaction and skips outbox nudge if snapshot inserts zero recipients', async () => {
     const tx = {
       $queryRaw: jest.fn(async () => [{ locked: '' }]),
-      segment: { findFirst: jest.fn(async () => ({ id: SEGMENT_1, rulesJson: {} })) },
+      segment: { findFirst: jest.fn(async () => ({ id: SEGMENT_1, name: 'VIP', rulesJson: {} })) },
       campaign: {
         count: jest.fn(async () => 0),
         create: jest.fn(async ({ data }: { data: Record<string, unknown> }) => ({
@@ -270,7 +298,12 @@ describe('CampaignsService', () => {
       snapshotCampaignRecipientsTx: jest.fn(async () => 0),
     };
     const outbox = { publishPendingBatch: jest.fn() };
-    const service = new CampaignsService(prisma as never, segments as never, outbox as never);
+    const service = new CampaignsService(
+      prisma as never,
+      segments as never,
+      outbox as never,
+      makeIdentityClient() as never,
+    );
 
     await expect(
       service.createCampaign(activeTenantContext(), {
@@ -339,7 +372,12 @@ describe('CampaignsService', () => {
     const prisma = {
       $transaction: jest.fn(async (fn: (client: typeof tx) => Promise<unknown>) => fn(tx)),
     };
-    const service = new CampaignsService(prisma as never, {} as never, {} as never);
+    const service = new CampaignsService(
+      prisma as never,
+      {} as never,
+      {} as never,
+      makeIdentityClient() as never,
+    );
 
     const wrongTenant = await service.applyDeliveryResult({
       tenantId: '99999999-9999-4999-8999-999999999999',
@@ -386,5 +424,13 @@ describe('CampaignsService', () => {
     expect(conflicting.kind).toBe('ALREADY_FINALIZED');
     expect(recipients.get(USER_1)?.status).toBe('SUCCESS');
     expect(campaignState.status).toBe('COMPLETED');
+  });
+
+  it('computes monthly campaign quota bounds in Asia/Tehran', () => {
+    // 2026-12-31T21:00:00Z is 2027-01-01T00:30:00+03:30 in Asia/Tehran
+    const bounds = getTehranMonthBounds(new Date('2026-12-31T21:00:00Z'));
+    expect(bounds.monthKey).toBe('2027-01');
+    expect(bounds.monthStart.toISOString()).toBe('2026-12-31T20:30:00.000Z');
+    expect(bounds.nextMonthStart.toISOString()).toBe('2027-01-31T20:30:00.000Z');
   });
 });

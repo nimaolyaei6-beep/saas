@@ -9,6 +9,7 @@ export interface AppEnvConfig {
   SERVICE_HTTP_TIMEOUT_MS: number;
   CORS_ORIGINS: string[];
   SWAGGER_ENABLED: boolean;
+  EVENT_POSTERS_DIR: string;
 }
 
 const WEAK_PLACEHOLDER_PATTERNS = [
@@ -237,6 +238,11 @@ export function validateEnv(rawEnv: Record<string, unknown>): AppEnvConfig {
     'SWAGGER_ENABLED',
   );
 
+  const eventPostersDir =
+    typeof rawEnv.EVENT_POSTERS_DIR === 'string' && rawEnv.EVENT_POSTERS_DIR.trim().length > 0
+      ? rawEnv.EVENT_POSTERS_DIR.trim()
+      : '/app/storage/event-posters';
+
   if (errors.length > 0) {
     throw new Error(`Invalid environment configuration:\n- ${errors.join('\n- ')}`);
   }
@@ -252,5 +258,6 @@ export function validateEnv(rawEnv: Record<string, unknown>): AppEnvConfig {
     SERVICE_HTTP_TIMEOUT_MS: serviceHttpTimeoutMs,
     CORS_ORIGINS: corsOrigins,
     SWAGGER_ENABLED: swaggerEnabled,
+    EVENT_POSTERS_DIR: eventPostersDir,
   };
 }

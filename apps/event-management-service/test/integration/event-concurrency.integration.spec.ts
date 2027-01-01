@@ -6,6 +6,7 @@ import { isExclusionConstraintError } from '../../src/common/utils/prisma-error.
 import { timeStringToPrismaDate } from '../../src/common/utils/time-format.util.js';
 import type { PrismaService } from '../../src/database/prisma.service.js';
 import { EventsService } from '../../src/events/events.service.js';
+import type { PosterStorageService } from '../../src/events/poster-storage.service.js';
 import { SessionsService } from '../../src/sessions/sessions.service.js';
 import type { TicketingClientService } from '../../src/ticketing-client/ticketing-client.service.js';
 import { TimeSlotsService } from '../../src/time-slots/time-slots.service.js';
@@ -59,9 +60,36 @@ describe('Event Management PostgreSQL concurrency & constraints (DB integration,
       failedPendingPayments: 0,
       batchCount: 1,
     }),
+    inspectSessionInventory: async (sessionId: string) => ({
+      sessionId,
+      totalSeats: 1,
+      soldSeats: 0,
+      activeReservedSeats: 0,
+      availableSeats: 1,
+    }),
+    inspectSessionsInventoryBatch: async (sessionIds: readonly string[]) => ({
+      sessions: sessionIds.map((sessionId) => ({
+        sessionId,
+        totalSeats: 1,
+        soldSeats: 0,
+        activeReservedSeats: 0,
+        availableSeats: 1,
+      })),
+    }),
     retireSessionInventory: async () => undefined,
   } as unknown as TicketingClientService;
-  const eventsService = new EventsService(prismaService, ticketingClient);
+  const posterStorage = {
+    savePoster: async () => ({
+      posterKey: '00000000-0000-4000-8000-000000000001.png',
+      contentType: 'image/png',
+      posterUrl: '/api/v1/public/events/posters/00000000-0000-4000-8000-000000000001.png',
+    }),
+    readPoster: async () => ({ buffer: Buffer.alloc(0), contentType: 'image/png' }),
+    deletePoster: async () => undefined,
+    buildPublicPosterUrl: (key: string | null | undefined) =>
+      key ? `/api/v1/public/events/posters/${key}` : null,
+  } as unknown as PosterStorageService;
+  const eventsService = new EventsService(prismaService, ticketingClient, posterStorage);
   const sessionsService = new SessionsService(prismaService, ticketingClient);
   const venuesService = new VenuesService(prismaService);
   const timeSlotsService = new TimeSlotsService(prismaService);

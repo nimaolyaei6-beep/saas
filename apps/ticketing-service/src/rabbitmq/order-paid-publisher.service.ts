@@ -61,6 +61,7 @@ interface PendingPaymentOutboxRow {
   event_id: string;
   event_title: string;
   event_category: string;
+  venue_city_snapshot: string | null;
   amount: bigint | string;
   paid_at: Date;
   order_paid_message_id: string;
@@ -357,6 +358,7 @@ export class OrderPaidPublisherService implements OnModuleDestroy {
         eventId: row.event_id,
         eventTitle: row.event_title,
         eventCategory: row.event_category,
+        venueCity: row.venue_city_snapshot ?? null,
         amount: formatBigInt(amountBigInt),
         paidAt: paidAtIso,
       },
@@ -508,6 +510,7 @@ export class OrderPaidPublisherService implements OnModuleDestroy {
             o.event_id,
             o.event_title,
             o.event_category,
+            o.venue_city_snapshot,
             p.amount,
             p.paid_at,
             p.order_paid_message_id,

@@ -19,6 +19,7 @@ import {
   isCheckConstraintError,
   isUniqueConstraintError,
 } from '../common/utils/prisma-error.util.js';
+import { isDateBeforeTodayInTehran } from '../common/utils/business-time.util.js';
 import {
   dateStringToPrismaDate,
   formatDateOnly,
@@ -185,6 +186,7 @@ export class SessionsService {
             title: true,
             category: true,
             status: true,
+            salesStartAt: true,
             pendingOperation: true,
           },
         },
@@ -192,6 +194,7 @@ export class SessionsService {
           select: {
             id: true,
             name: true,
+            city: true,
           },
         },
         timeSlot: {
@@ -232,12 +235,57 @@ export class SessionsService {
       eventPendingOperation,
       sessionPendingOperation,
       salesEligible,
+      salesStartAt: session.event.salesStartAt?.toISOString() ?? null,
       venueId: session.venue.id,
       venueName: session.venue.name,
+      venueCity: session.venue.city,
       timeSlotId: session.timeSlot.id,
       slotDate: formatDateOnly(session.sessionDate),
       startTime: formatTimeToHHMM(session.timeSlot.startsAt),
       endTime: formatTimeToHHMM(session.timeSlot.endsAt),
+    };
+  }
+
+  async getBatchSessionMetadata(sessionIds: readonly string[]) {
+    const uniqueIds = [...new Set(sessionIds)];
+    if (uniqueIds.length === 0) {
+      return { sessions: [] };
+    }
+    const sessions = await this.prisma.session.findMany({
+      where: { id: { in: uniqueIds } },
+      include: {
+        event: {
+          select: {
+            id: true,
+            tenantId: true,
+            title: true,
+            category: true,
+            status: true,
+            salesStartAt: true,
+          },
+        },
+        venue: { select: { id: true, name: true, city: true } },
+        timeSlot: { select: { id: true, startsAt: true, endsAt: true } },
+      },
+    });
+    return {
+      sessions: sessions.map((session) => ({
+        sessionId: session.id,
+        eventId: session.event.id,
+        tenantId: session.event.tenantId,
+        eventTitle: session.event.title,
+        eventCategory: session.event.category,
+        eventStatus: session.event.status,
+        sessionStatus: session.status,
+        salesStartAt: session.event.salesStartAt?.toISOString() ?? null,
+        venueId: session.venue.id,
+        venueName: session.venue.name,
+        venueCity: session.venue.city,
+        timeSlotId: session.timeSlot.id,
+        slotDate: formatDateOnly(session.sessionDate),
+        startTime: formatTimeToHHMM(session.timeSlot.startsAt),
+        endTime: formatTimeToHHMM(session.timeSlot.endsAt),
+      })),
     };
   }
 
@@ -294,6 +342,13 @@ export class SessionsService {
     eventId: string,
     dto: CreateSessionDto,
   ): Promise<SessionResponse> {
+    if (isDateBeforeTodayInTehran(dto.sessionDate)) {
+      throw new AppException(
+        ERROR_CODES.VALIDATION_ERROR,
+        'Session date must not be in the past (Asia/Tehran)',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
     const sessionDate = dateStringToPrismaDate(dto.sessionDate);
     const ticketPrice = parseNonNegativeBigInt(dto.ticketPrice);
     const sessionId = randomUUID();
@@ -414,6 +469,13 @@ export class SessionsService {
     sessionId: string,
     dto: UpdateSessionDto,
   ): Promise<SessionResponse> {
+    if (dto.sessionDate !== undefined && isDateBeforeTodayInTehran(dto.sessionDate)) {
+      throw new AppException(
+        ERROR_CODES.VALIDATION_ERROR,
+        'Session date must not be in the past (Asia/Tehran)',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
     const parsedDate =
       dto.sessionDate !== undefined ? dateStringToPrismaDate(dto.sessionDate) : undefined;
     const parsedPrice =
@@ -966,6 +1028,27 @@ export class SessionsService {
 
     const heartbeat = this.startSessionLeaseHeartbeat(sessionId, claimToken, targetOp);
     try {
+      if (targetStatus === 'CANCELLED') {
+        const inventory = await this.ticketingClient.inspectSessionInventory(sessionId);
+        if (heartbeat.isOwnershipLost()) {
+          throw new AppException(
+            ERROR_CODES.LIFECYCLE_OPERATION_PENDING,
+            `Session "${targetOp}" lease ownership was lost while inspecting ticket activity`,
+            HttpStatus.CONFLICT,
+          );
+        }
+        if (inventory.soldSeats > 0 || inventory.activeReservedSeats > 0) {
+          await heartbeat.stop();
+          await this.clearSessionPendingClaim(sessionId, targetOp, claimToken);
+          throw new AppException(
+            ERROR_CODES.SESSION_HAS_TICKET_ACTIVITY,
+            'Cannot cancel session because it has sold tickets or active reservations',
+            HttpStatus.CONFLICT,
+            inventory,
+          );
+        }
+      }
+
       await this.ticketingClient.closeSessionSales(
         [{ sessionId, seats: seatsSnapshot }],
         closeReason,
@@ -982,7 +1065,11 @@ export class SessionsService {
       await heartbeat.stop();
       if (
         !heartbeat.isOwnershipLost() &&
-        !(error instanceof AppException && error.code === ERROR_CODES.LIFECYCLE_OPERATION_PENDING)
+        !(
+          error instanceof AppException &&
+          (error.code === ERROR_CODES.LIFECYCLE_OPERATION_PENDING ||
+            error.code === ERROR_CODES.SESSION_HAS_TICKET_ACTIVITY)
+        )
       ) {
         await this.recordSessionPendingFailure(sessionId, targetOp, claimToken, error);
       }
@@ -1100,6 +1187,42 @@ export class SessionsService {
       });
     } catch {
       // Best-effort durable error recording; original error still surfaces.
+    }
+  }
+
+  private async clearSessionPendingClaim(
+    sessionId: string,
+    expectedOp: SessionPendingOperation,
+    claimToken: string,
+  ): Promise<void> {
+    try {
+      await this.prisma.$transaction(async (tx) => {
+        const locked = await tx.$queryRaw<
+          Array<{
+            pending_operation: string | null;
+            pending_operation_claim_token: string | null;
+          }>
+        >`
+          SELECT pending_operation, pending_operation_claim_token
+          FROM sessions
+          WHERE id = ${sessionId}::uuid
+          FOR UPDATE
+        `;
+        const row = locked[0];
+        if (
+          !row ||
+          row.pending_operation !== expectedOp ||
+          row.pending_operation_claim_token !== claimToken
+        ) {
+          return;
+        }
+        await tx.session.update({
+          where: { id: sessionId },
+          data: clearSessionPendingData(),
+        });
+      });
+    } catch {
+      // Best-effort cleanup; original conflict error still surfaces.
     }
   }
 

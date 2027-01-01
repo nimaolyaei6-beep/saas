@@ -42,6 +42,7 @@ export type OrderMinAggregateOutputType = {
   eventId: string | null
   eventTitle: string | null
   eventCategory: string | null
+  venueCitySnapshot: string | null
   totalAmount: bigint | null
   status: $Enums.OrderStatus | null
   createdAt: Date | null
@@ -57,6 +58,7 @@ export type OrderMaxAggregateOutputType = {
   eventId: string | null
   eventTitle: string | null
   eventCategory: string | null
+  venueCitySnapshot: string | null
   totalAmount: bigint | null
   status: $Enums.OrderStatus | null
   createdAt: Date | null
@@ -72,6 +74,7 @@ export type OrderCountAggregateOutputType = {
   eventId: number
   eventTitle: number
   eventCategory: number
+  venueCitySnapshot: number
   totalAmount: number
   status: number
   createdAt: number
@@ -97,6 +100,7 @@ export type OrderMinAggregateInputType = {
   eventId?: true
   eventTitle?: true
   eventCategory?: true
+  venueCitySnapshot?: true
   totalAmount?: true
   status?: true
   createdAt?: true
@@ -112,6 +116,7 @@ export type OrderMaxAggregateInputType = {
   eventId?: true
   eventTitle?: true
   eventCategory?: true
+  venueCitySnapshot?: true
   totalAmount?: true
   status?: true
   createdAt?: true
@@ -127,6 +132,7 @@ export type OrderCountAggregateInputType = {
   eventId?: true
   eventTitle?: true
   eventCategory?: true
+  venueCitySnapshot?: true
   totalAmount?: true
   status?: true
   createdAt?: true
@@ -229,6 +235,7 @@ export type OrderGroupByOutputType = {
   eventId: string
   eventTitle: string
   eventCategory: string
+  venueCitySnapshot: string | null
   totalAmount: bigint
   status: $Enums.OrderStatus
   createdAt: Date
@@ -267,6 +274,7 @@ export type OrderWhereInput = {
   eventId?: Prisma.UuidFilter<"Order"> | string
   eventTitle?: Prisma.StringFilter<"Order"> | string
   eventCategory?: Prisma.StringFilter<"Order"> | string
+  venueCitySnapshot?: Prisma.StringNullableFilter<"Order"> | string | null
   totalAmount?: Prisma.BigIntFilter<"Order"> | bigint | number
   status?: Prisma.EnumOrderStatusFilter<"Order"> | $Enums.OrderStatus
   createdAt?: Prisma.DateTimeFilter<"Order"> | Date | string
@@ -285,6 +293,7 @@ export type OrderOrderByWithRelationInput = {
   eventId?: Prisma.SortOrder
   eventTitle?: Prisma.SortOrder
   eventCategory?: Prisma.SortOrder
+  venueCitySnapshot?: Prisma.SortOrderInput | Prisma.SortOrder
   totalAmount?: Prisma.SortOrder
   status?: Prisma.SortOrder
   createdAt?: Prisma.SortOrder
@@ -306,6 +315,7 @@ export type OrderWhereUniqueInput = Prisma.AtLeast<{
   eventId?: Prisma.UuidFilter<"Order"> | string
   eventTitle?: Prisma.StringFilter<"Order"> | string
   eventCategory?: Prisma.StringFilter<"Order"> | string
+  venueCitySnapshot?: Prisma.StringNullableFilter<"Order"> | string | null
   totalAmount?: Prisma.BigIntFilter<"Order"> | bigint | number
   status?: Prisma.EnumOrderStatusFilter<"Order"> | $Enums.OrderStatus
   createdAt?: Prisma.DateTimeFilter<"Order"> | Date | string
@@ -324,6 +334,7 @@ export type OrderOrderByWithAggregationInput = {
   eventId?: Prisma.SortOrder
   eventTitle?: Prisma.SortOrder
   eventCategory?: Prisma.SortOrder
+  venueCitySnapshot?: Prisma.SortOrderInput | Prisma.SortOrder
   totalAmount?: Prisma.SortOrder
   status?: Prisma.SortOrder
   createdAt?: Prisma.SortOrder
@@ -347,6 +358,7 @@ export type OrderScalarWhereWithAggregatesInput = {
   eventId?: Prisma.UuidWithAggregatesFilter<"Order"> | string
   eventTitle?: Prisma.StringWithAggregatesFilter<"Order"> | string
   eventCategory?: Prisma.StringWithAggregatesFilter<"Order"> | string
+  venueCitySnapshot?: Prisma.StringNullableWithAggregatesFilter<"Order"> | string | null
   totalAmount?: Prisma.BigIntWithAggregatesFilter<"Order"> | bigint | number
   status?: Prisma.EnumOrderStatusWithAggregatesFilter<"Order"> | $Enums.OrderStatus
   createdAt?: Prisma.DateTimeWithAggregatesFilter<"Order"> | Date | string
@@ -362,6 +374,7 @@ export type OrderCreateInput = {
   eventId: string
   eventTitle: string
   eventCategory: string
+  venueCitySnapshot?: string | null
   totalAmount: bigint | number
   status?: $Enums.OrderStatus
   createdAt?: Date | string
@@ -380,6 +393,7 @@ export type OrderUncheckedCreateInput = {
   eventId: string
   eventTitle: string
   eventCategory: string
+  venueCitySnapshot?: string | null
   totalAmount: bigint | number
   status?: $Enums.OrderStatus
   createdAt?: Date | string
@@ -398,6 +412,7 @@ export type OrderUpdateInput = {
   eventId?: Prisma.StringFieldUpdateOperationsInput | string
   eventTitle?: Prisma.StringFieldUpdateOperationsInput | string
   eventCategory?: Prisma.StringFieldUpdateOperationsInput | string
+  venueCitySnapshot?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
   totalAmount?: Prisma.BigIntFieldUpdateOperationsInput | bigint | number
   status?: Prisma.EnumOrderStatusFieldUpdateOperationsInput | $Enums.OrderStatus
   createdAt?: Prisma.DateTimeFieldUpdateOperationsInput | Date | string
@@ -416,6 +431,7 @@ export type OrderUncheckedUpdateInput = {
   eventId?: Prisma.StringFieldUpdateOperationsInput | string
   eventTitle?: Prisma.StringFieldUpdateOperationsInput | string
   eventCategory?: Prisma.StringFieldUpdateOperationsInput | string
+  venueCitySnapshot?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
   totalAmount?: Prisma.BigIntFieldUpdateOperationsInput | bigint | number
   status?: Prisma.EnumOrderStatusFieldUpdateOperationsInput | $Enums.OrderStatus
   createdAt?: Prisma.DateTimeFieldUpdateOperationsInput | Date | string
@@ -434,6 +450,7 @@ export type OrderCreateManyInput = {
   eventId: string
   eventTitle: string
   eventCategory: string
+  venueCitySnapshot?: string | null
   totalAmount: bigint | number
   status?: $Enums.OrderStatus
   createdAt?: Date | string
@@ -449,6 +466,7 @@ export type OrderUpdateManyMutationInput = {
   eventId?: Prisma.StringFieldUpdateOperationsInput | string
   eventTitle?: Prisma.StringFieldUpdateOperationsInput | string
   eventCategory?: Prisma.StringFieldUpdateOperationsInput | string
+  venueCitySnapshot?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
   totalAmount?: Prisma.BigIntFieldUpdateOperationsInput | bigint | number
   status?: Prisma.EnumOrderStatusFieldUpdateOperationsInput | $Enums.OrderStatus
   createdAt?: Prisma.DateTimeFieldUpdateOperationsInput | Date | string
@@ -464,6 +482,7 @@ export type OrderUncheckedUpdateManyInput = {
   eventId?: Prisma.StringFieldUpdateOperationsInput | string
   eventTitle?: Prisma.StringFieldUpdateOperationsInput | string
   eventCategory?: Prisma.StringFieldUpdateOperationsInput | string
+  venueCitySnapshot?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
   totalAmount?: Prisma.BigIntFieldUpdateOperationsInput | bigint | number
   status?: Prisma.EnumOrderStatusFieldUpdateOperationsInput | $Enums.OrderStatus
   createdAt?: Prisma.DateTimeFieldUpdateOperationsInput | Date | string
@@ -484,6 +503,7 @@ export type OrderCountOrderByAggregateInput = {
   eventId?: Prisma.SortOrder
   eventTitle?: Prisma.SortOrder
   eventCategory?: Prisma.SortOrder
+  venueCitySnapshot?: Prisma.SortOrder
   totalAmount?: Prisma.SortOrder
   status?: Prisma.SortOrder
   createdAt?: Prisma.SortOrder
@@ -503,6 +523,7 @@ export type OrderMaxOrderByAggregateInput = {
   eventId?: Prisma.SortOrder
   eventTitle?: Prisma.SortOrder
   eventCategory?: Prisma.SortOrder
+  venueCitySnapshot?: Prisma.SortOrder
   totalAmount?: Prisma.SortOrder
   status?: Prisma.SortOrder
   createdAt?: Prisma.SortOrder
@@ -518,6 +539,7 @@ export type OrderMinOrderByAggregateInput = {
   eventId?: Prisma.SortOrder
   eventTitle?: Prisma.SortOrder
   eventCategory?: Prisma.SortOrder
+  venueCitySnapshot?: Prisma.SortOrder
   totalAmount?: Prisma.SortOrder
   status?: Prisma.SortOrder
   createdAt?: Prisma.SortOrder
@@ -598,6 +620,7 @@ export type OrderCreateWithoutReservedSeatsInput = {
   eventId: string
   eventTitle: string
   eventCategory: string
+  venueCitySnapshot?: string | null
   totalAmount: bigint | number
   status?: $Enums.OrderStatus
   createdAt?: Date | string
@@ -615,6 +638,7 @@ export type OrderUncheckedCreateWithoutReservedSeatsInput = {
   eventId: string
   eventTitle: string
   eventCategory: string
+  venueCitySnapshot?: string | null
   totalAmount: bigint | number
   status?: $Enums.OrderStatus
   createdAt?: Date | string
@@ -648,6 +672,7 @@ export type OrderUpdateWithoutReservedSeatsInput = {
   eventId?: Prisma.StringFieldUpdateOperationsInput | string
   eventTitle?: Prisma.StringFieldUpdateOperationsInput | string
   eventCategory?: Prisma.StringFieldUpdateOperationsInput | string
+  venueCitySnapshot?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
   totalAmount?: Prisma.BigIntFieldUpdateOperationsInput | bigint | number
   status?: Prisma.EnumOrderStatusFieldUpdateOperationsInput | $Enums.OrderStatus
   createdAt?: Prisma.DateTimeFieldUpdateOperationsInput | Date | string
@@ -665,6 +690,7 @@ export type OrderUncheckedUpdateWithoutReservedSeatsInput = {
   eventId?: Prisma.StringFieldUpdateOperationsInput | string
   eventTitle?: Prisma.StringFieldUpdateOperationsInput | string
   eventCategory?: Prisma.StringFieldUpdateOperationsInput | string
+  venueCitySnapshot?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
   totalAmount?: Prisma.BigIntFieldUpdateOperationsInput | bigint | number
   status?: Prisma.EnumOrderStatusFieldUpdateOperationsInput | $Enums.OrderStatus
   createdAt?: Prisma.DateTimeFieldUpdateOperationsInput | Date | string
@@ -682,6 +708,7 @@ export type OrderCreateWithoutItemsInput = {
   eventId: string
   eventTitle: string
   eventCategory: string
+  venueCitySnapshot?: string | null
   totalAmount: bigint | number
   status?: $Enums.OrderStatus
   createdAt?: Date | string
@@ -699,6 +726,7 @@ export type OrderUncheckedCreateWithoutItemsInput = {
   eventId: string
   eventTitle: string
   eventCategory: string
+  venueCitySnapshot?: string | null
   totalAmount: bigint | number
   status?: $Enums.OrderStatus
   createdAt?: Date | string
@@ -732,6 +760,7 @@ export type OrderUpdateWithoutItemsInput = {
   eventId?: Prisma.StringFieldUpdateOperationsInput | string
   eventTitle?: Prisma.StringFieldUpdateOperationsInput | string
   eventCategory?: Prisma.StringFieldUpdateOperationsInput | string
+  venueCitySnapshot?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
   totalAmount?: Prisma.BigIntFieldUpdateOperationsInput | bigint | number
   status?: Prisma.EnumOrderStatusFieldUpdateOperationsInput | $Enums.OrderStatus
   createdAt?: Prisma.DateTimeFieldUpdateOperationsInput | Date | string
@@ -749,6 +778,7 @@ export type OrderUncheckedUpdateWithoutItemsInput = {
   eventId?: Prisma.StringFieldUpdateOperationsInput | string
   eventTitle?: Prisma.StringFieldUpdateOperationsInput | string
   eventCategory?: Prisma.StringFieldUpdateOperationsInput | string
+  venueCitySnapshot?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
   totalAmount?: Prisma.BigIntFieldUpdateOperationsInput | bigint | number
   status?: Prisma.EnumOrderStatusFieldUpdateOperationsInput | $Enums.OrderStatus
   createdAt?: Prisma.DateTimeFieldUpdateOperationsInput | Date | string
@@ -766,6 +796,7 @@ export type OrderCreateWithoutPaymentsInput = {
   eventId: string
   eventTitle: string
   eventCategory: string
+  venueCitySnapshot?: string | null
   totalAmount: bigint | number
   status?: $Enums.OrderStatus
   createdAt?: Date | string
@@ -783,6 +814,7 @@ export type OrderUncheckedCreateWithoutPaymentsInput = {
   eventId: string
   eventTitle: string
   eventCategory: string
+  venueCitySnapshot?: string | null
   totalAmount: bigint | number
   status?: $Enums.OrderStatus
   createdAt?: Date | string
@@ -816,6 +848,7 @@ export type OrderUpdateWithoutPaymentsInput = {
   eventId?: Prisma.StringFieldUpdateOperationsInput | string
   eventTitle?: Prisma.StringFieldUpdateOperationsInput | string
   eventCategory?: Prisma.StringFieldUpdateOperationsInput | string
+  venueCitySnapshot?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
   totalAmount?: Prisma.BigIntFieldUpdateOperationsInput | bigint | number
   status?: Prisma.EnumOrderStatusFieldUpdateOperationsInput | $Enums.OrderStatus
   createdAt?: Prisma.DateTimeFieldUpdateOperationsInput | Date | string
@@ -833,6 +866,7 @@ export type OrderUncheckedUpdateWithoutPaymentsInput = {
   eventId?: Prisma.StringFieldUpdateOperationsInput | string
   eventTitle?: Prisma.StringFieldUpdateOperationsInput | string
   eventCategory?: Prisma.StringFieldUpdateOperationsInput | string
+  venueCitySnapshot?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
   totalAmount?: Prisma.BigIntFieldUpdateOperationsInput | bigint | number
   status?: Prisma.EnumOrderStatusFieldUpdateOperationsInput | $Enums.OrderStatus
   createdAt?: Prisma.DateTimeFieldUpdateOperationsInput | Date | string
@@ -899,6 +933,7 @@ export type OrderSelect<ExtArgs extends runtime.Types.Extensions.InternalArgs = 
   eventId?: boolean
   eventTitle?: boolean
   eventCategory?: boolean
+  venueCitySnapshot?: boolean
   totalAmount?: boolean
   status?: boolean
   createdAt?: boolean
@@ -918,6 +953,7 @@ export type OrderSelectCreateManyAndReturn<ExtArgs extends runtime.Types.Extensi
   eventId?: boolean
   eventTitle?: boolean
   eventCategory?: boolean
+  venueCitySnapshot?: boolean
   totalAmount?: boolean
   status?: boolean
   createdAt?: boolean
@@ -933,6 +969,7 @@ export type OrderSelectUpdateManyAndReturn<ExtArgs extends runtime.Types.Extensi
   eventId?: boolean
   eventTitle?: boolean
   eventCategory?: boolean
+  venueCitySnapshot?: boolean
   totalAmount?: boolean
   status?: boolean
   createdAt?: boolean
@@ -948,6 +985,7 @@ export type OrderSelectScalar = {
   eventId?: boolean
   eventTitle?: boolean
   eventCategory?: boolean
+  venueCitySnapshot?: boolean
   totalAmount?: boolean
   status?: boolean
   createdAt?: boolean
@@ -955,7 +993,7 @@ export type OrderSelectScalar = {
   expiresAt?: boolean
 }
 
-export type OrderOmit<ExtArgs extends runtime.Types.Extensions.InternalArgs = runtime.Types.Extensions.DefaultArgs> = runtime.Types.Extensions.GetOmit<"id" | "tenantId" | "userId" | "sessionId" | "eventId" | "eventTitle" | "eventCategory" | "totalAmount" | "status" | "createdAt" | "updatedAt" | "expiresAt", ExtArgs["result"]["order"]>
+export type OrderOmit<ExtArgs extends runtime.Types.Extensions.InternalArgs = runtime.Types.Extensions.DefaultArgs> = runtime.Types.Extensions.GetOmit<"id" | "tenantId" | "userId" | "sessionId" | "eventId" | "eventTitle" | "eventCategory" | "venueCitySnapshot" | "totalAmount" | "status" | "createdAt" | "updatedAt" | "expiresAt", ExtArgs["result"]["order"]>
 export type OrderInclude<ExtArgs extends runtime.Types.Extensions.InternalArgs = runtime.Types.Extensions.DefaultArgs> = {
   reservedSeats?: boolean | Prisma.Order$reservedSeatsArgs<ExtArgs>
   items?: boolean | Prisma.Order$itemsArgs<ExtArgs>
@@ -980,6 +1018,7 @@ export type $OrderPayload<ExtArgs extends runtime.Types.Extensions.InternalArgs 
     eventId: string
     eventTitle: string
     eventCategory: string
+    venueCitySnapshot: string | null
     totalAmount: bigint
     status: $Enums.OrderStatus
     createdAt: Date
@@ -1418,6 +1457,7 @@ export interface OrderFieldRefs {
   readonly eventId: Prisma.FieldRef<"Order", 'String'>
   readonly eventTitle: Prisma.FieldRef<"Order", 'String'>
   readonly eventCategory: Prisma.FieldRef<"Order", 'String'>
+  readonly venueCitySnapshot: Prisma.FieldRef<"Order", 'String'>
   readonly totalAmount: Prisma.FieldRef<"Order", 'BigInt'>
   readonly status: Prisma.FieldRef<"Order", 'OrderStatus'>
   readonly createdAt: Prisma.FieldRef<"Order", 'DateTime'>

@@ -66,7 +66,10 @@ describe('Audience & Marketing Service — PostgreSQL integration', () => {
     pool = client.pool;
 
     const prismaService = prisma as unknown as PrismaService;
-    customersService = new CustomersService(prismaService);
+    const noopIdentityClient = {
+      batchLookupUsers: async () => new Map<string, string>(),
+    };
+    customersService = new CustomersService(prismaService, noopIdentityClient as never);
     segmentsService = new SegmentsService(prismaService);
     const noopOutbox = {
       publishPendingBatch: async () => ({ claimed: 0, published: 0, failed: 0 }),
@@ -75,6 +78,7 @@ describe('Audience & Marketing Service — PostgreSQL integration', () => {
       prismaService,
       segmentsService,
       noopOutbox as never,
+      noopIdentityClient as never,
     );
   });
 

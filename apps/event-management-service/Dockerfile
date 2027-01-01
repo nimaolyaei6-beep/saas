@@ -34,9 +34,11 @@ WORKDIR /app
 
 ENV NODE_ENV=production
 ENV EVENT_MANAGEMENT_PORT=3002
+ENV EVENT_POSTERS_DIR=/app/storage/event-posters
 
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && \
-    rm -rf /var/lib/apt/lists/*
+    rm -rf /var/lib/apt/lists/* && \
+    mkdir -p /app/storage/event-posters
 
 # Copy workspace manifests and node_modules with lockfile-pinned Prisma CLI for migrate deploy
 COPY --from=builder /app/package.json /app/package-lock.json ./

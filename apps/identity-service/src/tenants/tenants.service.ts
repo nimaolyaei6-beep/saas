@@ -87,6 +87,9 @@ export class TenantsService {
             startsAt: now,
             endsAt,
             priceAtPurchase: plan.price,
+            planNameAtPurchase: plan.name,
+            maxActiveEventsAtPurchase: plan.maxActiveEvents,
+            maxCampaignsPerMonthAtPurchase: plan.maxCampaignsPerMonth,
           },
         });
 

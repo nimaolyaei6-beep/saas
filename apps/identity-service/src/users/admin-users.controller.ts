@@ -1,4 +1,4 @@
-import { Body, Controller, Param, ParseUUIDPipe, Patch, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Param, ParseUUIDPipe, Patch, Query, UseGuards } from '@nestjs/common';
 import {
   ApiBearerAuth,
   ApiForbiddenResponse,
@@ -15,6 +15,8 @@ import type { AuthenticatedUser } from '../auth/jwt.types.js';
 import { ResponseMessage } from '../common/decorators/response-message.decorator.js';
 import { ApiErrorEnvelopeDto } from '../common/dto/api-response.dto.js';
 import { SystemRole } from '../../generated/prisma/client.js';
+import { PaginatedAdminUsersResponseDto } from './dto/admin-user-list-response.dto.js';
+import { ListUsersQueryDto } from './dto/list-users-query.dto.js';
 import { UpdateUserStatusDto } from './dto/update-user-status.dto.js';
 import { UserResponseDto } from './dto/user-response.dto.js';
 import { UsersService } from './users.service.js';
@@ -26,6 +28,16 @@ import { UsersService } from './users.service.js';
 @Controller('admin/users')
 export class AdminUsersController {
   constructor(private readonly usersService: UsersService) {}
+
+  @Get()
+  @ResponseMessage('Users retrieved successfully')
+  @ApiOperation({ summary: 'List users (minimized fields, PLATFORM_ADMIN only)' })
+  @ApiOkResponse({ type: PaginatedAdminUsersResponseDto })
+  @ApiUnauthorizedResponse({ type: ApiErrorEnvelopeDto })
+  @ApiForbiddenResponse({ type: ApiErrorEnvelopeDto })
+  async listUsers(@Query() query: ListUsersQueryDto): Promise<PaginatedAdminUsersResponseDto> {
+    return this.usersService.listUsersAdmin(query);
+  }
 
   @Patch(':userId/status')
   @ResponseMessage('User status updated successfully')
