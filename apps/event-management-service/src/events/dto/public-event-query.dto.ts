@@ -24,7 +24,7 @@ export class PublicEventQueryDto {
   @IsIn(EVENT_CATEGORIES)
   category?: string;
 
-  @ApiPropertyOptional({ description: 'Search by event title or description' })
+  @ApiPropertyOptional({ description: 'Search by event title' })
   @IsOptional()
   @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
   @IsString()

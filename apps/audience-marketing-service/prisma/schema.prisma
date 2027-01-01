@@ -120,6 +120,7 @@ model CampaignRecipient {
   requestClaimExpiresAt   DateTime?               @map("request_claim_expires_at") @db.Timestamptz(6)
   resultMessageId         String?                 @unique(map: "campaign_recipients_result_message_id_key") @map("result_message_id") @db.Uuid
   resultReceivedAt        DateTime?               @map("result_received_at") @db.Timestamptz(6)
+  failureReason           String?                 @map("failure_reason") @db.VarChar(1000)
 
   campaign Campaign @relation(fields: [campaignId], references: [id], onDelete: Restrict, onUpdate: Cascade)
 

@@ -273,6 +273,7 @@ export class AudienceMessagingConsumerService
         recipientUserId: envelope.data.recipientUserId,
         status: status as FinalDeliveryResultStatus,
         attemptedAt: envelope.data.attemptedAt,
+        errorMessage: envelope.data.errorMessage ?? null,
       });
 
       if (outcome.kind === 'REJECTED') {

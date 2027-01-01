@@ -136,7 +136,7 @@ export class PosterStorageService {
     if (!posterKey) {
       return null;
     }
-    return `/api/v1/public/events/posters/${posterKey}`;
+    return `/api/v1/event-management/public/events/posters/${posterKey}`;
   }
 
   async savePoster(buffer: Buffer): Promise<{ posterKey: string; contentType: string; posterUrl: string }> {

@@ -76,7 +76,8 @@ export function parseSegmentRules(raw: unknown): {
 /**
  * Pure reference evaluator matching the exact PostgreSQL segment query semantics:
  * - All provided criteria are combined with AND.
- * - eventCategories uses OR semantics against the customer's successful purchases.
+ * - eventCategories uses OR semantics against the customer's successful purchases
+ *   across all cities (even when `city` is also specified).
  * - When `city` is set, minPurchaseCount and minTotalSpent apply strictly to
  *   purchases made in that city (requiring at least 1 purchase in that city).
  * - Empty {} matches every customer with an AudienceProfile in the Tenant.
@@ -119,35 +120,22 @@ export function doesProfileMatchSegmentRules(
         return false;
       }
     }
-
-    if (rules.eventCategories !== undefined && rules.eventCategories.length > 0) {
-      const wanted = new Set<string>(rules.eventCategories);
-      const hasMatch = cityPurchases.some(
-        (purchase) =>
-          purchase.eventCategory !== undefined && wanted.has(purchase.eventCategory),
-      );
-      if (!hasMatch) {
-        return false;
-      }
+  } else {
+    if (
+      rules.minPurchaseCount !== undefined &&
+      profile.purchaseCount < rules.minPurchaseCount
+    ) {
+      return false;
     }
 
-    return true;
-  }
-
-  if (
-    rules.minPurchaseCount !== undefined &&
-    profile.purchaseCount < rules.minPurchaseCount
-  ) {
-    return false;
-  }
-
-  if (rules.minTotalSpent !== undefined) {
-    const spent =
-      typeof profile.totalSpent === 'bigint'
-        ? profile.totalSpent
-        : BigInt(profile.totalSpent);
-    if (spent < BigInt(rules.minTotalSpent)) {
-      return false;
+    if (rules.minTotalSpent !== undefined) {
+      const spent =
+        typeof profile.totalSpent === 'bigint'
+          ? profile.totalSpent
+          : BigInt(profile.totalSpent);
+      if (spent < BigInt(rules.minTotalSpent)) {
+        return false;
+      }
     }
   }
 

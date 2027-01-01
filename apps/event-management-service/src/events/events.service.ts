@@ -41,6 +41,7 @@ export interface EventResponse {
   pendingOperationLastError: string | null;
   startsAtDate: string | null;
   endsAtDate: string | null;
+  cities: string[];
   sessionCount: number;
   createdAt: Date;
   updatedAt: Date;
@@ -128,11 +129,18 @@ function mapEvent(event: {
   pendingOperationLastError?: string | null;
   createdAt: Date;
   updatedAt: Date;
-  sessions?: Array<{ sessionDate: Date }>;
+  sessions?: Array<{ sessionDate: Date; venue?: { city: string } | null }>;
 }): EventResponse {
   const dates = (event.sessions ?? [])
     .map((s) => formatDateOnly(s.sessionDate))
     .sort();
+  const cities = [
+    ...new Set(
+      (event.sessions ?? [])
+        .map((s) => s.venue?.city?.trim() ?? '')
+        .filter((city) => city.length > 0),
+    ),
+  ].sort((a, b) => a.localeCompare(b));
   const posterKey = event.posterKey ?? null;
 
   return {
@@ -143,12 +151,15 @@ function mapEvent(event: {
     category: event.category,
     status: event.status,
     posterKey,
-    posterUrl: posterKey ? `/api/v1/public/events/posters/${posterKey}` : null,
+    posterUrl: posterKey
+      ? `/api/v1/event-management/public/events/posters/${posterKey}`
+      : null,
     salesStartAt: event.salesStartAt ?? null,
     pendingOperation: event.pendingOperation ?? null,
     pendingOperationLastError: event.pendingOperationLastError ?? null,
     startsAtDate: dates.length > 0 ? dates[0] : null,
     endsAtDate: dates.length > 0 ? dates[dates.length - 1] : null,
+    cities,
     sessionCount: event.sessions?.length ?? 0,
     createdAt: event.createdAt,
     updatedAt: event.updatedAt,
@@ -179,10 +190,7 @@ export class EventsService {
       ...(query.category ? { category: query.category } : {}),
       ...(searchTerm
         ? {
-            OR: [
-              { title: { contains: searchTerm, mode: 'insensitive' } },
-              { description: { contains: searchTerm, mode: 'insensitive' } },
-            ],
+            title: { contains: searchTerm, mode: 'insensitive' },
           }
         : {}),
       ...(cityTerm
@@ -204,7 +212,10 @@ export class EventsService {
         include: {
           sessions: {
             where: { status: 'SCHEDULED', pendingOperation: null },
-            select: { sessionDate: true },
+            select: {
+              sessionDate: true,
+              venue: { select: { city: true } },
+            },
           },
         },
         orderBy: [{ createdAt: 'desc' }],
@@ -223,13 +234,44 @@ export class EventsService {
     };
   }
 
+  async listPublishedEventCities(): Promise<string[]> {
+    const venues = await this.prisma.venue.findMany({
+      where: {
+        sessions: {
+          some: {
+            status: 'SCHEDULED',
+            pendingOperation: null,
+            event: {
+              status: 'PUBLISHED',
+              pendingOperation: null,
+            },
+          },
+        },
+      },
+      select: { city: true },
+      distinct: ['city'],
+      orderBy: { city: 'asc' },
+    });
+
+    return [
+      ...new Set(
+        venues
+          .map((venue) => venue.city.trim())
+          .filter((city) => city.length > 0),
+      ),
+    ].sort((a, b) => a.localeCompare(b));
+  }
+
   async getPublishedEvent(eventId: string): Promise<EventResponse> {
     const event = await this.prisma.event.findFirst({
       where: { id: eventId, status: 'PUBLISHED', pendingOperation: null },
       include: {
         sessions: {
           where: { status: 'SCHEDULED', pendingOperation: null },
-          select: { sessionDate: true },
+          select: {
+            sessionDate: true,
+            venue: { select: { city: true } },
+          },
         },
       },
     });

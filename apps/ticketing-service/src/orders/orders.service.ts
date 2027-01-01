@@ -1,6 +1,7 @@
 import { HttpStatus, Injectable } from '@nestjs/common';
 import {
   OrderStatus,
+  PaymentStatus,
   Prisma,
   SessionSeatStatus,
 } from '../../generated/prisma/client.js';
@@ -14,7 +15,10 @@ import {
   sumBigInts,
 } from '../common/utils/money.util.js';
 import { PrismaService } from '../database/prisma.service.js';
-import { EventManagementClientService } from '../event-management-client/event-management-client.service.js';
+import {
+  EventManagementClientService,
+  type SessionBatchMetadataItem,
+} from '../event-management-client/event-management-client.service.js';
 import { IdentityClientService } from '../identity-client/identity-client.service.js';
 import { expirePendingOrdersTx } from '../session-seats/session-seats.service.js';
 import type { CreateOrderDto, OrderListQueryDto } from './dto/order.dto.js';
@@ -87,6 +91,68 @@ export function serializeOrder(order: OrderWithDetails) {
       createdAt: payment.createdAt.toISOString(),
       paidAt: payment.paidAt ? payment.paidAt.toISOString() : null,
     })),
+  };
+}
+
+/**
+ * Organizer-facing order detail view. Intentionally omits expiresAt, transactionRef,
+ * failureReason, buyer phone, and internal payment attempt diagnostics while exposing
+ * venue/session schedule details from Event Management when available.
+ */
+export function serializeOrganizerOrderDetail(
+  order: OrderWithDetails,
+  buyerFullName: string | null,
+  sessionMetadata: SessionBatchMetadataItem | null,
+) {
+  let latestSuccessPaidAt: Date | null = null;
+  for (const payment of order.payments) {
+    if (payment.status === PaymentStatus.SUCCESS && payment.paidAt) {
+      if (
+        !latestSuccessPaidAt ||
+        payment.paidAt.getTime() > latestSuccessPaidAt.getTime()
+      ) {
+        latestSuccessPaidAt = payment.paidAt;
+      }
+    }
+  }
+
+  let latestPaymentStatus: PaymentStatus | null = null;
+  if (latestSuccessPaidAt) {
+    latestPaymentStatus = PaymentStatus.SUCCESS;
+  } else if (order.payments.length > 0) {
+    let latestPayment = order.payments[0];
+    for (const payment of order.payments) {
+      if (payment.createdAt.getTime() > latestPayment.createdAt.getTime()) {
+        latestPayment = payment;
+      }
+    }
+    latestPaymentStatus = latestPayment.status;
+  }
+
+  const trimmedSnapshotCity = order.venueCitySnapshot?.trim() ?? '';
+
+  return {
+    id: order.id,
+    createdAt: order.createdAt.toISOString(),
+    buyerFullName,
+    eventTitle: order.eventTitle,
+    city: trimmedSnapshotCity.length > 0 ? trimmedSnapshotCity : null,
+    venueName: sessionMetadata?.venueName ?? null,
+    slotDate: sessionMetadata?.slotDate ?? null,
+    startTime: sessionMetadata?.startTime ?? null,
+    endTime: sessionMetadata?.endTime ?? null,
+    items: order.items.map((item) => ({
+      id: item.id,
+      sessionSeatId: item.sessionSeatId,
+      seatId: item.sessionSeat.seatId,
+      rowLabel: item.sessionSeat.rowLabelSnapshot,
+      seatNumber: item.sessionSeat.seatNumberSnapshot,
+      unitPrice: formatBigInt(item.unitPrice),
+    })),
+    totalAmount: formatBigInt(order.totalAmount),
+    status: order.status,
+    paymentStatus: latestPaymentStatus,
+    paidAt: latestSuccessPaidAt ? latestSuccessPaidAt.toISOString() : null,
   };
 }
 
@@ -388,11 +454,18 @@ export class OrdersService {
       );
     }
 
-    const nameMap = await this.identityClient.batchLookupUsers([order.userId]);
-    return {
-      ...serializeOrder(order),
-      buyerFullName: nameMap.get(order.userId) ?? null,
-    };
+    const [nameMap, metadataMap] = await Promise.all([
+      this.identityClient.batchLookupUsers([order.userId]),
+      this.eventManagementClient.getBatchSessionMetadata([order.sessionId]),
+    ]);
+    const rawMeta = metadataMap.get(order.sessionId) ?? null;
+    const sessionMetadata = rawMeta && rawMeta.tenantId === tenantId ? rawMeta : null;
+
+    return serializeOrganizerOrderDetail(
+      order,
+      nameMap.get(order.userId) ?? null,
+      sessionMetadata,
+    );
   }
 
   async getTenantSessionSalesSummary(tenantId: string, sessionId: string) {

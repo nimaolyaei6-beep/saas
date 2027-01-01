@@ -4,7 +4,10 @@ import { Public } from '../auth/decorators/public.decorator.js';
 import { InternalServiceKeyGuard } from '../auth/guards/internal-service-key.guard.js';
 import { ResponseMessage } from '../common/decorators/response-message.decorator.js';
 import { INTERNAL_SERVICE_KEY_HEADER } from '../identity-client/identity-client.service.js';
-import { InternalBatchSessionMetadataRequestDto } from './dto/internal-batch-session-metadata.dto.js';
+import {
+  InternalBatchSessionMetadataRequestDto,
+  InternalTenantSessionsByDateRangeDto,
+} from './dto/internal-batch-session-metadata.dto.js';
 import { SessionsService } from './sessions.service.js';
 
 @ApiTags('Internal Sessions')
@@ -27,6 +30,16 @@ export class InternalSessionsController {
   })
   getBatchMetadata(@Body() dto: InternalBatchSessionMetadataRequestDto) {
     return this.sessionsService.getBatchSessionMetadata(dto.sessionIds);
+  }
+
+  @Post('tenant-by-date-range')
+  @HttpCode(HttpStatus.OK)
+  @ResponseMessage('Tenant sessions retrieved successfully')
+  @ApiOperation({
+    summary: 'Read-only authoritative tenant sessions within a slot date range for Ticketing analytics',
+  })
+  listTenantSessionsByDateRange(@Body() dto: InternalTenantSessionsByDateRangeDto) {
+    return this.sessionsService.listTenantSessionsForDateRange(dto);
   }
 
   @Get(':sessionId/ticketing-context')

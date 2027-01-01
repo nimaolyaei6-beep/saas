@@ -221,7 +221,12 @@ describe('Audience & Marketing Service — PostgreSQL integration', () => {
     );
     expect(recipients.items).toHaveLength(1);
     expect(recipients.items[0].userId).toBe(user1);
-    expect(recipients.items[0].requestMessageId).toBeTruthy();
+    expect(recipients.items[0]).not.toHaveProperty('requestMessageId');
+    const storedRecipient = await prisma.campaignRecipient.findFirstOrThrow({
+      where: { campaignId: campaign.id, userId: user1 },
+      select: { requestMessageId: true },
+    });
+    expect(storedRecipient.requestMessageId).toBeTruthy();
 
     await expect(
       campaignsService.createCampaign(

@@ -22,6 +22,7 @@ const EXPECTED_INTERNAL_ENDPOINTS = [
   'identity POST /api/v1/internal/users/batch-lookup',
   'event-management GET /api/v1/internal/sessions/:sessionId/ticketing-context',
   'event-management POST /api/v1/internal/sessions/batch-metadata',
+  'event-management POST /api/v1/internal/sessions/tenant-by-date-range',
   'ticketing PUT /api/v1/internal/sessions/inventory',
   'ticketing POST /api/v1/internal/sessions/close-sales',
   'ticketing POST /api/v1/internal/sessions/:sessionId/retire-inventory',
@@ -109,8 +110,8 @@ function discoverControllerRoutes(serviceId: GatewayServiceId): Array<{
 }
 
 describe('ROUTE_REGISTRY', () => {
-  it('contains exactly 87 externally routable routes across the 5 services', () => {
-    expect(ROUTE_REGISTRY.length).toBe(87);
+  it('contains exactly 88 externally routable routes across the 5 services', () => {
+    expect(ROUTE_REGISTRY.length).toBe(88);
 
     const counts: Record<string, number> = {};
     for (const route of ROUTE_REGISTRY) {
@@ -119,7 +120,7 @@ describe('ROUTE_REGISTRY', () => {
 
     expect(counts).toEqual({
       identity: 20,
-      'event-management': 39,
+      'event-management': 40,
       ticketing: 9,
       audience: 15,
       notification: 4,
@@ -148,7 +149,7 @@ describe('ROUTE_REGISTRY', () => {
     }
   });
 
-  it('excludes all 5 health endpoints and all 9 internal endpoints', () => {
+  it('excludes all 5 health endpoints and all 10 internal endpoints', () => {
     for (const route of ROUTE_REGISTRY) {
       expect(route.upstreamPath).not.toBe('/api/v1/health');
       expect(route.gatewayPath.toLowerCase()).not.toContain('/internal/');
@@ -156,7 +157,7 @@ describe('ROUTE_REGISTRY', () => {
     }
   });
 
-  it('matches the actual microservice controller decorators on disk (101 total = 5 health + 9 internal + 87 external)', () => {
+  it('matches the actual microservice controller decorators on disk (103 total = 5 health + 10 internal + 88 external)', () => {
     const actualHealth: string[] = [];
     const actualInternal: string[] = [];
     const actualExternal: string[] = [];
@@ -176,7 +177,7 @@ describe('ROUTE_REGISTRY', () => {
 
     expect(actualHealth.length).toBe(5);
     expect(actualInternal.sort()).toEqual([...EXPECTED_INTERNAL_ENDPOINTS].sort());
-    expect(actualExternal.length).toBe(87);
+    expect(actualExternal.length).toBe(88);
 
     const registeredKeys = ROUTE_REGISTRY.map(
       (r) => `${r.service} ${r.method} ${r.upstreamPath}`,
@@ -202,6 +203,7 @@ describe('ROUTE_REGISTRY', () => {
     expect(publicRoutes).toEqual(
       [
         'GET /api/v1/event-management/public/events',
+        'GET /api/v1/event-management/public/events/cities',
         'GET /api/v1/event-management/public/events/posters/:posterKey',
         'GET /api/v1/event-management/public/events/:eventId',
         'GET /api/v1/event-management/public/events/:eventId/sessions',

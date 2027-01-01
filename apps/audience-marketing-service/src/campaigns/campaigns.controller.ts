@@ -76,7 +76,7 @@ export class CampaignsController {
 
   @Get(':campaignId/recipients')
   @ResponseMessage('Campaign recipients retrieved successfully')
-  @ApiOperation({ summary: 'List paginated campaign recipients and delivery/outbox state' })
+  @ApiOperation({ summary: 'List paginated campaign recipients and delivery status' })
   @ApiNotFoundResponse({ type: ApiErrorEnvelopeDto })
   listCampaignRecipients(
     @Param('tenantId', new ParseUUIDPipe({ version: '4' })) tenantId: string,

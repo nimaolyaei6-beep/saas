@@ -5,6 +5,7 @@ export enum DashboardGroupBy {
   DAY = 'DAY',
   WEEK = 'WEEK',
   MONTH = 'MONTH',
+  YEAR = 'YEAR',
 }
 
 export class DashboardAnalyticsQueryDto {

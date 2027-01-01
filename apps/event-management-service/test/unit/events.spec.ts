@@ -91,12 +91,12 @@ function makeMockPosterStorage() {
     savePoster: jest.fn(async () => ({
       posterKey: '00000000-0000-4000-8000-000000000001.png',
       contentType: 'image/png',
-      posterUrl: '/api/v1/public/events/posters/00000000-0000-4000-8000-000000000001.png',
+      posterUrl: '/api/v1/event-management/public/events/posters/00000000-0000-4000-8000-000000000001.png',
     })),
     readPoster: jest.fn(),
     deletePoster: jest.fn(async () => undefined),
     buildPublicPosterUrl: jest.fn((key: string | null | undefined) =>
-      key ? `/api/v1/public/events/posters/${key}` : null,
+      key ? `/api/v1/event-management/public/events/posters/${key}` : null,
     ),
   } as unknown as PosterStorageService;
 }
@@ -869,4 +869,116 @@ describe('EventsService', () => {
       }),
     );
   });
+
+  it('uses gateway-prefixed posterUrl and returns distinct sorted cities in listPublishedEvents and getPublishedEvent', async () => {
+    const posterKey = '00000000-0000-4000-8000-000000000001.png';
+    const eventRow = makeEventRow({
+      status: 'PUBLISHED',
+      posterKey,
+      sessions: [
+        { sessionDate: new Date('2027-02-01T00:00:00.000Z'), venue: { city: 'Tehran' } },
+        { sessionDate: new Date('2027-02-02T00:00:00.000Z'), venue: { city: ' Shiraz ' } },
+        { sessionDate: new Date('2027-02-03T00:00:00.000Z'), venue: { city: 'Tehran' } },
+        { sessionDate: new Date('2027-02-04T00:00:00.000Z'), venue: { city: '   ' } },
+      ],
+    });
+    const findMany = jest.fn(async (_args: unknown) => [eventRow]);
+    const count = jest.fn(async () => 1);
+    const findFirst = jest.fn(async () => eventRow);
+    const prisma = {
+      $transaction: jest.fn(async (ops: Promise<unknown>[]) => Promise.all(ops)),
+      event: { findMany, count, findFirst },
+    } as unknown as PrismaService;
+
+    const service = new EventsService(
+      prisma,
+      makeMockTicketingClient(),
+      makeMockPosterStorage(),
+    );
+
+    const list = await service.listPublishedEvents({ search: ' Concert ', page: 1, limit: 10 });
+    expect(findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          status: 'PUBLISHED',
+          pendingOperation: null,
+          title: { contains: 'Concert', mode: 'insensitive' },
+        }),
+        include: {
+          sessions: {
+            where: { status: 'SCHEDULED', pendingOperation: null },
+            select: {
+              sessionDate: true,
+              venue: { select: { city: true } },
+            },
+          },
+        },
+      }),
+    );
+    const calledWhere = (findMany.mock.calls[0]?.[0] as { where: Record<string, unknown> }).where;
+    expect(calledWhere).not.toHaveProperty('OR');
+    expect(list.items[0]?.posterUrl).toBe(
+      `/api/v1/event-management/public/events/posters/${posterKey}`,
+    );
+    expect(list.items[0]?.cities).toEqual(['Shiraz', 'Tehran']);
+
+    const detail = await service.getPublishedEvent(EVENT_ID);
+    expect(findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: EVENT_ID, status: 'PUBLISHED', pendingOperation: null },
+        include: {
+          sessions: {
+            where: { status: 'SCHEDULED', pendingOperation: null },
+            select: {
+              sessionDate: true,
+              venue: { select: { city: true } },
+            },
+          },
+        },
+      }),
+    );
+    expect(detail.posterUrl).toBe(
+      `/api/v1/event-management/public/events/posters/${posterKey}`,
+    );
+    expect(detail.cities).toEqual(['Shiraz', 'Tehran']);
+  });
+
+  it('lists distinct trimmed sorted cities for published events with active scheduled sessions', async () => {
+    const venueFindMany = jest.fn(async () => [
+      { city: 'Tehran' },
+      { city: ' Isfahan ' },
+      { city: 'Tehran' },
+      { city: '   ' },
+    ]);
+    const prisma = {
+      venue: { findMany: venueFindMany },
+    } as unknown as PrismaService;
+
+    const service = new EventsService(
+      prisma,
+      makeMockTicketingClient(),
+      makeMockPosterStorage(),
+    );
+
+    const cities = await service.listPublishedEventCities();
+    expect(cities).toEqual(['Isfahan', 'Tehran']);
+    expect(venueFindMany).toHaveBeenCalledWith({
+      where: {
+        sessions: {
+          some: {
+            status: 'SCHEDULED',
+            pendingOperation: null,
+            event: {
+              status: 'PUBLISHED',
+              pendingOperation: null,
+            },
+          },
+        },
+      },
+      select: { city: true },
+      distinct: ['city'],
+      orderBy: { city: 'asc' },
+    });
+  });
 });
+

@@ -150,7 +150,8 @@ export const CampaignRecipientScalarFieldEnum = {
   requestClaimToken: 'requestClaimToken',
   requestClaimExpiresAt: 'requestClaimExpiresAt',
   resultMessageId: 'resultMessageId',
-  resultReceivedAt: 'resultReceivedAt'
+  resultReceivedAt: 'resultReceivedAt',
+  failureReason: 'failureReason'
 } as const
 
 export type CampaignRecipientScalarFieldEnum = (typeof CampaignRecipientScalarFieldEnum)[keyof typeof CampaignRecipientScalarFieldEnum]

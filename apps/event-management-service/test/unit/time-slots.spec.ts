@@ -230,4 +230,70 @@ describe('TimeSlotsService & initial migration seed', () => {
     expect(updated.endsAt).toBe('16:00');
     expect(updated.isActive).toBe(false);
   });
+
+  it('rejects creating an active slot overlapping an inactive slot', async () => {
+    const findMany = jest.fn(async () => [makeSlot('14:00', '16:00', false)]);
+    const create = jest.fn();
+    const tx = { timeSlot: { findMany, create } };
+
+    await expect(
+      new TimeSlotsService(makeMockPrisma(tx)).createTimeSlot({
+        startsAt: '15:00',
+        endsAt: '17:00',
+      }),
+    ).rejects.toMatchObject({
+      status: HttpStatus.CONFLICT,
+      code: ERROR_CODES.TIME_SLOT_OVERLAP,
+    });
+    expect(findMany).toHaveBeenCalledWith(expect.not.objectContaining({ where: { isActive: true } }));
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('rejects creating or updating an inactive slot overlapping another inactive slot', async () => {
+    const otherSlotId = '22222222-2222-4222-8222-222222222222';
+    const tx = {
+      $queryRaw: jest.fn(async () => makeLockedSlot('10:00', '12:00', false)),
+      session: { count: jest.fn(async () => 0) },
+      timeSlot: {
+        findMany: jest.fn(async () => [
+          { ...makeSlot('14:00', '16:00', false), id: otherSlotId },
+        ]),
+        update: jest.fn(),
+      },
+    };
+
+    await expect(
+      new TimeSlotsService(makeMockPrisma(tx)).updateTimeSlot(SLOT_ID, {
+        startsAt: '15:00',
+        endsAt: '17:00',
+      }),
+    ).rejects.toMatchObject({
+      status: HttpStatus.CONFLICT,
+      code: ERROR_CODES.TIME_SLOT_OVERLAP,
+    });
+    expect(tx.timeSlot.update).not.toHaveBeenCalled();
+  });
+
+  it('excludes self when updating a slot and accepts adjacent ranges against inactive slots', async () => {
+    const findMany = jest.fn(async () => [
+      { ...makeSlot('16:00', '18:00', false), id: '22222222-2222-4222-8222-222222222222' },
+    ]);
+    const update = jest.fn(async () => makeSlot('14:00', '16:00', false));
+    const tx = {
+      $queryRaw: jest.fn(async () => makeLockedSlot('12:00', '14:00', false)),
+      session: { count: jest.fn(async () => 0) },
+      timeSlot: { findMany, update },
+    };
+
+    const updated = await new TimeSlotsService(makeMockPrisma(tx)).updateTimeSlot(SLOT_ID, {
+      startsAt: '14:00',
+      endsAt: '16:00',
+    });
+    expect(findMany).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { id: { not: SLOT_ID } } }),
+    );
+    expect(updated.startsAt).toBe('14:00');
+    expect(updated.endsAt).toBe('16:00');
+  });
 });
+

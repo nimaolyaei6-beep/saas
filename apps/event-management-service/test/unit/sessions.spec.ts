@@ -855,4 +855,96 @@ describe('SessionsService & Event aggregate lifecycle', () => {
       }),
     );
   });
+
+  it('lists tenant sessions for a date range with optional eventId filter and statuses', async () => {
+    const findMany = jest.fn(async () => [
+      {
+        id: SESSION_ID,
+        status: 'SCHEDULED',
+        sessionDate: new Date('2027-02-10T00:00:00.000Z'),
+        event: {
+          id: EVENT_ID,
+          tenantId: TENANT_ID,
+          title: 'Winter Gala',
+          category: 'CONCERT',
+          status: 'PUBLISHED',
+          salesStartAt: new Date('2027-01-15T10:00:00.000Z'),
+        },
+        venue: { id: VENUE_ID, name: 'Main Hall', city: 'Tehran' },
+        timeSlot: {
+          id: SLOT_ID,
+          startsAt: new Date('1970-01-01T18:00:00.000Z'),
+          endsAt: new Date('1970-01-01T20:00:00.000Z'),
+        },
+      },
+    ]);
+    const prisma = { session: { findMany } } as unknown as PrismaService;
+    const service = new SessionsService(prisma, makeMockTicketingClient());
+
+    const res = await service.listTenantSessionsForDateRange({
+      tenantId: TENANT_ID,
+      from: '2027-02-01',
+      to: '2027-02-28',
+      eventId: EVENT_ID,
+    });
+
+    expect(findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          sessionDate: {
+            gte: new Date('2027-02-01T00:00:00.000Z'),
+            lte: new Date('2027-02-28T00:00:00.000Z'),
+          },
+          event: { tenantId: TENANT_ID, id: EVENT_ID },
+        },
+      }),
+    );
+    expect(res.sessions).toEqual([
+      {
+        sessionId: SESSION_ID,
+        eventId: EVENT_ID,
+        tenantId: TENANT_ID,
+        eventTitle: 'Winter Gala',
+        eventCategory: 'CONCERT',
+        eventStatus: 'PUBLISHED',
+        sessionStatus: 'SCHEDULED',
+        salesStartAt: '2027-01-15T10:00:00.000Z',
+        venueId: VENUE_ID,
+        venueName: 'Main Hall',
+        venueCity: 'Tehran',
+        timeSlotId: SLOT_ID,
+        slotDate: '2027-02-10',
+        startTime: '18:00',
+        endTime: '20:00',
+      },
+    ]);
+  });
+
+  it('rejects listTenantSessionsForDateRange when from > to or date is not a valid calendar date', async () => {
+    const findMany = jest.fn(async () => []);
+    const prisma = { session: { findMany } } as unknown as PrismaService;
+    const service = new SessionsService(prisma, makeMockTicketingClient());
+
+    await expect(
+      service.listTenantSessionsForDateRange({
+        tenantId: TENANT_ID,
+        from: '2027-03-01',
+        to: '2027-02-01',
+      }),
+    ).rejects.toMatchObject({
+      status: HttpStatus.BAD_REQUEST,
+      code: ERROR_CODES.VALIDATION_ERROR,
+    });
+
+    await expect(
+      service.listTenantSessionsForDateRange({
+        tenantId: TENANT_ID,
+        from: '2027-02-30',
+        to: '2027-03-01',
+      }),
+    ).rejects.toThrow();
+
+    expect(findMany).not.toHaveBeenCalled();
+  });
 });
+

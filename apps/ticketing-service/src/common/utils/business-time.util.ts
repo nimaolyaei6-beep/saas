@@ -129,6 +129,10 @@ export function getTehranMonthKey(instant: Date): string {
   return formatDateInTehran(instant).slice(0, 7);
 }
 
+export function getTehranYearKey(instant: Date): string {
+  return formatDateInTehran(instant).slice(0, 4);
+}
+
 export function addDaysToDateOnly(dateStr: string, days: number): string {
   const parsed = parseIsoDateOnly(dateStr);
   if (!parsed) {

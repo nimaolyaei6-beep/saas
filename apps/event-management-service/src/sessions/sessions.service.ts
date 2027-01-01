@@ -30,6 +30,7 @@ import {
   TicketingClientService,
   type TicketingSeatSnapshot,
 } from '../ticketing-client/ticketing-client.service.js';
+import type { InternalTenantSessionsByDateRangeDto } from './dto/internal-batch-session-metadata.dto.js';
 import type { CreateSessionDto, UpdateSessionDto } from './dto/session.dto.js';
 
 export interface SessionResponse {
@@ -268,6 +269,63 @@ export class SessionsService {
         timeSlot: { select: { id: true, startsAt: true, endsAt: true } },
       },
     });
+    return {
+      sessions: sessions.map((session) => ({
+        sessionId: session.id,
+        eventId: session.event.id,
+        tenantId: session.event.tenantId,
+        eventTitle: session.event.title,
+        eventCategory: session.event.category,
+        eventStatus: session.event.status,
+        sessionStatus: session.status,
+        salesStartAt: session.event.salesStartAt?.toISOString() ?? null,
+        venueId: session.venue.id,
+        venueName: session.venue.name,
+        venueCity: session.venue.city,
+        timeSlotId: session.timeSlot.id,
+        slotDate: formatDateOnly(session.sessionDate),
+        startTime: formatTimeToHHMM(session.timeSlot.startsAt),
+        endTime: formatTimeToHHMM(session.timeSlot.endsAt),
+      })),
+    };
+  }
+
+  async listTenantSessionsForDateRange(dto: InternalTenantSessionsByDateRangeDto) {
+    const fromDate = dateStringToPrismaDate(dto.from);
+    const toDate = dateStringToPrismaDate(dto.to);
+    if (fromDate.getTime() > toDate.getTime()) {
+      throw new AppException(
+        ERROR_CODES.VALIDATION_ERROR,
+        'from date cannot be after to date',
+        HttpStatus.BAD_REQUEST,
+      );
+    }
+
+    const sessions = await this.prisma.session.findMany({
+      where: {
+        sessionDate: { gte: fromDate, lte: toDate },
+        event: {
+          tenantId: dto.tenantId,
+          ...(dto.eventId ? { id: dto.eventId } : {}),
+        },
+      },
+      include: {
+        event: {
+          select: {
+            id: true,
+            tenantId: true,
+            title: true,
+            category: true,
+            status: true,
+            salesStartAt: true,
+          },
+        },
+        venue: { select: { id: true, name: true, city: true } },
+        timeSlot: { select: { id: true, startsAt: true, endsAt: true } },
+      },
+      orderBy: [{ sessionDate: 'asc' }, { timeSlot: { startsAt: 'asc' } }, { id: 'asc' }],
+    });
+
     return {
       sessions: sessions.map((session) => ({
         sessionId: session.id,

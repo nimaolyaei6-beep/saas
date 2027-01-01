@@ -290,8 +290,9 @@ export class SegmentsService {
 
   /**
    * Builds the tenant-isolated SQL predicate matching validated segment rules.
-   * All criteria are combined with AND; eventCategories uses OR; minPurchaseCount
-   * and minTotalSpent evaluate against the customer's total Tenant profile stats.
+   * All criteria are combined with AND; eventCategories uses OR across all cities;
+   * when `city` is set, minPurchaseCount and minTotalSpent apply strictly to purchases
+   * in that city (requiring >= 1 purchase in that city).
    */
   buildSegmentWhereSql(tenantId: string, rules: SegmentRules): Prisma.Sql {
     const conditions: Prisma.Sql[] = [
@@ -308,12 +309,6 @@ export class SegmentsService {
           Prisma.sql`COALESCE(SUM(ph_city."amount"), 0) >= ${rules.minTotalSpent}::numeric(38, 0)`,
         );
       }
-      if (rules.eventCategories !== undefined && rules.eventCategories.length > 0) {
-        const categoryParams = rules.eventCategories.map((cat) => Prisma.sql`${cat}`);
-        havingConditions.push(
-          Prisma.sql`BOOL_OR(ph_city."event_category" IN (${Prisma.join(categoryParams)}))`,
-        );
-      }
 
       conditions.push(Prisma.sql`EXISTS (
         SELECT 1
@@ -324,17 +319,16 @@ export class SegmentsService {
         GROUP BY ph_city."user_id"
         HAVING ${Prisma.join(havingConditions, ' AND ')}
       )`);
-      return Prisma.join(conditions, ' AND ');
-    }
+    } else {
+      if (rules.minPurchaseCount !== undefined) {
+        conditions.push(Prisma.sql`ap."purchase_count" >= ${rules.minPurchaseCount}`);
+      }
 
-    if (rules.minPurchaseCount !== undefined) {
-      conditions.push(Prisma.sql`ap."purchase_count" >= ${rules.minPurchaseCount}`);
-    }
-
-    if (rules.minTotalSpent !== undefined) {
-      conditions.push(
-        Prisma.sql`ap."total_spent" >= ${rules.minTotalSpent}::numeric(38, 0)`,
-      );
+      if (rules.minTotalSpent !== undefined) {
+        conditions.push(
+          Prisma.sql`ap."total_spent" >= ${rules.minTotalSpent}::numeric(38, 0)`,
+        );
+      }
     }
 
     if (rules.eventCategories !== undefined && rules.eventCategories.length > 0) {

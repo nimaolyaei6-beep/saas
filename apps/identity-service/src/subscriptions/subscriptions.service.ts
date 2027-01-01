@@ -61,6 +61,7 @@ export function mapSubscriptionToResponse(
     plan: {
       ...mapPlanToResponse(subscription.plan),
       name: subscription.planNameAtPurchase,
+      price: subscription.priceAtPurchase.toFixed(2),
       maxActiveEvents: subscription.maxActiveEventsAtPurchase,
       maxCampaignsPerMonth: subscription.maxCampaignsPerMonthAtPurchase,
     },

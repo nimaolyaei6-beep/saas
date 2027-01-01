@@ -433,4 +433,128 @@ describe('CampaignsService', () => {
     expect(bounds.monthStart.toISOString()).toBe('2026-12-31T20:30:00.000Z');
     expect(bounds.nextMonthStart.toISOString()).toBe('2027-01-31T20:30:00.000Z');
   });
+
+  it('sanitizes and persists failureReason on FAILED delivery results and clears it on SUCCESS', async () => {
+    const updates: Array<Record<string, unknown>> = [];
+    const makeTx = (status: 'PENDING') => ({
+      $queryRaw: jest.fn(async () => [{ locked: '' }]),
+      campaign: {
+        findUnique: jest.fn(async () => ({
+          id: CAMPAIGN_1,
+          tenantId: TENANT_A,
+          status: 'PROCESSING',
+        })),
+        update: jest.fn(async () => undefined),
+      },
+      campaignRecipient: {
+        findUnique: jest
+          .fn()
+          .mockResolvedValueOnce(null as never)
+          .mockResolvedValueOnce({ status, resultMessageId: null } as never),
+        update: jest.fn(async ({ data }: { data: Record<string, unknown> }) => {
+          updates.push(data);
+        }),
+        findMany: jest.fn(async () => [{ status: 'FAILED' }]),
+      },
+    });
+
+    const failedTx = makeTx('PENDING');
+    const failedService = new CampaignsService(
+      { $transaction: jest.fn(async (fn: (c: unknown) => Promise<unknown>) => fn(failedTx)) } as never,
+      {} as never,
+      {} as never,
+      makeIdentityClient() as never,
+    );
+    const overlongSecret = `  Bearer secret-token-123 ${'x'.repeat(1100)}  `;
+    await failedService.applyDeliveryResult({
+      tenantId: TENANT_A,
+      resultMessageId: MSG_1,
+      campaignId: CAMPAIGN_1,
+      recipientUserId: USER_1,
+      status: 'FAILED',
+      attemptedAt: '2026-12-28T12:00:00Z',
+      errorMessage: overlongSecret,
+    });
+    expect(typeof updates[0].failureReason).toBe('string');
+    expect((updates[0].failureReason as string).length).toBeLessThanOrEqual(1000);
+    expect(updates[0].failureReason as string).not.toContain('secret-token-123');
+
+    const successTx = makeTx('PENDING');
+    const successService = new CampaignsService(
+      { $transaction: jest.fn(async (fn: (c: unknown) => Promise<unknown>) => fn(successTx)) } as never,
+      {} as never,
+      {} as never,
+      makeIdentityClient() as never,
+    );
+    await successService.applyDeliveryResult({
+      tenantId: TENANT_A,
+      resultMessageId: MSG_2,
+      campaignId: CAMPAIGN_1,
+      recipientUserId: USER_1,
+      status: 'SUCCESS',
+      attemptedAt: '2026-12-28T12:05:00Z',
+      errorMessage: 'should be ignored on success',
+    });
+    expect(updates[1].failureReason).toBeNull();
+  });
+
+  it('returns only organizer-facing recipient fields without outbox or message ID diagnostics', async () => {
+    const findMany = jest.fn(async (_args: unknown) => [
+      { userId: USER_1, status: 'FAILED', failureReason: 'SMS gateway rejected number' },
+      { userId: '55555555-5555-4555-8555-555555555555', status: 'SUCCESS', failureReason: 'stale' },
+      { userId: '66666666-6666-4666-8666-666666666666', status: 'PENDING', failureReason: null },
+    ]);
+    const prisma = {
+      campaign: { findFirst: jest.fn(async () => ({ id: CAMPAIGN_1 })) },
+      $transaction: jest.fn(async (ops: Array<Promise<unknown>>) => Promise.all(ops)),
+      campaignRecipient: {
+        findMany,
+        count: jest.fn(async () => 3),
+      },
+    };
+    const identity = {
+      batchLookupUsers: jest.fn(async () => new Map([[USER_1, 'Ali Rezaei']])),
+    };
+
+    const result = await new CampaignsService(
+      prisma as never,
+      {} as never,
+      {} as never,
+      identity as never,
+    ).listCampaignRecipients(TENANT_A, CAMPAIGN_1, { page: 1, limit: 20 });
+
+    expect(findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        select: { userId: true, status: true, failureReason: true },
+      }),
+    );
+    expect(result.items).toEqual([
+      {
+        userId: USER_1,
+        fullName: 'Ali Rezaei',
+        status: 'FAILED',
+        failureReason: 'SMS gateway rejected number',
+      },
+      {
+        userId: '55555555-5555-4555-8555-555555555555',
+        fullName: null,
+        status: 'SUCCESS',
+        failureReason: null,
+      },
+      {
+        userId: '66666666-6666-4666-8666-666666666666',
+        fullName: null,
+        status: 'PENDING',
+        failureReason: null,
+      },
+    ]);
+    for (const item of result.items) {
+      expect(Object.keys(item).sort()).toEqual([
+        'failureReason',
+        'fullName',
+        'status',
+        'userId',
+      ]);
+    }
+  });
 });

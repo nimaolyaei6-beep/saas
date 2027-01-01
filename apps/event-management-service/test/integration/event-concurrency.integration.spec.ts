@@ -82,12 +82,12 @@ describe('Event Management PostgreSQL concurrency & constraints (DB integration,
     savePoster: async () => ({
       posterKey: '00000000-0000-4000-8000-000000000001.png',
       contentType: 'image/png',
-      posterUrl: '/api/v1/public/events/posters/00000000-0000-4000-8000-000000000001.png',
+      posterUrl: '/api/v1/event-management/public/events/posters/00000000-0000-4000-8000-000000000001.png',
     }),
     readPoster: async () => ({ buffer: Buffer.alloc(0), contentType: 'image/png' }),
     deletePoster: async () => undefined,
     buildPublicPosterUrl: (key: string | null | undefined) =>
-      key ? `/api/v1/public/events/posters/${key}` : null,
+      key ? `/api/v1/event-management/public/events/posters/${key}` : null,
   } as unknown as PosterStorageService;
   const eventsService = new EventsService(prismaService, ticketingClient, posterStorage);
   const sessionsService = new SessionsService(prismaService, ticketingClient);

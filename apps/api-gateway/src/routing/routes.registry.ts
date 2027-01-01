@@ -36,12 +36,12 @@ function defineServiceRoutes(
  *
  * Excluded intentionally (never exposed through the API Gateway):
  * - 5 microservice /health endpoints
- * - 9 internal service-to-service endpoints guarded by InternalServiceKeyGuard
+ * - 10 internal service-to-service endpoints guarded by InternalServiceKeyGuard
  * - Downstream Swagger /docs endpoints
  *
- * Total: 87 externally routable routes
+ * Total: 88 externally routable routes
  * - identity: 20
- * - event-management: 39
+ * - event-management: 40
  * - ticketing: 9
  * - audience: 15
  * - notification: 4
@@ -217,7 +217,7 @@ export const ROUTE_REGISTRY: readonly GatewayRouteDefinition[] = Object.freeze([
   ]),
 
   // ---------------------------------------------------------------------------
-  // Event Management Service (39 external routes)
+  // Event Management Service (40 external routes)
   // ---------------------------------------------------------------------------
   ...defineServiceRoutes('event-management', [
     {
@@ -228,7 +228,15 @@ export const ROUTE_REGISTRY: readonly GatewayRouteDefinition[] = Object.freeze([
       authorization: 'Public (@Public on controller)',
       summary: 'List published public events',
     },
-    // Static prefix registered before dynamic /public/events/:eventId
+    // Static routes registered before dynamic /public/events/:eventId
+    {
+      method: 'GET',
+      path: '/public/events/cities',
+      controller: 'PublicEventsController',
+      authMode: 'PUBLIC',
+      authorization: 'Public (@Public on controller)',
+      summary: 'List distinct venue cities with scheduled sessions for published events',
+    },
     {
       method: 'GET',
       path: '/public/events/posters/:posterKey',

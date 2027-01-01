@@ -35,6 +35,7 @@ export interface ApplyDeliveryResultInput {
   recipientUserId: string;
   status: FinalDeliveryResultStatus;
   attemptedAt: string;
+  errorMessage?: string | null;
 }
 
 export type ApplyDeliveryResultOutcome =
@@ -75,18 +76,18 @@ export interface CampaignResponse {
 }
 
 export interface CampaignRecipientResponse {
-  campaignId: string;
   userId: string;
-  fullName?: string | null;
+  fullName: string | null;
   status: CampaignRecipientStatus;
-  createdAt: Date;
-  requestMessageId: string;
-  requestPublishedAt: Date | null;
-  requestPublishAttempts: number;
-  requestNextPublishAt: Date | null;
-  requestLastPublishError: string | null;
-  resultMessageId: string | null;
-  resultReceivedAt: Date | null;
+  failureReason: string | null;
+}
+
+function normalizeFailureReason(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') {
+    return null;
+  }
+  const sanitized = redactSensitiveText(raw).trim();
+  return sanitized.length > 0 ? sanitized.slice(0, 1000) : null;
 }
 
 function mapCampaign(
@@ -121,31 +122,22 @@ function mapCampaign(
   };
 }
 
-function mapRecipient(row: {
-  campaignId: string;
-  userId: string;
-  status: CampaignRecipientStatus;
-  createdAt: Date;
-  requestMessageId: string;
-  requestPublishedAt: Date | null;
-  requestPublishAttempts: number;
-  requestNextPublishAt: Date | null;
-  requestLastPublishError: string | null;
-  resultMessageId: string | null;
-  resultReceivedAt: Date | null;
-}): CampaignRecipientResponse {
+function mapOrganizerRecipient(
+  row: {
+    userId: string;
+    status: CampaignRecipientStatus;
+    failureReason: string | null;
+  },
+  fullName: string | null,
+): CampaignRecipientResponse {
   return {
-    campaignId: row.campaignId,
     userId: row.userId,
+    fullName,
     status: row.status,
-    createdAt: row.createdAt,
-    requestMessageId: row.requestMessageId,
-    requestPublishedAt: row.requestPublishedAt,
-    requestPublishAttempts: row.requestPublishAttempts,
-    requestNextPublishAt: row.requestNextPublishAt,
-    requestLastPublishError: row.requestLastPublishError,
-    resultMessageId: row.resultMessageId,
-    resultReceivedAt: row.resultReceivedAt,
+    failureReason:
+      row.status === CampaignRecipientStatus.FAILED
+        ? (row.failureReason ?? null)
+        : null,
   };
 }
 
@@ -393,6 +385,11 @@ export class CampaignsService {
         orderBy: [{ createdAt: 'asc' }, { userId: 'asc' }],
         skip,
         take: query.limit,
+        select: {
+          userId: true,
+          status: true,
+          failureReason: true,
+        },
       }),
       this.prisma.campaignRecipient.count({ where: { campaignId } }),
     ]);
@@ -402,10 +399,9 @@ export class CampaignsService {
     );
 
     return {
-      items: recipients.map((row) => ({
-        ...mapRecipient(row),
-        fullName: nameMap.get(row.userId) ?? null,
-      })),
+      items: recipients.map((row) =>
+        mapOrganizerRecipient(row, nameMap.get(row.userId) ?? null),
+      ),
       meta: buildPaginationMeta(query.page, query.limit, total),
     };
   }
@@ -478,6 +474,10 @@ export class CampaignsService {
         input.status === 'SUCCESS'
           ? CampaignRecipientStatus.SUCCESS
           : CampaignRecipientStatus.FAILED;
+      const failureReason =
+        nextRecipientStatus === CampaignRecipientStatus.FAILED
+          ? normalizeFailureReason(input.errorMessage)
+          : null;
 
       await tx.campaignRecipient.update({
         where: {
@@ -490,6 +490,7 @@ export class CampaignsService {
           status: nextRecipientStatus,
           resultMessageId: input.resultMessageId,
           resultReceivedAt: receivedAt,
+          failureReason,
         },
       });
 

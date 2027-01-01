@@ -268,7 +268,7 @@ describe('AudienceMessagingConsumerService', () => {
 
   it('accepts only final SUCCESS/FAILED CampaignDeliveryResult statuses and DLQs SENT/DELIVERED or rejected messages', async () => {
     const campaigns = {
-      applyDeliveryResult: jest.fn(async () => ({
+      applyDeliveryResult: jest.fn(async (_input: unknown) => ({
         kind: 'APPLIED',
         campaignStatus: 'COMPLETED',
         completedAt: new Date(),
@@ -319,6 +319,28 @@ describe('AudienceMessagingConsumerService', () => {
         Buffer.from(JSON.stringify(baseResult)),
       ),
     ).toMatchObject({ action: 'DLQ', reason: 'Tenant mismatch for campaign' });
+
+    await consumer.processCampaignDeliveryResultMessage(
+      Buffer.from(
+        JSON.stringify({
+          ...baseResult,
+          data: {
+            ...baseResult.data,
+            status: 'FAILED',
+            errorMessage: 'Downstream SMS provider rejected recipient',
+          },
+        }),
+      ),
+    );
+    expect(campaigns.applyDeliveryResult).toHaveBeenLastCalledWith({
+      tenantId: TENANT_A,
+      resultMessageId: MSG_ID,
+      campaignId: CAMPAIGN_1,
+      recipientUserId: USER_1,
+      status: 'FAILED',
+      attemptedAt: '2026-12-28T12:04:55Z',
+      errorMessage: 'Downstream SMS provider rejected recipient',
+    });
   });
 
   it('computes bounded exponential backoff for consumer reconnects', () => {

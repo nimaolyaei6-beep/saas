@@ -48,6 +48,7 @@ export type CampaignRecipientMinAggregateOutputType = {
   requestClaimExpiresAt: Date | null
   resultMessageId: string | null
   resultReceivedAt: Date | null
+  failureReason: string | null
 }
 
 export type CampaignRecipientMaxAggregateOutputType = {
@@ -64,6 +65,7 @@ export type CampaignRecipientMaxAggregateOutputType = {
   requestClaimExpiresAt: Date | null
   resultMessageId: string | null
   resultReceivedAt: Date | null
+  failureReason: string | null
 }
 
 export type CampaignRecipientCountAggregateOutputType = {
@@ -80,6 +82,7 @@ export type CampaignRecipientCountAggregateOutputType = {
   requestClaimExpiresAt: number
   resultMessageId: number
   resultReceivedAt: number
+  failureReason: number
   _all: number
 }
 
@@ -106,6 +109,7 @@ export type CampaignRecipientMinAggregateInputType = {
   requestClaimExpiresAt?: true
   resultMessageId?: true
   resultReceivedAt?: true
+  failureReason?: true
 }
 
 export type CampaignRecipientMaxAggregateInputType = {
@@ -122,6 +126,7 @@ export type CampaignRecipientMaxAggregateInputType = {
   requestClaimExpiresAt?: true
   resultMessageId?: true
   resultReceivedAt?: true
+  failureReason?: true
 }
 
 export type CampaignRecipientCountAggregateInputType = {
@@ -138,6 +143,7 @@ export type CampaignRecipientCountAggregateInputType = {
   requestClaimExpiresAt?: true
   resultMessageId?: true
   resultReceivedAt?: true
+  failureReason?: true
   _all?: true
 }
 
@@ -241,6 +247,7 @@ export type CampaignRecipientGroupByOutputType = {
   requestClaimExpiresAt: Date | null
   resultMessageId: string | null
   resultReceivedAt: Date | null
+  failureReason: string | null
   _count: CampaignRecipientCountAggregateOutputType | null
   _avg: CampaignRecipientAvgAggregateOutputType | null
   _sum: CampaignRecipientSumAggregateOutputType | null
@@ -280,6 +287,7 @@ export type CampaignRecipientWhereInput = {
   requestClaimExpiresAt?: Prisma.DateTimeNullableFilter<"CampaignRecipient"> | Date | string | null
   resultMessageId?: Prisma.UuidNullableFilter<"CampaignRecipient"> | string | null
   resultReceivedAt?: Prisma.DateTimeNullableFilter<"CampaignRecipient"> | Date | string | null
+  failureReason?: Prisma.StringNullableFilter<"CampaignRecipient"> | string | null
   campaign?: Prisma.XOR<Prisma.CampaignScalarRelationFilter, Prisma.CampaignWhereInput>
 }
 
@@ -297,6 +305,7 @@ export type CampaignRecipientOrderByWithRelationInput = {
   requestClaimExpiresAt?: Prisma.SortOrderInput | Prisma.SortOrder
   resultMessageId?: Prisma.SortOrderInput | Prisma.SortOrder
   resultReceivedAt?: Prisma.SortOrderInput | Prisma.SortOrder
+  failureReason?: Prisma.SortOrderInput | Prisma.SortOrder
   campaign?: Prisma.CampaignOrderByWithRelationInput
 }
 
@@ -318,6 +327,7 @@ export type CampaignRecipientWhereUniqueInput = Prisma.AtLeast<{
   requestClaimToken?: Prisma.UuidNullableFilter<"CampaignRecipient"> | string | null
   requestClaimExpiresAt?: Prisma.DateTimeNullableFilter<"CampaignRecipient"> | Date | string | null
   resultReceivedAt?: Prisma.DateTimeNullableFilter<"CampaignRecipient"> | Date | string | null
+  failureReason?: Prisma.StringNullableFilter<"CampaignRecipient"> | string | null
   campaign?: Prisma.XOR<Prisma.CampaignScalarRelationFilter, Prisma.CampaignWhereInput>
 }, "campaignId_userId" | "requestMessageId" | "resultMessageId">
 
@@ -335,6 +345,7 @@ export type CampaignRecipientOrderByWithAggregationInput = {
   requestClaimExpiresAt?: Prisma.SortOrderInput | Prisma.SortOrder
   resultMessageId?: Prisma.SortOrderInput | Prisma.SortOrder
   resultReceivedAt?: Prisma.SortOrderInput | Prisma.SortOrder
+  failureReason?: Prisma.SortOrderInput | Prisma.SortOrder
   _count?: Prisma.CampaignRecipientCountOrderByAggregateInput
   _avg?: Prisma.CampaignRecipientAvgOrderByAggregateInput
   _max?: Prisma.CampaignRecipientMaxOrderByAggregateInput
@@ -359,6 +370,7 @@ export type CampaignRecipientScalarWhereWithAggregatesInput = {
   requestClaimExpiresAt?: Prisma.DateTimeNullableWithAggregatesFilter<"CampaignRecipient"> | Date | string | null
   resultMessageId?: Prisma.UuidNullableWithAggregatesFilter<"CampaignRecipient"> | string | null
   resultReceivedAt?: Prisma.DateTimeNullableWithAggregatesFilter<"CampaignRecipient"> | Date | string | null
+  failureReason?: Prisma.StringNullableWithAggregatesFilter<"CampaignRecipient"> | string | null
 }
 
 export type CampaignRecipientCreateInput = {
@@ -374,6 +386,7 @@ export type CampaignRecipientCreateInput = {
   requestClaimExpiresAt?: Date | string | null
   resultMessageId?: string | null
   resultReceivedAt?: Date | string | null
+  failureReason?: string | null
   campaign: Prisma.CampaignCreateNestedOneWithoutRecipientsInput
 }
 
@@ -391,6 +404,7 @@ export type CampaignRecipientUncheckedCreateInput = {
   requestClaimExpiresAt?: Date | string | null
   resultMessageId?: string | null
   resultReceivedAt?: Date | string | null
+  failureReason?: string | null
 }
 
 export type CampaignRecipientUpdateInput = {
@@ -406,6 +420,7 @@ export type CampaignRecipientUpdateInput = {
   requestClaimExpiresAt?: Prisma.NullableDateTimeFieldUpdateOperationsInput | Date | string | null
   resultMessageId?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
   resultReceivedAt?: Prisma.NullableDateTimeFieldUpdateOperationsInput | Date | string | null
+  failureReason?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
   campaign?: Prisma.CampaignUpdateOneRequiredWithoutRecipientsNestedInput
 }
 
@@ -423,6 +438,7 @@ export type CampaignRecipientUncheckedUpdateInput = {
   requestClaimExpiresAt?: Prisma.NullableDateTimeFieldUpdateOperationsInput | Date | string | null
   resultMessageId?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
   resultReceivedAt?: Prisma.NullableDateTimeFieldUpdateOperationsInput | Date | string | null
+  failureReason?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
 }
 
 export type CampaignRecipientCreateManyInput = {
@@ -439,6 +455,7 @@ export type CampaignRecipientCreateManyInput = {
   requestClaimExpiresAt?: Date | string | null
   resultMessageId?: string | null
   resultReceivedAt?: Date | string | null
+  failureReason?: string | null
 }
 
 export type CampaignRecipientUpdateManyMutationInput = {
@@ -454,6 +471,7 @@ export type CampaignRecipientUpdateManyMutationInput = {
   requestClaimExpiresAt?: Prisma.NullableDateTimeFieldUpdateOperationsInput | Date | string | null
   resultMessageId?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
   resultReceivedAt?: Prisma.NullableDateTimeFieldUpdateOperationsInput | Date | string | null
+  failureReason?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
 }
 
 export type CampaignRecipientUncheckedUpdateManyInput = {
@@ -470,6 +488,7 @@ export type CampaignRecipientUncheckedUpdateManyInput = {
   requestClaimExpiresAt?: Prisma.NullableDateTimeFieldUpdateOperationsInput | Date | string | null
   resultMessageId?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
   resultReceivedAt?: Prisma.NullableDateTimeFieldUpdateOperationsInput | Date | string | null
+  failureReason?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
 }
 
 export type CampaignRecipientListRelationFilter = {
@@ -501,6 +520,7 @@ export type CampaignRecipientCountOrderByAggregateInput = {
   requestClaimExpiresAt?: Prisma.SortOrder
   resultMessageId?: Prisma.SortOrder
   resultReceivedAt?: Prisma.SortOrder
+  failureReason?: Prisma.SortOrder
 }
 
 export type CampaignRecipientAvgOrderByAggregateInput = {
@@ -521,6 +541,7 @@ export type CampaignRecipientMaxOrderByAggregateInput = {
   requestClaimExpiresAt?: Prisma.SortOrder
   resultMessageId?: Prisma.SortOrder
   resultReceivedAt?: Prisma.SortOrder
+  failureReason?: Prisma.SortOrder
 }
 
 export type CampaignRecipientMinOrderByAggregateInput = {
@@ -537,6 +558,7 @@ export type CampaignRecipientMinOrderByAggregateInput = {
   requestClaimExpiresAt?: Prisma.SortOrder
   resultMessageId?: Prisma.SortOrder
   resultReceivedAt?: Prisma.SortOrder
+  failureReason?: Prisma.SortOrder
 }
 
 export type CampaignRecipientSumOrderByAggregateInput = {
@@ -602,6 +624,7 @@ export type CampaignRecipientCreateWithoutCampaignInput = {
   requestClaimExpiresAt?: Date | string | null
   resultMessageId?: string | null
   resultReceivedAt?: Date | string | null
+  failureReason?: string | null
 }
 
 export type CampaignRecipientUncheckedCreateWithoutCampaignInput = {
@@ -617,6 +640,7 @@ export type CampaignRecipientUncheckedCreateWithoutCampaignInput = {
   requestClaimExpiresAt?: Date | string | null
   resultMessageId?: string | null
   resultReceivedAt?: Date | string | null
+  failureReason?: string | null
 }
 
 export type CampaignRecipientCreateOrConnectWithoutCampaignInput = {
@@ -662,6 +686,7 @@ export type CampaignRecipientScalarWhereInput = {
   requestClaimExpiresAt?: Prisma.DateTimeNullableFilter<"CampaignRecipient"> | Date | string | null
   resultMessageId?: Prisma.UuidNullableFilter<"CampaignRecipient"> | string | null
   resultReceivedAt?: Prisma.DateTimeNullableFilter<"CampaignRecipient"> | Date | string | null
+  failureReason?: Prisma.StringNullableFilter<"CampaignRecipient"> | string | null
 }
 
 export type CampaignRecipientCreateManyCampaignInput = {
@@ -677,6 +702,7 @@ export type CampaignRecipientCreateManyCampaignInput = {
   requestClaimExpiresAt?: Date | string | null
   resultMessageId?: string | null
   resultReceivedAt?: Date | string | null
+  failureReason?: string | null
 }
 
 export type CampaignRecipientUpdateWithoutCampaignInput = {
@@ -692,6 +718,7 @@ export type CampaignRecipientUpdateWithoutCampaignInput = {
   requestClaimExpiresAt?: Prisma.NullableDateTimeFieldUpdateOperationsInput | Date | string | null
   resultMessageId?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
   resultReceivedAt?: Prisma.NullableDateTimeFieldUpdateOperationsInput | Date | string | null
+  failureReason?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
 }
 
 export type CampaignRecipientUncheckedUpdateWithoutCampaignInput = {
@@ -707,6 +734,7 @@ export type CampaignRecipientUncheckedUpdateWithoutCampaignInput = {
   requestClaimExpiresAt?: Prisma.NullableDateTimeFieldUpdateOperationsInput | Date | string | null
   resultMessageId?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
   resultReceivedAt?: Prisma.NullableDateTimeFieldUpdateOperationsInput | Date | string | null
+  failureReason?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
 }
 
 export type CampaignRecipientUncheckedUpdateManyWithoutCampaignInput = {
@@ -722,6 +750,7 @@ export type CampaignRecipientUncheckedUpdateManyWithoutCampaignInput = {
   requestClaimExpiresAt?: Prisma.NullableDateTimeFieldUpdateOperationsInput | Date | string | null
   resultMessageId?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
   resultReceivedAt?: Prisma.NullableDateTimeFieldUpdateOperationsInput | Date | string | null
+  failureReason?: Prisma.NullableStringFieldUpdateOperationsInput | string | null
 }
 
 
@@ -740,6 +769,7 @@ export type CampaignRecipientSelect<ExtArgs extends runtime.Types.Extensions.Int
   requestClaimExpiresAt?: boolean
   resultMessageId?: boolean
   resultReceivedAt?: boolean
+  failureReason?: boolean
   campaign?: boolean | Prisma.CampaignDefaultArgs<ExtArgs>
 }, ExtArgs["result"]["campaignRecipient"]>
 
@@ -757,6 +787,7 @@ export type CampaignRecipientSelectCreateManyAndReturn<ExtArgs extends runtime.T
   requestClaimExpiresAt?: boolean
   resultMessageId?: boolean
   resultReceivedAt?: boolean
+  failureReason?: boolean
   campaign?: boolean | Prisma.CampaignDefaultArgs<ExtArgs>
 }, ExtArgs["result"]["campaignRecipient"]>
 
@@ -774,6 +805,7 @@ export type CampaignRecipientSelectUpdateManyAndReturn<ExtArgs extends runtime.T
   requestClaimExpiresAt?: boolean
   resultMessageId?: boolean
   resultReceivedAt?: boolean
+  failureReason?: boolean
   campaign?: boolean | Prisma.CampaignDefaultArgs<ExtArgs>
 }, ExtArgs["result"]["campaignRecipient"]>
 
@@ -791,9 +823,10 @@ export type CampaignRecipientSelectScalar = {
   requestClaimExpiresAt?: boolean
   resultMessageId?: boolean
   resultReceivedAt?: boolean
+  failureReason?: boolean
 }
 
-export type CampaignRecipientOmit<ExtArgs extends runtime.Types.Extensions.InternalArgs = runtime.Types.Extensions.DefaultArgs> = runtime.Types.Extensions.GetOmit<"campaignId" | "userId" | "status" | "createdAt" | "requestMessageId" | "requestPublishedAt" | "requestPublishAttempts" | "requestNextPublishAt" | "requestLastPublishError" | "requestClaimToken" | "requestClaimExpiresAt" | "resultMessageId" | "resultReceivedAt", ExtArgs["result"]["campaignRecipient"]>
+export type CampaignRecipientOmit<ExtArgs extends runtime.Types.Extensions.InternalArgs = runtime.Types.Extensions.DefaultArgs> = runtime.Types.Extensions.GetOmit<"campaignId" | "userId" | "status" | "createdAt" | "requestMessageId" | "requestPublishedAt" | "requestPublishAttempts" | "requestNextPublishAt" | "requestLastPublishError" | "requestClaimToken" | "requestClaimExpiresAt" | "resultMessageId" | "resultReceivedAt" | "failureReason", ExtArgs["result"]["campaignRecipient"]>
 export type CampaignRecipientInclude<ExtArgs extends runtime.Types.Extensions.InternalArgs = runtime.Types.Extensions.DefaultArgs> = {
   campaign?: boolean | Prisma.CampaignDefaultArgs<ExtArgs>
 }
@@ -823,6 +856,7 @@ export type $CampaignRecipientPayload<ExtArgs extends runtime.Types.Extensions.I
     requestClaimExpiresAt: Date | null
     resultMessageId: string | null
     resultReceivedAt: Date | null
+    failureReason: string | null
   }, ExtArgs["result"]["campaignRecipient"]>
   composites: {}
 }
@@ -1260,6 +1294,7 @@ export interface CampaignRecipientFieldRefs {
   readonly requestClaimExpiresAt: Prisma.FieldRef<"CampaignRecipient", 'DateTime'>
   readonly resultMessageId: Prisma.FieldRef<"CampaignRecipient", 'String'>
   readonly resultReceivedAt: Prisma.FieldRef<"CampaignRecipient", 'DateTime'>
+  readonly failureReason: Prisma.FieldRef<"CampaignRecipient", 'String'>
 }
     
 

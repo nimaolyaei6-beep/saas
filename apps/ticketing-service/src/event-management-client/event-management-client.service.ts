@@ -416,8 +416,109 @@ export class EventManagementClientService {
   }
 
   /**
+   * Lists authoritative tenant sessions within [from, to] session dates via Event Management's
+   * internal endpoint. Degrades gracefully to [] on transient errors.
+   */
+  async listTenantSessionsByDateRange(
+    tenantId: string,
+    from: string,
+    to: string,
+    eventId?: string,
+  ): Promise<SessionBatchMetadataItem[]> {
+    if (!isUUID(tenantId, '4')) {
+      return [];
+    }
+    if (eventId !== undefined && !isUUID(eventId, '4')) {
+      return [];
+    }
+
+    const baseUrl = this.configService.get('EVENT_MANAGEMENT_SERVICE_URL', {
+      infer: true,
+    });
+    const internalServiceKey = this.configService.get('INTERNAL_SERVICE_KEY', {
+      infer: true,
+    });
+    const timeoutMs = this.configService.get('SERVICE_HTTP_TIMEOUT_MS', {
+      infer: true,
+    });
+
+    try {
+      const payload = await fetchJsonWithTimeout({
+        url: `${baseUrl}/api/v1/internal/sessions/tenant-by-date-range`,
+        init: {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            [INTERNAL_SERVICE_KEY_HEADER]: internalServiceKey,
+          },
+          body: JSON.stringify({
+            tenantId,
+            from,
+            to,
+            ...(eventId ? { eventId } : {}),
+          }),
+        },
+        timeoutMs,
+        logger: this.logger,
+        operationLabel: 'Event Management tenant sessions by date range',
+        unavailableCode: ERROR_CODES.EVENT_MANAGEMENT_SERVICE_UNAVAILABLE,
+        unavailableMessage: 'Unable to fetch tenant sessions by date range',
+      });
+
+      const data = (payload as Record<string, unknown> | null)?.data as
+        | Record<string, unknown>
+        | undefined;
+      const sessions = Array.isArray(data?.sessions) ? data.sessions : [];
+      const result: SessionBatchMetadataItem[] = [];
+
+      for (const raw of sessions) {
+        if (typeof raw !== 'object' || raw === null) {
+          continue;
+        }
+        const rec = raw as Record<string, unknown>;
+        if (
+          typeof rec.sessionId !== 'string' ||
+          typeof rec.eventId !== 'string' ||
+          typeof rec.tenantId !== 'string' ||
+          rec.tenantId !== tenantId ||
+          typeof rec.eventTitle !== 'string'
+        ) {
+          continue;
+        }
+        result.push({
+          sessionId: rec.sessionId,
+          eventId: rec.eventId,
+          tenantId: rec.tenantId,
+          eventTitle: rec.eventTitle,
+          eventCategory: typeof rec.eventCategory === 'string' ? rec.eventCategory : '',
+          eventStatus: typeof rec.eventStatus === 'string' ? rec.eventStatus : '',
+          sessionStatus: typeof rec.sessionStatus === 'string' ? rec.sessionStatus : '',
+          salesStartAt: typeof rec.salesStartAt === 'string' ? rec.salesStartAt : null,
+          venueId: typeof rec.venueId === 'string' ? rec.venueId : '',
+          venueName: typeof rec.venueName === 'string' ? rec.venueName : '',
+          venueCity: typeof rec.venueCity === 'string' ? rec.venueCity : null,
+          timeSlotId: typeof rec.timeSlotId === 'string' ? rec.timeSlotId : '',
+          slotDate: typeof rec.slotDate === 'string' ? rec.slotDate : '',
+          startTime: typeof rec.startTime === 'string' ? rec.startTime : '',
+          endTime: typeof rec.endTime === 'string' ? rec.endTime : '',
+        });
+      }
+
+      return result;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.logger.warn(
+        `Event Management listTenantSessionsByDateRange degraded gracefully: ${message}`,
+      );
+      return [];
+    }
+  }
+
+  /**
    * Lists tenant events using the caller's Authorization header so dashboard analytics
-   * can include zero-sales events. Degrades gracefully to [] on errors.
+   * can include zero-sales events. Event Management returns a raw EventResponse[] array
+   * wrapped in the standard { success: true, data: [...] } envelope.
+   * Degrades gracefully to [] on errors.
    */
   async listTenantEventsForAnalytics(
     tenantId: string,
@@ -434,60 +535,50 @@ export class EventManagementClientService {
       infer: true,
     });
 
-    const events: TenantEventSummaryItem[] = [];
-    const maxPages = 5;
-
-    for (let page = 1; page <= maxPages; page += 1) {
-      try {
-        const payload = await fetchJsonWithTimeout({
-          url: `${baseUrl}/api/v1/tenants/${encodeURIComponent(tenantId)}/events?page=${page}&limit=100`,
-          init: {
-            method: 'GET',
-            headers: {
-              Authorization: authorizationHeader,
-            },
+    try {
+      const payload = await fetchJsonWithTimeout({
+        url: `${baseUrl}/api/v1/tenants/${encodeURIComponent(tenantId)}/events`,
+        init: {
+          method: 'GET',
+          headers: {
+            Authorization: authorizationHeader,
           },
-          timeoutMs,
-          logger: this.logger,
-          operationLabel: 'Event Management tenant events for analytics',
-          unavailableCode: ERROR_CODES.EVENT_MANAGEMENT_SERVICE_UNAVAILABLE,
-          unavailableMessage: 'Unable to fetch tenant events for analytics',
-        });
+        },
+        timeoutMs,
+        logger: this.logger,
+        operationLabel: 'Event Management tenant events for analytics',
+        unavailableCode: ERROR_CODES.EVENT_MANAGEMENT_SERVICE_UNAVAILABLE,
+        unavailableMessage: 'Unable to fetch tenant events for analytics',
+      });
 
-        const data = (payload as Record<string, unknown> | null)?.data as
-          | Record<string, unknown>
-          | undefined;
-        const items = Array.isArray(data?.items) ? data.items : [];
-        for (const raw of items) {
-          if (typeof raw !== 'object' || raw === null) {
-            continue;
-          }
-          const rec = raw as Record<string, unknown>;
-          if (typeof rec.id === 'string' && typeof rec.title === 'string') {
-            events.push({
-              id: rec.id,
-              title: rec.title,
-              category: typeof rec.category === 'string' ? rec.category : '',
-              status: typeof rec.status === 'string' ? rec.status : '',
-            });
-          }
-        }
-        const totalPages =
-          typeof data?.totalPages === 'number' && Number.isFinite(data.totalPages)
-            ? data.totalPages
-            : 1;
-        if (page >= totalPages || items.length === 0) {
-          break;
-        }
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        this.logger.warn(
-          `Event Management listTenantEventsForAnalytics degraded gracefully on page ${page}: ${message}`,
-        );
-        break;
+      const envelope = payload as Record<string, unknown> | null;
+      if (!envelope || envelope.success !== true || !Array.isArray(envelope.data)) {
+        return [];
       }
-    }
 
-    return events;
+      const events: TenantEventSummaryItem[] = [];
+      for (const raw of envelope.data) {
+        if (typeof raw !== 'object' || raw === null) {
+          continue;
+        }
+        const rec = raw as Record<string, unknown>;
+        if (typeof rec.id === 'string' && typeof rec.title === 'string') {
+          events.push({
+            id: rec.id,
+            title: rec.title,
+            category: typeof rec.category === 'string' ? rec.category : '',
+            status: typeof rec.status === 'string' ? rec.status : '',
+          });
+        }
+      }
+
+      return events;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.logger.warn(
+        `Event Management listTenantEventsForAnalytics degraded gracefully: ${message}`,
+      );
+      return [];
+    }
   }
 }

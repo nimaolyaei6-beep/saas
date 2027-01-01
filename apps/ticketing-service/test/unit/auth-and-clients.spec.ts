@@ -215,4 +215,100 @@ describe('Ticketing auth guards and downstream HTTP clients', () => {
       code: ERROR_CODES.EVENT_MANAGEMENT_SERVICE_UNAVAILABLE,
     });
   });
+
+  it('parses array envelope in listTenantEventsForAnalytics with a single request', async () => {
+    const client = new EventManagementClientService(makeConfig());
+    const fetchSpy = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        success: true,
+        data: [
+          {
+            id: '55555555-5555-4555-8555-555555555555',
+            title: 'Zero Sales Concert',
+            category: 'CONCERT',
+            status: 'PUBLISHED',
+          },
+        ],
+      }),
+    } as unknown as Response);
+
+    const events = await client.listTenantEventsForAnalytics(TENANT_ID, 'Bearer jwt-token');
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(String(fetchSpy.mock.calls[0][0])).toBe(
+      `http://event:3002/api/v1/tenants/${TENANT_ID}/events`,
+    );
+    expect(events).toEqual([
+      {
+        id: '55555555-5555-4555-8555-555555555555',
+        title: 'Zero Sales Concert',
+        category: 'CONCERT',
+        status: 'PUBLISHED',
+      },
+    ]);
+  });
+
+  it('fetches authoritative tenant sessions by date range and filters out cross-tenant rows', async () => {
+    const client = new EventManagementClientService(makeConfig());
+    const fetchSpy = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        success: true,
+        data: {
+          sessions: [
+            {
+              sessionId: SESSION_ID,
+              eventId: '55555555-5555-4555-8555-555555555555',
+              tenantId: TENANT_ID,
+              eventTitle: 'Own Event',
+              eventCategory: 'CONCERT',
+              eventStatus: 'PUBLISHED',
+              sessionStatus: 'SCHEDULED',
+              salesStartAt: null,
+              venueId: '77777777-7777-4777-8777-777777777777',
+              venueName: 'Hall A',
+              venueCity: 'Tehran',
+              timeSlotId: '88888888-8888-4888-8888-888888888888',
+              slotDate: '2027-01-10',
+              startTime: '14:00',
+              endTime: '16:00',
+            },
+            {
+              sessionId: '66666666-6666-4666-8666-666666666666',
+              eventId: '55555555-5555-4555-8555-555555555555',
+              tenantId: OTHER_USER_ID,
+              eventTitle: 'Foreign Event',
+              eventCategory: 'CONCERT',
+              eventStatus: 'PUBLISHED',
+              sessionStatus: 'SCHEDULED',
+              salesStartAt: null,
+              venueId: '77777777-7777-4777-8777-777777777777',
+              venueName: 'Hall B',
+              venueCity: 'Shiraz',
+              timeSlotId: '88888888-8888-4888-8888-888888888888',
+              slotDate: '2027-01-10',
+              startTime: '16:00',
+              endTime: '18:00',
+            },
+          ],
+        },
+      }),
+    } as unknown as Response);
+
+    const sessions = await client.listTenantSessionsByDateRange(
+      TENANT_ID,
+      '2027-01-01',
+      '2027-01-31',
+    );
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(String(fetchSpy.mock.calls[0][0])).toBe(
+      'http://event:3002/api/v1/internal/sessions/tenant-by-date-range',
+    );
+    expect(sessions).toHaveLength(1);
+    expect(sessions[0].sessionId).toBe(SESSION_ID);
+    expect(sessions[0].eventStatus).toBe('PUBLISHED');
+    expect(sessions[0].sessionStatus).toBe('SCHEDULED');
+  });
 });

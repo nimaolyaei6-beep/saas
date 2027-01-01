@@ -9,6 +9,7 @@ import {
   getTehranDateRangeUtcBounds,
   getTehranMonthKey,
   getTehranSaturdayWeekKey,
+  getTehranYearKey,
   parseIsoDateOnly,
 } from '../common/utils/business-time.util.js';
 import { formatBigInt } from '../common/utils/money.util.js';
@@ -26,6 +27,7 @@ import {
 
 export interface CanonicalPaidOrderInput {
   orderId: string;
+  userId: string;
   eventId: string;
   eventTitle: string;
   eventCategory: string;
@@ -33,7 +35,6 @@ export interface CanonicalPaidOrderInput {
   venueCitySnapshot: string | null;
   totalAmount: bigint;
   seatsCount: number;
-  orderCreatedAt: Date;
   payments: ReadonlyArray<{
     status: PaymentStatus;
     paidAt: Date | null;
@@ -42,6 +43,7 @@ export interface CanonicalPaidOrderInput {
 
 export interface CanonicalPaidOrderRecord {
   orderId: string;
+  userId: string;
   eventId: string;
   eventTitle: string;
   eventCategory: string;
@@ -54,8 +56,9 @@ export interface CanonicalPaidOrderRecord {
 
 /**
  * Deduplicates payment rows per PAID order so retry attempts never double-count revenue.
- * Uses the latest SUCCESS Payment.paidAt timestamp (falling back to order.createdAt only
- * if a legacy row somehow lacks a SUCCESS payment paidAt).
+ * Strictly requires a SUCCESS Payment with a non-null paidAt timestamp; orders without
+ * a valid SUCCESS payment paidAt are excluded (never falling back to order.createdAt).
+ * When multiple valid SUCCESS payments exist, the latest paidAt wins.
  */
 export function selectCanonicalPaidOrders(
   rows: readonly CanonicalPaidOrderInput[],
@@ -73,11 +76,15 @@ export function selectCanonicalPaidOrders(
       }
     }
 
-    const resolvedPaidAt = canonicalPaidAt ?? row.orderCreatedAt;
+    if (!canonicalPaidAt) {
+      continue;
+    }
+
     const existing = byOrderId.get(row.orderId);
-    if (!existing || resolvedPaidAt.getTime() > existing.paidAt.getTime()) {
+    if (!existing || canonicalPaidAt.getTime() > existing.paidAt.getTime()) {
       byOrderId.set(row.orderId, {
         orderId: row.orderId,
+        userId: row.userId,
         eventId: row.eventId,
         eventTitle: row.eventTitle,
         eventCategory: row.eventCategory,
@@ -85,7 +92,7 @@ export function selectCanonicalPaidOrders(
         venueCitySnapshot: row.venueCitySnapshot,
         totalAmount: row.totalAmount,
         seatsCount: row.seatsCount,
-        paidAt: resolvedPaidAt,
+        paidAt: canonicalPaidAt,
       });
     }
   }
@@ -130,6 +137,8 @@ function getBucketKey(paidAt: Date, groupBy: DashboardGroupBy): string {
       return getTehranSaturdayWeekKey(paidAt);
     case DashboardGroupBy.MONTH:
       return getTehranMonthKey(paidAt);
+    case DashboardGroupBy.YEAR:
+      return getTehranYearKey(paidAt);
     case DashboardGroupBy.DAY:
     default:
       return formatDateInTehran(paidAt);
@@ -183,9 +192,12 @@ export function buildDashboardAnalyticsFromRows(params: BuildDashboardAnalyticsP
     });
   }
 
+  const uniqueCustomerIds = new Set<string>();
+
   for (const order of inRangeOrders) {
     grossRevenue += order.totalAmount;
     soldSeatsCount += order.seatsCount;
+    uniqueCustomerIds.add(order.userId);
 
     const bucketKey = getBucketKey(order.paidAt, params.groupBy);
     const seriesEntry = seriesMap.get(bucketKey) ?? {
@@ -200,7 +212,8 @@ export function buildDashboardAnalyticsFromRows(params: BuildDashboardAnalyticsP
     seriesMap.set(bucketKey, seriesEntry);
 
     const metadata = params.sessionMetadataMap.get(order.sessionId);
-    const resolvedCity = order.venueCitySnapshot ?? metadata?.venueCity ?? null;
+    const trimmedSnapshotCity = order.venueCitySnapshot?.trim() ?? '';
+    const resolvedCity = trimmedSnapshotCity.length > 0 ? trimmedSnapshotCity : null;
     const cityKey = resolvedCity ?? '__UNKNOWN__';
     const cityEntry = cityMap.get(cityKey) ?? {
       city: resolvedCity,
@@ -229,6 +242,7 @@ export function buildDashboardAnalyticsFromRows(params: BuildDashboardAnalyticsP
   }
 
   const paidOrdersCount = inRangeOrders.length;
+  const uniqueCustomers = uniqueCustomerIds.size;
   const averageOrderValue =
     paidOrdersCount > 0 ? grossRevenue / BigInt(paidOrdersCount) : 0n;
 
@@ -273,6 +287,8 @@ export function buildDashboardAnalyticsFromRows(params: BuildDashboardAnalyticsP
       sessionId: cap.sessionId,
       eventId: metadata?.eventId ?? null,
       eventTitle: metadata?.eventTitle ?? null,
+      eventStatus: metadata?.eventStatus ?? null,
+      sessionStatus: metadata?.sessionStatus ?? null,
       venueName: metadata?.venueName ?? null,
       venueCity: metadata?.venueCity ?? null,
       slotDate: metadata?.slotDate ?? null,
@@ -316,6 +332,7 @@ export function buildDashboardAnalyticsFromRows(params: BuildDashboardAnalyticsP
       grossRevenue: formatBigInt(grossRevenue),
       paidOrdersCount,
       soldSeatsCount,
+      uniqueCustomers,
       averageOrderValue: formatBigInt(averageOrderValue),
       ordersByStatus: params.ordersByStatus,
     },
@@ -362,24 +379,20 @@ export class DashboardAnalyticsService {
 
     const { startUtc, endExclusiveUtc } = getTehranDateRangeUtcBounds(from, to);
 
+    // Date semantics across dashboard sections:
+    // - Paid metrics, series, salesByCity, and eventPerformance use Payment.paidAt (Asia/Tehran [from, to]).
+    // - ordersByStatus uses Order.createdAt (Asia/Tehran [from, to]).
+    // - sessionCapacity uses authoritative session slotDate in [from, to] from Event Management.
     const paidWhere = {
       tenantId,
       status: OrderStatus.PAID,
       ...(query.eventId ? { eventId: query.eventId } : {}),
-      OR: [
-        {
-          payments: {
-            some: {
-              status: PaymentStatus.SUCCESS,
-              paidAt: { gte: startUtc, lt: endExclusiveUtc },
-            },
-          },
+      payments: {
+        some: {
+          status: PaymentStatus.SUCCESS,
+          paidAt: { gte: startUtc, lt: endExclusiveUtc },
         },
-        {
-          payments: { none: { status: PaymentStatus.SUCCESS, paidAt: { not: null } } },
-          createdAt: { gte: startUtc, lt: endExclusiveUtc },
-        },
-      ],
+      },
     };
 
     const orderBaseWhere = {
@@ -387,29 +400,34 @@ export class DashboardAnalyticsService {
       ...(query.eventId ? { eventId: query.eventId } : {}),
     };
 
-    const [paidOrdersRaw, statusCounts, recentOrdersRaw, tenantSessionsRaw] =
+    const orderStatusWhere = {
+      ...orderBaseWhere,
+      createdAt: { gte: startUtc, lt: endExclusiveUtc },
+    };
+
+    const [paidOrdersRaw, statusCounts, recentOrdersRaw] =
       await this.prisma.$transaction([
         this.prisma.order.findMany({
           where: paidWhere,
           select: {
             id: true,
+            userId: true,
             eventId: true,
             eventTitle: true,
             eventCategory: true,
             sessionId: true,
             venueCitySnapshot: true,
             totalAmount: true,
-            createdAt: true,
             _count: { select: { items: true } },
             payments: {
-              where: { status: PaymentStatus.SUCCESS },
+              where: { status: PaymentStatus.SUCCESS, paidAt: { not: null } },
               select: { status: true, paidAt: true },
             },
           },
         }),
         this.prisma.order.groupBy({
           by: ['status'],
-          where: orderBaseWhere,
+          where: orderStatusWhere,
           orderBy: { status: 'asc' },
           _count: { _all: true },
         }),
@@ -429,17 +447,12 @@ export class DashboardAnalyticsService {
             createdAt: true,
             _count: { select: { items: true } },
             payments: {
-              where: { status: PaymentStatus.SUCCESS },
+              where: { status: PaymentStatus.SUCCESS, paidAt: { not: null } },
               orderBy: { paidAt: 'desc' },
               take: 1,
               select: { paidAt: true },
             },
           },
-        }),
-        this.prisma.order.findMany({
-          where: orderBaseWhere,
-          distinct: ['sessionId'],
-          select: { sessionId: true },
         }),
       ]);
 
@@ -457,6 +470,7 @@ export class DashboardAnalyticsService {
     const canonicalPaidOrders = selectCanonicalPaidOrders(
       paidOrdersRaw.map((order) => ({
         orderId: order.id,
+        userId: order.userId,
         eventId: order.eventId,
         eventTitle: order.eventTitle,
         eventCategory: order.eventCategory,
@@ -464,29 +478,68 @@ export class DashboardAnalyticsService {
         venueCitySnapshot: order.venueCitySnapshot,
         totalAmount: order.totalAmount,
         seatsCount: order._count.items,
-        orderCreatedAt: order.createdAt,
         payments: order.payments,
       })),
     );
 
-    const sessionIds = [
+    const [authoritativeSessions, rawTenantEvents, buyerNameMap] = await Promise.all([
+      this.eventManagementClient.listTenantSessionsByDateRange(
+        tenantId,
+        from,
+        to,
+        query.eventId,
+      ),
+      this.eventManagementClient.listTenantEventsForAnalytics(
+        tenantId,
+        authorizationHeader,
+      ),
+      this.identityClient.batchLookupUsers(recentOrdersRaw.map((o) => o.userId)),
+    ]);
+
+    const sessionMetadataMap = new Map<string, SessionBatchMetadataItem>();
+    for (const item of authoritativeSessions) {
+      if (item.tenantId === tenantId) {
+        sessionMetadataMap.set(item.sessionId, item);
+      }
+    }
+
+    const extraSessionIds = [
       ...new Set([
         ...canonicalPaidOrders.map((o) => o.sessionId),
-        ...tenantSessionsRaw.map((s) => s.sessionId),
         ...recentOrdersRaw.map((o) => o.sessionId),
       ]),
+    ].filter((sessionId) => !sessionMetadataMap.has(sessionId));
+
+    if (extraSessionIds.length > 0) {
+      const extraMetadata =
+        await this.eventManagementClient.getBatchSessionMetadata(extraSessionIds);
+      for (const [sessionId, item] of extraMetadata.entries()) {
+        if (item.tenantId === tenantId) {
+          sessionMetadataMap.set(sessionId, item);
+        }
+      }
+    }
+
+    const capacitySessionIds = [
+      ...new Set(
+        authoritativeSessions
+          .filter((item) => item.tenantId === tenantId)
+          .map((item) => item.sessionId),
+      ),
     ];
 
-    // Live DB-clock seat capacity excluding expired reservations
-    let sessionCapacityRows: Array<{
-      sessionId: string;
-      totalSeats: number;
-      soldSeats: number;
-      activeReservedSeats: number;
-      availableSeats: number;
-    }> = [];
+    // Live DB-clock seat capacity excluding expired reservations for authoritative sessions
+    const capacityBySessionId = new Map<
+      string,
+      {
+        totalSeats: number;
+        soldSeats: number;
+        activeReservedSeats: number;
+        availableSeats: number;
+      }
+    >();
 
-    if (sessionIds.length > 0) {
+    if (capacitySessionIds.length > 0) {
       const rows = await this.prisma.$queryRaw<
         Array<{
           session_id: string;
@@ -508,27 +561,30 @@ export class DashboardAnalyticsService {
                OR (status = 'RESERVED' AND (reserved_until IS NULL OR reserved_until <= NOW()))
           )::bigint AS available_seats
         FROM session_seats
-        WHERE session_id = ANY(${sessionIds}::uuid[])
+        WHERE session_id = ANY(${capacitySessionIds}::uuid[])
         GROUP BY session_id
       `;
 
-      sessionCapacityRows = rows.map((row) => ({
-        sessionId: row.session_id,
-        totalSeats: Number(row.total_seats),
-        soldSeats: Number(row.sold_seats),
-        activeReservedSeats: Number(row.active_reserved_seats),
-        availableSeats: Number(row.available_seats),
-      }));
+      for (const row of rows) {
+        capacityBySessionId.set(row.session_id, {
+          totalSeats: Number(row.total_seats),
+          soldSeats: Number(row.sold_seats),
+          activeReservedSeats: Number(row.active_reserved_seats),
+          availableSeats: Number(row.available_seats),
+        });
+      }
     }
 
-    const [sessionMetadataMap, rawTenantEvents, buyerNameMap] = await Promise.all([
-      this.eventManagementClient.getBatchSessionMetadata(sessionIds),
-      this.eventManagementClient.listTenantEventsForAnalytics(
-        tenantId,
-        authorizationHeader,
-      ),
-      this.identityClient.batchLookupUsers(recentOrdersRaw.map((o) => o.userId)),
-    ]);
+    const sessionCapacityRows = capacitySessionIds.map((sessionId) => {
+      const counts = capacityBySessionId.get(sessionId);
+      return {
+        sessionId,
+        totalSeats: counts?.totalSeats ?? 0,
+        soldSeats: counts?.soldSeats ?? 0,
+        activeReservedSeats: counts?.activeReservedSeats ?? 0,
+        availableSeats: counts?.availableSeats ?? 0,
+      };
+    });
 
     const filteredTenantEvents = query.eventId
       ? rawTenantEvents.filter((ev) => ev.id === query.eventId)

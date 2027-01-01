@@ -19,6 +19,13 @@ export class PublicEventsController {
     return this.eventsService.listPublishedEvents(query);
   }
 
+  @Get('cities')
+  @ResponseMessage('Available event cities retrieved successfully')
+  @ApiOperation({ summary: 'List distinct venue cities with scheduled sessions for published events' })
+  listPublishedEventCities() {
+    return this.eventsService.listPublishedEventCities();
+  }
+
   @Get('posters/:posterKey')
   @ApiOperation({ summary: 'Serve a public event poster image' })
   async getPoster(

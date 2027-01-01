@@ -226,7 +226,7 @@ describe('Segment rules validation and evaluation', () => {
     expect(prisma.segment.update).not.toHaveBeenCalled();
   });
 
-  it('validates city rule trimming and evaluates city-scoped criteria strictly against that city', () => {
+  it('validates city rule trimming, scopes count/spend to city, and keeps eventCategories global across all cities', () => {
     expect(parseSegmentRules({ city: '   ' }).success).toBe(false);
     const parsed = parseSegmentRules({
       city: '  Tehran  ',
@@ -238,7 +238,7 @@ describe('Segment rules validation and evaluation', () => {
     if (!parsed.success) return;
     expect(parsed.data.city).toBe('Tehran');
 
-    // Matches only when Tehran purchases satisfy ALL rules together
+    // Matches when Tehran purchases satisfy count/spend and CONCERT was bought in Tehran
     expect(
       doesProfileMatchSegmentRules(parsed.data, {
         purchaseCount: 3,
@@ -252,7 +252,21 @@ describe('Segment rules validation and evaluation', () => {
       }),
     ).toBe(true);
 
-    // Fails because CONCERT and high spend occurred in Shiraz, not Tehran
+    // Matches when Tehran satisfies count/spend AND CONCERT was bought globally in Shiraz
+    expect(
+      doesProfileMatchSegmentRules(parsed.data, {
+        purchaseCount: 3,
+        totalSpent: '10000',
+        purchasedCategories: ['CONCERT', 'THEATER'],
+        purchases: [
+          { city: 'Tehran', eventCategory: 'THEATER', amount: '3000' },
+          { city: 'Tehran', eventCategory: 'THEATER', amount: '2500' },
+          { city: 'Shiraz', eventCategory: 'CONCERT', amount: '4500' },
+        ],
+      }),
+    ).toBe(true);
+
+    // Fails when Tehran spend is below minTotalSpent even though global spend + CONCERT satisfy criteria
     expect(
       doesProfileMatchSegmentRules(parsed.data, {
         purchaseCount: 3,
@@ -262,6 +276,20 @@ describe('Segment rules validation and evaluation', () => {
           { city: 'Tehran', eventCategory: 'THEATER', amount: '1000' },
           { city: 'Tehran', eventCategory: 'THEATER', amount: '1000' },
           { city: 'Shiraz', eventCategory: 'CONCERT', amount: '8000' },
+        ],
+      }),
+    ).toBe(false);
+
+    // Fails when Tehran purchase count is below minPurchaseCount
+    expect(
+      doesProfileMatchSegmentRules(parsed.data, {
+        purchaseCount: 3,
+        totalSpent: '10000',
+        purchasedCategories: ['CONCERT', 'THEATER'],
+        purchases: [
+          { city: 'Tehran', eventCategory: 'THEATER', amount: '6000' },
+          { city: 'Shiraz', eventCategory: 'CONCERT', amount: '2000' },
+          { city: 'Shiraz', eventCategory: 'COMEDY', amount: '2000' },
         ],
       }),
     ).toBe(false);
@@ -279,11 +307,25 @@ describe('Segment rules validation and evaluation', () => {
       }),
     ).toBe(false);
 
+    // Fails when customer has Tehran count/spend but no CONCERT purchase in any city
+    expect(
+      doesProfileMatchSegmentRules(parsed.data, {
+        purchaseCount: 2,
+        totalSpent: '10000',
+        purchasedCategories: ['THEATER'],
+        purchases: [
+          { city: 'Tehran', eventCategory: 'THEATER', amount: '5000' },
+          { city: 'Tehran', eventCategory: 'THEATER', amount: '5000' },
+        ],
+      }),
+    ).toBe(false);
+
     const service = new SegmentsService({} as never);
     const whereSql = service.buildSegmentWhereSql(TENANT_A, parsed.data);
     expect(whereSql.sql).toContain('ph_city');
     expect(whereSql.sql).toContain('GROUP BY');
     expect(whereSql.sql).toContain('HAVING');
-    expect(whereSql.sql).toContain('BOOL_OR');
+    expect(whereSql.sql).not.toContain('BOOL_OR');
+    expect(whereSql.sql).toContain('ph."event_category" IN');
   });
 });
