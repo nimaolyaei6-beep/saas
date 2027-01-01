@@ -87,23 +87,34 @@ describe('RouteMatcher', () => {
     expect(unread?.upstreamPathname).toBe('/api/v1/notifications/unread');
   });
 
-  it('rewrites deep multi-parameter routes with exactly one /api/v1 prefix', () => {
+  it('rewrites deep multi-parameter routes with exactly one /api/v1 prefix and rejects removed delivery-attempts route', () => {
     const match = matcher.match('GET', [
       'api',
       'v1',
-      'notification',
+      'audience',
       'tenants',
       't-1',
       'campaigns',
       'c-2',
       'recipients',
-      'u-3',
-      'delivery-attempts',
     ]);
-    expect(match?.route.service).toBe('notification');
-    expect(match?.upstreamPathname).toBe(
-      '/api/v1/tenants/t-1/campaigns/c-2/recipients/u-3/delivery-attempts',
-    );
+    expect(match?.route.service).toBe('audience');
+    expect(match?.upstreamPathname).toBe('/api/v1/tenants/t-1/campaigns/c-2/recipients');
+
+    expect(
+      matcher.match('GET', [
+        'api',
+        'v1',
+        'notification',
+        'tenants',
+        't-1',
+        'campaigns',
+        'c-2',
+        'recipients',
+        'u-3',
+        'delivery-attempts',
+      ]),
+    ).toBeNull();
   });
 
   it('rejects unknown paths and wrong HTTP methods', () => {

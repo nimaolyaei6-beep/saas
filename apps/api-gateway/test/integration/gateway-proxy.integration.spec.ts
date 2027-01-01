@@ -298,17 +298,25 @@ describe('API Gateway proxy integration', () => {
     expect(auRes.body.url).toBe('/api/v1/tenants/t-1/campaigns?page=2&limit=10');
     expect(audience.recorded[0].headers.authorization).toBe('Bearer token-abc');
 
-    // Notification GET (deep multi-param route)
-    const ntRes = await sendRawRequest(
+    // Prohibited organizer delivery-attempt history route must NOT be proxied
+    const blockedNtRes = await sendRawRequest(
       gatewayBaseUrl,
       'GET',
       '/api/v1/notification/tenants/t1/campaigns/c2/recipients/u3/delivery-attempts',
       { headers: { Authorization: 'Bearer token-xyz' } },
     );
-    expect(ntRes.status).toBe(200);
-    expect(ntRes.body.url).toBe(
-      '/api/v1/tenants/t1/campaigns/c2/recipients/u3/delivery-attempts',
+    expect(blockedNtRes.status).toBe(404);
+    expect(notification.recorded).toHaveLength(0);
+
+    // Valid customer notification route still proxies
+    const ntRes = await sendRawRequest(
+      gatewayBaseUrl,
+      'GET',
+      '/api/v1/notification/notifications',
+      { headers: { Authorization: 'Bearer token-xyz' } },
     );
+    expect(ntRes.status).toBe(200);
+    expect(ntRes.body.url).toBe('/api/v1/notifications');
     expect(notification.recorded[0].headers.authorization).toBe('Bearer token-xyz');
   });
 

@@ -674,4 +674,176 @@ describe('Dashboard analytics helpers', () => {
       occupancyPercent: 0,
     });
   });
+
+  it('excludes sales_closed = true seats from dashboard available_seats SQL and preserves Cases 1-6 capacity and occupancy semantics', async () => {
+    const nowMs = Date.parse('2027-01-02T12:00:00.000Z');
+    const capturedSql: string[] = [];
+
+    // Evaluate a seat row using the exact SQL FILTER predicates verified below
+    const evaluateSeatCapacitySql = (
+      rows: Array<{
+        status: 'AVAILABLE' | 'RESERVED' | 'SOLD';
+        salesClosed: boolean;
+        reservedUntil: Date | null;
+      }>,
+    ) => {
+      const totalSeats = rows.length;
+      const soldSeats = rows.filter((r) => r.status === 'SOLD').length;
+      const activeReservedSeats = rows.filter(
+        (r) =>
+          r.status === 'RESERVED' &&
+          r.reservedUntil !== null &&
+          r.reservedUntil.getTime() > nowMs,
+      ).length;
+      const availableSeats = rows.filter(
+        (r) =>
+          r.salesClosed === false &&
+          (r.status === 'AVAILABLE' ||
+            (r.status === 'RESERVED' &&
+              (r.reservedUntil === null || r.reservedUntil.getTime() <= nowMs))),
+      ).length;
+      return { totalSeats, soldSeats, activeReservedSeats, availableSeats };
+    };
+
+    const queryRaw = jest.fn(async (strings: TemplateStringsArray, ..._values: unknown[]) => {
+      const sql = strings.join(' ? ').replace(/\s+/g, ' ').trim();
+      capturedSql.push(sql);
+      const mixed = evaluateSeatCapacitySql([
+        // Case 1: Normal AVAILABLE (sales_closed = false)
+        { status: 'AVAILABLE', salesClosed: false, reservedUntil: null },
+        // Case 2: Sales-closed AVAILABLE (sales_closed = true)
+        { status: 'AVAILABLE', salesClosed: true, reservedUntil: null },
+        // Case 3: SOLD (closed and open)
+        { status: 'SOLD', salesClosed: false, reservedUntil: null },
+        { status: 'SOLD', salesClosed: true, reservedUntil: null },
+        // Case 4: Active RESERVED
+        {
+          status: 'RESERVED',
+          salesClosed: false,
+          reservedUntil: new Date(nowMs + 5 * 60_000),
+        },
+        // Case 5a: Expired RESERVED (open)
+        {
+          status: 'RESERVED',
+          salesClosed: false,
+          reservedUntil: new Date(nowMs - 5 * 60_000),
+        },
+        // Case 5b: Expired RESERVED (sales_closed = true)
+        {
+          status: 'RESERVED',
+          salesClosed: true,
+          reservedUntil: new Date(nowMs - 5 * 60_000),
+        },
+      ]);
+      return [
+        {
+          session_id: SESSION_2,
+          total_seats: BigInt(mixed.totalSeats),
+          sold_seats: BigInt(mixed.soldSeats),
+          active_reserved_seats: BigInt(mixed.activeReservedSeats),
+          available_seats: BigInt(mixed.availableSeats),
+        },
+      ];
+    });
+
+    const prisma = {
+      $transaction: jest.fn(async (ops: Promise<unknown>[]) => Promise.all(ops)),
+      $queryRaw: queryRaw,
+      order: {
+        findMany: jest.fn(async () => []),
+        groupBy: jest.fn(async () => []),
+      },
+    } as unknown as PrismaService;
+
+    const eventClient = {
+      listTenantSessionsByDateRange: jest.fn(async () => [
+        {
+          sessionId: SESSION_2,
+          eventId: EVENT_ID,
+          tenantId: TENANT_ID,
+          eventTitle: 'Closed & Open Mix',
+          eventCategory: 'CONCERT',
+          eventStatus: 'PUBLISHED',
+          sessionStatus: 'CANCELLED',
+          salesStartAt: null,
+          venueId: '77777777-7777-4777-8777-777777777777',
+          venueName: 'Main Hall',
+          venueCity: 'Tehran',
+          timeSlotId: '88888888-8888-4888-8888-888888888888',
+          slotDate: '2027-01-02',
+          startTime: '18:00',
+          endTime: '20:00',
+        },
+      ]),
+      getBatchSessionMetadata: jest.fn(async () => new Map()),
+      listTenantEventsForAnalytics: jest.fn(async () => []),
+    } as unknown as EventManagementClientService;
+
+    const service = new DashboardAnalyticsService(prisma, eventClient, makeIdentityClient());
+    const result = await service.getDashboardAnalytics(TENANT_ID, {
+      from: '2027-01-01',
+      to: '2027-01-05',
+      groupBy: DashboardGroupBy.DAY,
+    });
+
+    expect(queryRaw).toHaveBeenCalledTimes(1);
+    const sql = capturedSql[0] ?? '';
+    expect(sql).toContain('COUNT(*)::bigint AS total_seats');
+    expect(sql).toContain("COUNT(*) FILTER (WHERE status = 'SOLD')::bigint AS sold_seats");
+    expect(sql).toContain(
+      "COUNT(*) FILTER ( WHERE status = 'RESERVED' AND reserved_until IS NOT NULL AND reserved_until > NOW() )::bigint AS active_reserved_seats",
+    );
+    expect(sql).toContain(
+      "COUNT(*) FILTER ( WHERE sales_closed = false AND ( status = 'AVAILABLE' OR (status = 'RESERVED' AND (reserved_until IS NULL OR reserved_until <= NOW())) ) )::bigint AS available_seats",
+    );
+
+    // Individual case assertions
+    expect(
+      evaluateSeatCapacitySql([
+        { status: 'AVAILABLE', salesClosed: false, reservedUntil: null },
+      ]),
+    ).toEqual({ totalSeats: 1, soldSeats: 0, activeReservedSeats: 0, availableSeats: 1 });
+    expect(
+      evaluateSeatCapacitySql([
+        { status: 'AVAILABLE', salesClosed: true, reservedUntil: null },
+      ]),
+    ).toEqual({ totalSeats: 1, soldSeats: 0, activeReservedSeats: 0, availableSeats: 0 });
+    expect(
+      evaluateSeatCapacitySql([
+        { status: 'SOLD', salesClosed: true, reservedUntil: null },
+      ]),
+    ).toEqual({ totalSeats: 1, soldSeats: 1, activeReservedSeats: 0, availableSeats: 0 });
+    expect(
+      evaluateSeatCapacitySql([
+        {
+          status: 'RESERVED',
+          salesClosed: false,
+          reservedUntil: new Date(nowMs + 60_000),
+        },
+      ]),
+    ).toEqual({ totalSeats: 1, soldSeats: 0, activeReservedSeats: 1, availableSeats: 0 });
+    expect(
+      evaluateSeatCapacitySql([
+        {
+          status: 'RESERVED',
+          salesClosed: false,
+          reservedUntil: new Date(nowMs - 60_000),
+        },
+      ]),
+    ).toEqual({ totalSeats: 1, soldSeats: 0, activeReservedSeats: 0, availableSeats: 1 });
+
+    // Mixed inventory case via DashboardAnalyticsService
+    expect(result.sessionCapacity).toHaveLength(1);
+    expect(result.sessionCapacity[0]).toMatchObject({
+      sessionId: SESSION_2,
+      eventStatus: 'PUBLISHED',
+      sessionStatus: 'CANCELLED',
+      totalSeats: 7,
+      soldSeats: 2,
+      activeReservedSeats: 1,
+      availableSeats: 2,
+      occupancyPercent: Number(((2 / 7) * 100).toFixed(2)),
+    });
+  });
 });
+

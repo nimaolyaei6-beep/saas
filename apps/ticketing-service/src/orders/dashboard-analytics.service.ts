@@ -528,7 +528,7 @@ export class DashboardAnalyticsService {
       ),
     ];
 
-    // Live DB-clock seat capacity excluding expired reservations for authoritative sessions
+    // Live DB-clock seat capacity excluding expired reservations and sales-closed seats for authoritative sessions
     const capacityBySessionId = new Map<
       string,
       {
@@ -557,8 +557,11 @@ export class DashboardAnalyticsService {
             WHERE status = 'RESERVED' AND reserved_until IS NOT NULL AND reserved_until > NOW()
           )::bigint AS active_reserved_seats,
           COUNT(*) FILTER (
-            WHERE status = 'AVAILABLE'
-               OR (status = 'RESERVED' AND (reserved_until IS NULL OR reserved_until <= NOW()))
+            WHERE sales_closed = false
+              AND (
+                status = 'AVAILABLE'
+                OR (status = 'RESERVED' AND (reserved_until IS NULL OR reserved_until <= NOW()))
+              )
           )::bigint AS available_seats
         FROM session_seats
         WHERE session_id = ANY(${capacitySessionIds}::uuid[])

@@ -39,12 +39,12 @@ function defineServiceRoutes(
  * - 10 internal service-to-service endpoints guarded by InternalServiceKeyGuard
  * - Downstream Swagger /docs endpoints
  *
- * Total: 88 externally routable routes
+ * Total: 87 externally routable routes
  * - identity: 20
  * - event-management: 40
  * - ticketing: 9
  * - audience: 15
- * - notification: 4
+ * - notification: 3
  */
 export const ROUTE_REGISTRY: readonly GatewayRouteDefinition[] = Object.freeze([
   // ---------------------------------------------------------------------------
@@ -750,7 +750,7 @@ export const ROUTE_REGISTRY: readonly GatewayRouteDefinition[] = Object.freeze([
   ]),
 
   // ---------------------------------------------------------------------------
-  // Notification Service (4 external routes)
+  // Notification Service (3 external routes)
   // ---------------------------------------------------------------------------
   ...defineServiceRoutes('notification', [
     {
@@ -777,14 +777,6 @@ export const ROUTE_REGISTRY: readonly GatewayRouteDefinition[] = Object.freeze([
       authMode: 'JWT',
       authorization: 'Global JwtAuthGuard (verifies via Identity)',
       summary: 'Mark a notification as read',
-    },
-    {
-      method: 'GET',
-      path: '/tenants/:tenantId/campaigns/:campaignId/recipients/:recipientUserId/delivery-attempts',
-      controller: 'OrganizerDeliveryHistoryController',
-      authMode: 'JWT_TENANT',
-      authorization: 'JwtAuthGuard + TenantAccessGuard',
-      summary: 'List delivery attempts for a campaign recipient',
     },
   ]),
 ]);

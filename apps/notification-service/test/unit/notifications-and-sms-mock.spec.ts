@@ -26,8 +26,8 @@ import {
   UnsupportedNotificationChannelError,
 } from '../../src/notifications/notification-content.util.js';
 import { NotificationsController } from '../../src/notifications/notifications.controller.js';
+import { NotificationsModule } from '../../src/notifications/notifications.module.js';
 import { NotificationsService } from '../../src/notifications/notifications.service.js';
-import { OrganizerDeliveryHistoryController } from '../../src/notifications/organizer-delivery-history.controller.js';
 import {
   runSmsMockSimulation,
   SmsMockAdapter,
@@ -569,13 +569,15 @@ describe('NotificationsService idempotency, delivery, and REST security', () => 
     expect(u1Unread.items).toHaveLength(0);
   });
 
-  it('returns organizer delivery history by deterministic UUIDv5 ID and rejects missing/invalid params', async () => {
+  it('preserves internal delivery history and retries while excluding organizer delivery-history controller from NotificationsModule', async () => {
+    const controllers = Reflect.getMetadata('controllers', NotificationsModule) as unknown[];
+    expect(controllers).toEqual([NotificationsController]);
+
     const db = createFakeNotificationDb();
     const service = new NotificationsService(
       db.prisma,
       createSmsAdapter('FAIL_FIRST_TWO_THEN_SUCCESS'),
     );
-    const organizerController = new OrganizerDeliveryHistoryController(service);
 
     await service.processCampaignMessageNotification({
       tenantId: TENANT_A,
@@ -586,20 +588,8 @@ describe('NotificationsService idempotency, delivery, and REST security', () => 
       message: 'Early access open',
     });
 
-    const history = await organizerController.getDeliveryAttempts(
-      {
-        tenantId: TENANT_A,
-        tenantStatus: 'ACTIVE',
-        isMember: true,
-        memberRole: 'OWNER',
-        subscriptionStatus: 'ACTIVE',
-        startsAt: null,
-        endsAt: null,
-        planId: null,
-        planName: null,
-        maxActiveEvents: null,
-        maxCampaignsPerMonth: null,
-      },
+    const history = await service.getCampaignRecipientDeliveryHistory(
+      TENANT_A,
       CAMPAIGN_1,
       USER_1,
     );
@@ -619,26 +609,5 @@ describe('NotificationsService idempotency, delivery, and REST security', () => 
     await expect(
       service.getCampaignRecipientDeliveryHistory(TENANT_B, CAMPAIGN_1, USER_1),
     ).rejects.toThrow(AppException);
-
-    // Invalid UUIDs rejected
-    expect(() =>
-      organizerController.getDeliveryAttempts(
-        {
-          tenantId: TENANT_A,
-          tenantStatus: 'ACTIVE',
-          isMember: true,
-          memberRole: 'MANAGER',
-          subscriptionStatus: null,
-          startsAt: null,
-          endsAt: null,
-          planId: null,
-          planName: null,
-          maxActiveEvents: null,
-          maxCampaignsPerMonth: null,
-        },
-        'invalid-campaign-id',
-        USER_1,
-      ),
-    ).toThrow(AppException);
   });
 });

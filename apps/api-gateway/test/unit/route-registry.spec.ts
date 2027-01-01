@@ -110,8 +110,8 @@ function discoverControllerRoutes(serviceId: GatewayServiceId): Array<{
 }
 
 describe('ROUTE_REGISTRY', () => {
-  it('contains exactly 88 externally routable routes across the 5 services', () => {
-    expect(ROUTE_REGISTRY.length).toBe(88);
+  it('contains exactly 87 externally routable routes across the 5 services', () => {
+    expect(ROUTE_REGISTRY.length).toBe(87);
 
     const counts: Record<string, number> = {};
     for (const route of ROUTE_REGISTRY) {
@@ -123,7 +123,7 @@ describe('ROUTE_REGISTRY', () => {
       'event-management': 40,
       ticketing: 9,
       audience: 15,
-      notification: 4,
+      notification: 3,
     });
   });
 
@@ -157,7 +157,7 @@ describe('ROUTE_REGISTRY', () => {
     }
   });
 
-  it('matches the actual microservice controller decorators on disk (103 total = 5 health + 10 internal + 88 external)', () => {
+  it('matches the actual microservice controller decorators on disk (102 total = 5 health + 10 internal + 87 external)', () => {
     const actualHealth: string[] = [];
     const actualInternal: string[] = [];
     const actualExternal: string[] = [];
@@ -177,7 +177,7 @@ describe('ROUTE_REGISTRY', () => {
 
     expect(actualHealth.length).toBe(5);
     expect(actualInternal.sort()).toEqual([...EXPECTED_INTERNAL_ENDPOINTS].sort());
-    expect(actualExternal.length).toBe(88);
+    expect(actualExternal.length).toBe(87);
 
     const registeredKeys = ROUTE_REGISTRY.map(
       (r) => `${r.service} ${r.method} ${r.upstreamPath}`,
@@ -211,6 +211,27 @@ describe('ROUTE_REGISTRY', () => {
         'GET /api/v1/ticketing/public/sessions/:sessionId/seats',
         'POST /api/v1/identity/auth/login',
         'POST /api/v1/identity/auth/register',
+      ].sort(),
+    );
+  });
+
+  it('excludes the prohibited organizer delivery-attempts route while keeping required notification routes', () => {
+    const prohibitedPath =
+      '/api/v1/notification/tenants/:tenantId/campaigns/:campaignId/recipients/:recipientUserId/delivery-attempts';
+    expect(ROUTE_REGISTRY.some((r) => r.gatewayPath === prohibitedPath)).toBe(false);
+    expect(ROUTE_REGISTRY.some((r) => r.gatewayPath.includes('delivery-attempts'))).toBe(false);
+    expect(
+      ROUTE_REGISTRY.some((r) => r.sourceController === 'OrganizerDeliveryHistoryController'),
+    ).toBe(false);
+
+    const notificationRoutes = ROUTE_REGISTRY.filter((r) => r.service === 'notification')
+      .map((r) => `${r.method} ${r.gatewayPath}`)
+      .sort();
+    expect(notificationRoutes).toEqual(
+      [
+        'GET /api/v1/notification/notifications',
+        'GET /api/v1/notification/notifications/unread',
+        'PATCH /api/v1/notification/notifications/:notificationId/read',
       ].sort(),
     );
   });
