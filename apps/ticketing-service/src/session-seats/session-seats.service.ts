@@ -700,12 +700,14 @@ export class SessionSeatsService {
             session_id,
             COUNT(*)::bigint AS total_seats,
             COUNT(*) FILTER (WHERE status = 'SOLD')::bigint AS sold_seats,
+            -- Treat RESERVED rows with NULL reserved_until conservatively as active/unavailable
+            -- so invalid or unverifiable reservations fail closed and are never counted as free.
             COUNT(*) FILTER (
-              WHERE status = 'RESERVED' AND reserved_until IS NOT NULL AND reserved_until > ${dbNow}
+              WHERE status = 'RESERVED' AND (reserved_until IS NULL OR reserved_until > ${dbNow})
             )::bigint AS active_reserved_seats,
             COUNT(*) FILTER (
               WHERE status = 'AVAILABLE'
-                 OR (status = 'RESERVED' AND (reserved_until IS NULL OR reserved_until <= ${dbNow}))
+                 OR (status = 'RESERVED' AND reserved_until IS NOT NULL AND reserved_until <= ${dbNow})
             )::bigint AS available_seats
           FROM session_seats
           WHERE session_id IN (${Prisma.join(orderedIds.map((id) => Prisma.sql`${id}::uuid`))})

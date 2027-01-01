@@ -297,4 +297,168 @@ describe('PaymentsService', () => {
     });
     expect(prisma.$transaction).not.toHaveBeenCalled();
   });
+
+  it('rejects payment under advisory lock when control state is missing/invalid, gate is active, revision is stale, or sales_closed tombstone exists', async () => {
+    const basePrisma = (tx: unknown) =>
+      ({
+        order: {
+          findFirst: jest.fn(async () => ({
+            id: ORDER_ID,
+            sessionId: SESSION_ID,
+            status: 'PENDING_PAYMENT',
+          })),
+        },
+        $transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) => cb(tx)),
+      }) as unknown as PrismaService;
+
+    const makeControlTx = (controlRow: Record<string, unknown> | null) => ({
+      $queryRaw: jest
+        .fn<() => Promise<unknown>>()
+        .mockResolvedValueOnce([{ locked: '' }])
+        .mockResolvedValueOnce(controlRow ? [controlRow] : []),
+      order: { update: jest.fn() },
+      payment: { create: jest.fn() },
+    });
+
+    // Missing control -> fail closed
+    const txMissing = makeControlTx(null);
+    await expect(
+      new PaymentsService(
+        basePrisma(txMissing),
+        makeEventClient({ sessionRevision: 1 }),
+        makePublisher(),
+        new MockPaymentProvider(),
+      ).payOrder(USER_ID, ORDER_ID, 'SUCCESS'),
+    ).rejects.toMatchObject({
+      status: HttpStatus.CONFLICT,
+      code: ERROR_CODES.SESSION_NOT_SALEABLE,
+    });
+    expect(txMissing.payment.create).not.toHaveBeenCalled();
+
+    // Invalid control accepted_revision < 1 -> fail closed
+    const txInvalid = makeControlTx({
+      session_id: SESSION_ID,
+      accepted_revision: 0,
+      active_gate_operation_id: null,
+      active_gate_fencing_token: null,
+      active_gate_acquired_at: null,
+      last_synced_operation_id: null,
+      last_released_operation_id: null,
+      last_released_fencing_token: null,
+    });
+    await expect(
+      new PaymentsService(
+        basePrisma(txInvalid),
+        makeEventClient({ sessionRevision: 1 }),
+        makePublisher(),
+        new MockPaymentProvider(),
+      ).payOrder(USER_ID, ORDER_ID, 'SUCCESS'),
+    ).rejects.toMatchObject({
+      status: HttpStatus.CONFLICT,
+      code: ERROR_CODES.SESSION_NOT_SALEABLE,
+    });
+
+    // Active update gate -> fail closed
+    const txGated = makeControlTx({
+      session_id: SESSION_ID,
+      accepted_revision: 1,
+      active_gate_operation_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      active_gate_fencing_token: 1,
+      active_gate_acquired_at: new Date(),
+      last_synced_operation_id: null,
+      last_released_operation_id: null,
+      last_released_fencing_token: null,
+    });
+    await expect(
+      new PaymentsService(
+        basePrisma(txGated),
+        makeEventClient({ sessionRevision: 1 }),
+        makePublisher(),
+        new MockPaymentProvider(),
+      ).payOrder(USER_ID, ORDER_ID, 'SUCCESS'),
+    ).rejects.toMatchObject({
+      status: HttpStatus.CONFLICT,
+      code: ERROR_CODES.SESSION_NOT_SALEABLE,
+    });
+
+    // Stale preflight revision after update released gate -> SESSION_REVISION_MISMATCH
+    const txStale = makeControlTx({
+      session_id: SESSION_ID,
+      accepted_revision: 2,
+      active_gate_operation_id: null,
+      active_gate_fencing_token: null,
+      active_gate_acquired_at: null,
+      last_synced_operation_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      last_released_operation_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      last_released_fencing_token: 1,
+    });
+    await expect(
+      new PaymentsService(
+        basePrisma(txStale),
+        makeEventClient({ sessionRevision: 1 }),
+        makePublisher(),
+        new MockPaymentProvider(),
+      ).payOrder(USER_ID, ORDER_ID, 'SUCCESS'),
+    ).rejects.toMatchObject({
+      status: HttpStatus.CONFLICT,
+      code: ERROR_CODES.SESSION_REVISION_MISMATCH,
+    });
+    expect(txStale.payment.create).not.toHaveBeenCalled();
+
+    // Cancelled/completed session tombstone (sales_closed = true) rejects stale context even when revision matches
+    const dbNow = new Date('2027-01-02T10:00:00.000Z');
+    const expiresAt = new Date('2027-01-02T10:10:00.000Z');
+    const txClosed = {
+      $queryRaw: jest
+        .fn<() => Promise<unknown>>()
+        .mockResolvedValueOnce([{ locked: '' }])
+        .mockResolvedValueOnce([
+          {
+            session_id: SESSION_ID,
+            accepted_revision: 1,
+            active_gate_operation_id: null,
+            active_gate_fencing_token: null,
+            active_gate_acquired_at: null,
+            last_synced_operation_id: null,
+            last_released_operation_id: null,
+            last_released_fencing_token: null,
+          },
+        ])
+        .mockResolvedValueOnce([
+          {
+            id: ORDER_ID,
+            tenant_id: TENANT_ID,
+            user_id: USER_ID,
+            session_id: SESSION_ID,
+            event_id: EVENT_ID,
+            event_title: 'Rock Fest',
+            event_category: 'CONCERT',
+            total_amount: 500000n,
+            status: 'PENDING_PAYMENT',
+            expires_at: expiresAt,
+          },
+        ])
+        .mockResolvedValueOnce([{ db_now: dbNow }])
+        .mockResolvedValueOnce([{ has_closed: true }])
+        .mockResolvedValueOnce([{ id: ORDER_ID, status: 'PENDING_PAYMENT' }]),
+      order: { updateMany: jest.fn(async () => ({ count: 1 })) },
+      payment: {
+        create: jest.fn(),
+        updateMany: jest.fn(async () => ({ count: 0 })),
+      },
+      sessionSeat: { updateMany: jest.fn(async () => ({ count: 1 })) },
+    };
+    await expect(
+      new PaymentsService(
+        basePrisma(txClosed),
+        makeEventClient({ sessionRevision: 1 }),
+        makePublisher(),
+        new MockPaymentProvider(),
+      ).payOrder(USER_ID, ORDER_ID, 'SUCCESS'),
+    ).rejects.toMatchObject({
+      status: HttpStatus.CONFLICT,
+      code: ERROR_CODES.SESSION_SALES_CLOSED,
+    });
+    expect(txClosed.payment.create).not.toHaveBeenCalled();
+  });
 });

@@ -545,7 +545,8 @@ describe('SessionSeatsService', () => {
         .fn<() => Promise<unknown>>()
         .mockResolvedValueOnce([{ locked: '' }])
         .mockResolvedValueOnce([{ db_now: dbNow }])
-        .mockResolvedValueOnce([makeControlRow()]),
+        .mockResolvedValueOnce([makeControlRow()])
+        .mockResolvedValueOnce([{ has_closed: false }]),
       sessionReservationControl: { update: acqUpdate },
     };
     const acqRes = await new SessionSeatsService(
@@ -570,7 +571,8 @@ describe('SessionSeatsService', () => {
         .mockResolvedValueOnce([{ db_now: dbNow }])
         .mockResolvedValueOnce([
           makeControlRow({ active_gate_operation_id: opA, active_gate_fencing_token: 1 }),
-        ]),
+        ])
+        .mockResolvedValueOnce([{ has_closed: false }]),
       sessionReservationControl: { update: jest.fn() },
     };
     await expect(
@@ -592,7 +594,8 @@ describe('SessionSeatsService', () => {
         .mockResolvedValueOnce([{ db_now: dbNow }])
         .mockResolvedValueOnce([
           makeControlRow({ active_gate_operation_id: opA, active_gate_fencing_token: 1 }),
-        ]),
+        ])
+        .mockResolvedValueOnce([{ has_closed: false }]),
       sessionReservationControl: { update: tokenBumpUpdate },
     };
     const reacqRes = await new SessionSeatsService(
@@ -750,5 +753,313 @@ describe('SessionSeatsService', () => {
       makeEventClient(),
     ).releaseUpdateGate(SESSION_ID, { operationId: opA, fencingToken: 3, expectedRevision: 2 });
     expect(relIdempRes.alreadyReleased).toBe(true);
+
+    // Idempotent syncAcceptedRevision retry with same operationId does NOT update DB a second time
+    const syncRetryUpdate = jest.fn(async () => ({}));
+    const txSyncIdemp = {
+      $queryRaw: jest
+        .fn<() => Promise<unknown>>()
+        .mockResolvedValueOnce([{ locked: '' }])
+        .mockResolvedValueOnce([
+          makeControlRow({
+            accepted_revision: 2,
+            active_gate_operation_id: opA,
+            active_gate_fencing_token: 2,
+            last_synced_operation_id: opA,
+          }),
+        ]),
+      sessionReservationControl: { update: syncRetryUpdate },
+    };
+    const syncRetryRes = await new SessionSeatsService(
+      { $transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) => cb(txSyncIdemp)) } as unknown as PrismaService,
+      makeEventClient(),
+    ).syncAcceptedRevision(SESSION_ID, {
+      operationId: opA,
+      fencingToken: 2,
+      expectedRevision: 1,
+      newRevision: 2,
+    });
+    expect(syncRetryRes).toEqual({
+      sessionId: SESSION_ID,
+      operationId: opA,
+      fencingToken: 2,
+      acceptedRevision: 2,
+      alreadySynced: true,
+    });
+    expect(syncRetryUpdate).not.toHaveBeenCalled();
+
+    // Release cannot affect a gate owned by a different operationId
+    const relOtherUpdate = jest.fn(async () => ({}));
+    const txRelOtherOp = {
+      $queryRaw: jest
+        .fn<() => Promise<unknown>>()
+        .mockResolvedValueOnce([{ locked: '' }])
+        .mockResolvedValueOnce([
+          makeControlRow({
+            accepted_revision: 2,
+            active_gate_operation_id: opB,
+            active_gate_fencing_token: 1,
+          }),
+        ]),
+      sessionReservationControl: { update: relOtherUpdate },
+    };
+    await expect(
+      new SessionSeatsService(
+        { $transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) => cb(txRelOtherOp)) } as unknown as PrismaService,
+        makeEventClient(),
+      ).releaseUpdateGate(SESSION_ID, { operationId: opA, fencingToken: 3, expectedRevision: 2 }),
+    ).rejects.toMatchObject({
+      status: HttpStatus.CONFLICT,
+      code: ERROR_CODES.SESSION_UPDATE_GATE_CONFLICT,
+    });
+    expect(relOtherUpdate).not.toHaveBeenCalled();
+
+    // Stale lower fencing token cannot repeat release after a newer epoch already released
+    const txRelStaleAfterRelease = {
+      $queryRaw: jest
+        .fn<() => Promise<unknown>>()
+        .mockResolvedValueOnce([{ locked: '' }])
+        .mockResolvedValueOnce([
+          makeControlRow({
+            accepted_revision: 2,
+            last_released_operation_id: opA,
+            last_released_fencing_token: 3,
+          }),
+        ]),
+      sessionReservationControl: { update: jest.fn() },
+    };
+    await expect(
+      new SessionSeatsService(
+        { $transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) => cb(txRelStaleAfterRelease)) } as unknown as PrismaService,
+        makeEventClient(),
+      ).releaseUpdateGate(SESSION_ID, { operationId: opA, fencingToken: 2, expectedRevision: 2 }),
+    ).rejects.toMatchObject({
+      status: HttpStatus.CONFLICT,
+      code: ERROR_CODES.STALE_GATE_OWNER,
+    });
+
+    // Cannot re-acquire a gate for an operation that was already released
+    const txAcqAfterRelease = {
+      $queryRaw: jest
+        .fn<() => Promise<unknown>>()
+        .mockResolvedValueOnce([{ locked: '' }])
+        .mockResolvedValueOnce([{ db_now: dbNow }])
+        .mockResolvedValueOnce([
+          makeControlRow({
+            accepted_revision: 2,
+            last_released_operation_id: opA,
+            last_released_fencing_token: 3,
+          }),
+        ])
+        .mockResolvedValueOnce([{ has_closed: false }]),
+      sessionReservationControl: { update: jest.fn() },
+    };
+    await expect(
+      new SessionSeatsService(
+        { $transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) => cb(txAcqAfterRelease)) } as unknown as PrismaService,
+        makeEventClient(),
+      ).acquireUpdateGate(SESSION_ID, { operationId: opA, fencingToken: 4, expectedRevision: 2 }),
+    ).rejects.toMatchObject({
+      status: HttpStatus.CONFLICT,
+      code: ERROR_CODES.STALE_GATE_OWNER,
+    });
+
+    // Strictly lower fencing token cannot re-acquire an active gate held by a newer epoch
+    const txAcqStaleToken = {
+      $queryRaw: jest
+        .fn<() => Promise<unknown>>()
+        .mockResolvedValueOnce([{ locked: '' }])
+        .mockResolvedValueOnce([{ db_now: dbNow }])
+        .mockResolvedValueOnce([
+          makeControlRow({
+            active_gate_operation_id: opA,
+            active_gate_fencing_token: 3,
+          }),
+        ])
+        .mockResolvedValueOnce([{ has_closed: false }]),
+      sessionReservationControl: { update: jest.fn() },
+    };
+    await expect(
+      new SessionSeatsService(
+        { $transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) => cb(txAcqStaleToken)) } as unknown as PrismaService,
+        makeEventClient(),
+      ).acquireUpdateGate(SESSION_ID, { operationId: opA, fencingToken: 2, expectedRevision: 1 }),
+    ).rejects.toMatchObject({
+      status: HttpStatus.CONFLICT,
+      code: ERROR_CODES.STALE_GATE_OWNER,
+    });
+  });
+
+  it('treats RESERVED seats with NULL reserved_until conservatively as active/unavailable in getInventorySummariesBatch without mutating them', async () => {
+    const dbNow = new Date('2027-01-02T12:00:00.000Z');
+    const nowMs = dbNow.getTime();
+    let capturedSummarySql = '';
+
+    // Mirrors the exact SQL FILTER predicates verified below
+    const evaluateSummarySql = (
+      rows: Array<{
+        status: 'AVAILABLE' | 'RESERVED' | 'SOLD';
+        reservedUntil: Date | null;
+      }>,
+    ) => {
+      const totalSeats = rows.length;
+      const soldSeats = rows.filter((r) => r.status === 'SOLD').length;
+      const activeReservedSeats = rows.filter(
+        (r) =>
+          r.status === 'RESERVED' &&
+          (r.reservedUntil === null || r.reservedUntil.getTime() > nowMs),
+      ).length;
+      const availableSeats = rows.filter(
+        (r) =>
+          r.status === 'AVAILABLE' ||
+          (r.status === 'RESERVED' &&
+            r.reservedUntil !== null &&
+            r.reservedUntil.getTime() <= nowMs),
+      ).length;
+      return { totalSeats, soldSeats, activeReservedSeats, availableSeats };
+    };
+
+    const runSummaryCase = async (
+      rows: Array<{ status: 'AVAILABLE' | 'RESERVED' | 'SOLD'; reservedUntil: Date | null }>,
+      overdueOrderIds: string[] = [],
+    ) => {
+      const seatUpdateMany = jest.fn(async () => ({ count: overdueOrderIds.length }));
+      const seatDeleteMany = jest.fn(async () => ({ count: 0 }));
+      const queryRaw = jest.fn(async (arg: unknown) => {
+        const sqlText =
+          Array.isArray(arg) && 'raw' in arg
+            ? (arg as TemplateStringsArray).join(' ? ')
+            : arg && typeof arg === 'object' && 'strings' in arg
+              ? ((arg as { strings: string[] }).strings).join(' ? ')
+              : String(arg);
+        if (sqlText.includes('pg_advisory_xact_lock')) {
+          return [{ locked: '' }];
+        }
+        if (sqlText.includes('SELECT NOW() AS db_now')) {
+          return [{ db_now: dbNow }];
+        }
+        if (sqlText.includes('FROM orders')) {
+          return overdueOrderIds.map((id) => ({ id, status: 'PENDING_PAYMENT' }));
+        }
+        if (sqlText.includes('FROM session_seats')) {
+          capturedSummarySql = sqlText.replace(/\s+/g, ' ').trim();
+          const counts = evaluateSummarySql(rows);
+          return [
+            {
+              session_id: SESSION_ID,
+              total_seats: BigInt(counts.totalSeats),
+              sold_seats: BigInt(counts.soldSeats),
+              active_reserved_seats: BigInt(counts.activeReservedSeats),
+              available_seats: BigInt(counts.availableSeats),
+            },
+          ];
+        }
+        return [];
+      });
+
+      const tx = {
+        $queryRaw: queryRaw,
+        order: {
+          findMany: jest.fn(async () => overdueOrderIds.map((id) => ({ id }))),
+          updateMany: jest.fn(async () => ({ count: overdueOrderIds.length })),
+        },
+        payment: {
+          updateMany: jest.fn(async () => ({ count: 0 })),
+        },
+        sessionSeat: {
+          updateMany: seatUpdateMany,
+          deleteMany: seatDeleteMany,
+        },
+      };
+
+      const res = await new SessionSeatsService(
+        { $transaction: jest.fn(async (cb: (t: unknown) => Promise<unknown>) => cb(tx)) } as unknown as PrismaService,
+        makeEventClient(),
+      ).getInventorySummariesBatch([SESSION_ID]);
+
+      return { summary: res.sessions[0], seatUpdateMany, seatDeleteMany, orderUpdateMany: tx.order.updateMany };
+    };
+
+    // Individual cases
+    const avail = await runSummaryCase([{ status: 'AVAILABLE', reservedUntil: null }]);
+    expect(avail.summary).toEqual({
+      sessionId: SESSION_ID,
+      totalSeats: 1,
+      soldSeats: 0,
+      activeReservedSeats: 0,
+      availableSeats: 1,
+    });
+
+    const active = await runSummaryCase([
+      { status: 'RESERVED', reservedUntil: new Date(nowMs + 60_000) },
+    ]);
+    expect(active.summary).toEqual({
+      sessionId: SESSION_ID,
+      totalSeats: 1,
+      soldSeats: 0,
+      activeReservedSeats: 1,
+      availableSeats: 0,
+    });
+
+    // Expired RESERVED follows existing lazy expiration (expires overdue order first)
+    const expired = await runSummaryCase(
+      [{ status: 'AVAILABLE', reservedUntil: null }],
+      [ORDER_1],
+    );
+    expect(expired.orderUpdateMany).toHaveBeenCalledTimes(1);
+    expect(expired.seatUpdateMany).toHaveBeenCalledTimes(1);
+    expect(expired.summary).toEqual({
+      sessionId: SESSION_ID,
+      totalSeats: 1,
+      soldSeats: 0,
+      activeReservedSeats: 0,
+      availableSeats: 1,
+    });
+
+    // Invalid RESERVED with NULL reserved_until MUST NOT count as available and MUST NOT be released/deleted
+    const nullExpiry = await runSummaryCase([{ status: 'RESERVED', reservedUntil: null }]);
+    expect(nullExpiry.summary).toEqual({
+      sessionId: SESSION_ID,
+      totalSeats: 1,
+      soldSeats: 0,
+      activeReservedSeats: 1,
+      availableSeats: 0,
+    });
+    expect(nullExpiry.seatUpdateMany).not.toHaveBeenCalled();
+    expect(nullExpiry.seatDeleteMany).not.toHaveBeenCalled();
+
+    // Exact SQL predicate verification
+    const normalizedSummarySql = capturedSummarySql.replace(/\s+\)/g, ')');
+    expect(normalizedSummarySql).toContain(
+      "WHERE status = 'RESERVED' AND (reserved_until IS NULL OR reserved_until > ?)",
+    );
+    expect(normalizedSummarySql).toContain(
+      "WHERE status = 'AVAILABLE' OR (status = 'RESERVED' AND reserved_until IS NOT NULL AND reserved_until <= ?)",
+    );
+    expect(normalizedSummarySql).not.toContain('reserved_until IS NULL OR reserved_until <=');
+
+    // Mixed inventory: AVAILABLE + active RESERVED + expired RESERVED (non-null) + SOLD + invalid NULL-expiry RESERVED
+    const mixed = await runSummaryCase([
+      { status: 'AVAILABLE', reservedUntil: null },
+      { status: 'RESERVED', reservedUntil: new Date(nowMs + 5 * 60_000) },
+      { status: 'RESERVED', reservedUntil: new Date(nowMs - 5 * 60_000) },
+      { status: 'SOLD', reservedUntil: null },
+      { status: 'RESERVED', reservedUntil: null },
+    ]);
+    expect(mixed.summary).toEqual({
+      sessionId: SESSION_ID,
+      totalSeats: 5,
+      soldSeats: 1,
+      activeReservedSeats: 2, // 1 valid future + 1 invalid NULL-expiry treated conservatively
+      availableSeats: 2, // 1 AVAILABLE + 1 non-null expired
+    });
+    expect(
+      mixed.summary.soldSeats +
+        mixed.summary.activeReservedSeats +
+        mixed.summary.availableSeats,
+    ).toBe(mixed.summary.totalSeats);
+    expect(mixed.summary.activeReservedSeats).toBeGreaterThan(0);
+    expect(mixed.seatUpdateMany).not.toHaveBeenCalled();
+    expect(mixed.seatDeleteMany).not.toHaveBeenCalled();
   });
 });
